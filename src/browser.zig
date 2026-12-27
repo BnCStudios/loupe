@@ -35,6 +35,27 @@ pub const Options = struct {
     log: ?*Io.Writer = null,
 };
 
+pub const ConnectOptions = struct {
+    /// Limit for the connection, and for each command of a page.
+    timeout_ms: u32 = 30_000,
+};
+
+/// Cookies and storage that its pages share, and no other page sees.
+pub const Context = struct {
+    browser: *Browser,
+    id: []u8,
+
+    /// Opens an empty tab. Close it with `Page.deinit` before the context.
+    pub fn newPage(self: *Context) !Page {
+        return self.browser.openPageIn(self.id);
+    }
+
+    pub fn deinit(self: *Context) void {
+        self.browser.gpa.free(self.id);
+        self.* = undefined;
+    }
+};
+
 pub const Browser = struct {
     gpa: Allocator,
     io: Io,
@@ -97,6 +118,13 @@ pub const Browser = struct {
         };
     }
 
+    /// Uses a browser that already runs. `address` is `http://host:port` or the
+    /// `ws://` address of the browser. `deinit` leaves that browser running.
+    pub fn connectOverCDP(gpa: Allocator, io: Io, address: []const u8, options: ConnectOptions) !Browser {
+        _ = .{ gpa, io, address, options };
+        return error.NotImplemented;
+    }
+
     /// Closes Chromium with all its processes, and removes the profile.
     pub fn deinit(self: *Browser) void {
         // Leaving in good order takes Chromium seconds, and saves a profile that is
@@ -114,15 +142,27 @@ pub const Browser = struct {
 
     /// Opens an empty tab with cookies and storage of its own. Close it with `Page.deinit` before the browser.
     pub fn openPage(self: *Browser) !Page {
+        var context = try self.newContext();
+        defer context.deinit();
+        return context.newPage();
+    }
+
+    /// Makes a context for pages that share cookies and storage. The browser must
+    /// not move while it is in use.
+    pub fn newContext(self: *Browser) !Context {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const timeout = milliseconds(self.io, self.timeout_ms);
         // Such a context lives in memory. The databases of a new profile are written
         // through to the disk first, which held up the first request for seconds.
-        const context = try self.control.call(arena, "Target.createBrowserContext", struct {}{}, timeout, {});
-        const context_id = connection.string(connection.member(context, "browserContextId")) orelse return error.UnexpectedReply;
-        const made = try self.control.call(arena, "Target.createTarget", .{ .url = "about:blank", .browserContextId = context_id }, timeout, {});
+        const context = try self.control.call(arena_state.allocator(), "Target.createBrowserContext", struct {}{}, milliseconds(self.io, self.timeout_ms), {});
+        const id = connection.string(connection.member(context, "browserContextId")) orelse return error.UnexpectedReply;
+        return .{ .browser = self, .id = try self.gpa.dupe(u8, id) };
+    }
+
+    fn openPageIn(self: *Browser, context_id: []const u8) !Page {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const made = try self.control.call(arena_state.allocator(), "Target.createTarget", .{ .url = "about:blank", .browserContextId = context_id }, milliseconds(self.io, self.timeout_ms), {});
         const target = connection.string(connection.member(made, "targetId")) orelse return error.UnexpectedReply;
         return Page.open(self.gpa, self.io, self.port, target, self.timeout_ms);
     }

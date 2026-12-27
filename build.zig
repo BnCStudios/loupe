@@ -9,15 +9,27 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const unit_tests = b.addTest(.{ .root_module = loupe });
+    const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name has this in it") orelse &.{};
+    const unit_tests = b.addTest(.{ .root_module = loupe, .filters = filters });
+
+    const exe = b.addExecutable(.{ .name = "loupe", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "loupe", .module = loupe }},
+    }) });
+    b.installArtifact(exe);
+    const run_exe = b.addRunArtifact(exe);
+    run_exe.addPassthruArgs();
+    b.step("run", "Run the loupe program, with the arguments after --").dependOn(&run_exe.step);
 
     const test_step = b.step("test", "Run the unit tests, which need no browser");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     b.getInstallStep().dependOn(&unit_tests.step);
 
     const browser_step = b.step("test-browser", "Run the tests that need a Chromium (CHROME names it)");
-    for ([_][]const u8{ "src/smoke_test.zig", "examples/quickstart.zig" }) |path| {
-        const tests = b.addTest(.{ .root_module = b.createModule(.{
+    for ([_][]const u8{ "src/smoke_test.zig", "src/lifecycle_test.zig", "src/actions_test.zig", "src/daemon_test.zig", "examples/quickstart.zig" }) |path| {
+        const tests = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = target,
             .optimize = optimize,
