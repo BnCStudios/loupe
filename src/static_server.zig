@@ -10,6 +10,8 @@ const Header = std.http.Header;
 pub const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
 /// Most requests remembered. Later ones are answered and only counted.
 pub const MAX_REQUESTS: usize = 64 * 1024;
+/// Longest body that is sent back, see `Options.echo_path`.
+pub const MAX_ECHO_BYTES: usize = 1024 * 1024;
 const HEAD_BYTES: usize = 32 * 1024;
 const WRITE_BYTES: usize = 16 * 1024;
 
@@ -39,6 +41,8 @@ pub const Options = struct {
     /// Answer 404 for `/` and `/docs/` instead of their `index.html`, as plain
     /// file hosts do. A page that works here links to every file by its name.
     has_no_directory_index: bool = false,
+    /// Path that starts with a `/`, and answers a POST with the body that it got.
+    echo_path: ?[]const u8 = null,
     /// 0 takes any free port.
     port: u16 = 0,
 };
@@ -191,7 +195,7 @@ pub const Server = struct {
     }
 
     fn answer(self: *Server, arena: Allocator, request: *std.http.Server.Request) !void {
-        const response = try self.respondTo(arena, request.head.method, request.head.target);
+        const response = if (self.isEcho(request)) try echo(arena, request) else try self.respondTo(arena, request.head.method, request.head.target);
         try self.remember(request.head.method, request.head.target, response.status);
         var headers: std.ArrayList(Header) = .empty;
         if (response.content_type) |value| try headers.append(arena, .{ .name = "Content-Type", .value = value });
@@ -204,6 +208,26 @@ pub const Server = struct {
         }
         if (!hasHeader(self.options.headers, "cache-control")) try headers.append(arena, .{ .name = "Cache-Control", .value = "no-store" });
         try request.respond(response.body, .{ .status = response.status, .extra_headers = headers.items });
+    }
+
+    fn isEcho(self: *const Server, request: *const std.http.Server.Request) bool {
+        const path = self.options.echo_path orelse return false;
+        const target = request.head.target;
+        return request.head.method == .POST and std.mem.eql(u8, path, target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len]);
+    }
+
+    fn echo(arena: Allocator, request: *std.http.Server.Request) !Response {
+        // Reading the body overwrites them.
+        const target = try arena.dupe(u8, request.head.target);
+        const content_type = if (request.head.content_type) |value| try arena.dupe(u8, value) else null;
+        var buffer: [4096]u8 = undefined;
+        const reader = try request.readerExpectContinue(&buffer);
+        const body = reader.allocRemaining(arena, .limited(MAX_ECHO_BYTES)) catch |err| switch (err) {
+            error.StreamTooLong => null,
+            else => |e| return e,
+        };
+        request.head.target = target;
+        return if (body) |own| .{ .status = .ok, .body = own, .content_type = content_type } else plain(.payload_too_large);
     }
 
     const Response = struct {
@@ -430,6 +454,25 @@ test "files, headers, redirects and the log" {
     try testing.expectEqual(0, server.requestCount("/docs"));
     server.clearRequests();
     try testing.expectEqual(0, (try server.requests(arena)).len);
+}
+
+test "a body comes back from the path that echoes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const server = try Server.start(testing.allocator, testing.io, .{ .files = &.{.{ .path = "echo", .body = "file" }}, .echo_path = "/echo" });
+    defer server.deinit();
+    const address: net.IpAddress = .{ .ip4 = .loopback(server.port) };
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var writer = stream.writer(testing.io, &.{});
+    try writer.interface.writeAll("POST /echo?a=1 HTTP/1.1\r\nHost: a\r\nContent-Type: text/x\r\nContent-Length: 5\r\n\r\nhello" ++
+        "POST /other HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+    var reader = stream.reader(testing.io, &.{});
+    const text = try reader.interface.allocRemaining(arena, .limited(64 * 1024));
+    try expectParts(text, &.{ "200 OK", "Content-Type: text/x\r\n", "\r\n\r\nhelloHTTP/1.1 405 " });
+    try testing.expectEqual(1, server.requestCount("/echo?a=1"));
+    try expectParts(try fetch(arena, server, "GET", "/echo"), &.{ "200 OK", "file" });
 }
 
 test "without a directory index only files are found" {

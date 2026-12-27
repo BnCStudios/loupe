@@ -310,7 +310,7 @@ fn judge(arena: Allocator, check: *const Check, reply: Reply) Allocator.Error!Re
 
 /// Whether a refusal means that there is no such method. Not all browsers have the
 /// code for that.
-fn isUnknown(code: ?i64, text: []const u8) bool {
+pub fn isUnknown(code: ?i64, text: []const u8) bool {
     if (code == -32601) return true;
     // "not found" alone is said about nodes and requests too.
     return for ([_][]const u8{ "wasn't found", "method not found", "unknown method", "unknownmethod", "unknown domain", "unknowndomain", "unknown command", "not implemented", "notimplemented", "unimplemented", "not supported", "unsupported" }) |part| {
