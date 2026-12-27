@@ -499,7 +499,6 @@ const Bench = struct {
                 const tally = &tallies[index];
                 const contender = &self.contenders[index];
                 if (tally.verdict != null) continue;
-                if (round == self.options.warmups) tally.first = try contender.measure(self);
                 self.sample(scenario, contender, tally, round >= self.options.warmups) catch |err| {
                     if (err == error.Canceled or err == error.OutOfMemory) return err;
                     tally.verdict = verdictOf(err, tally.detail);
@@ -522,6 +521,7 @@ const Bench = struct {
             tally.detail = try std.fmt.allocPrint(self.arena, "cannot be used: {t}", .{err});
             return err;
         };
+        if (is_counted and tally.times.items.len == 0) tally.first = try contender.measure(self);
         var page = browser.openPage() catch |err| {
             tally.detail = try std.fmt.allocPrint(self.arena, "cannot open a page: {t} {s}", .{ err, browser.control.problem });
             return err;
