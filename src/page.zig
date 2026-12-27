@@ -5,6 +5,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const Connection = @import("connection.zig").Connection;
+const locators = @import("locator.zig");
+const Locator = locators.Locator;
 const member = @import("connection.zig").member;
 const string = @import("connection.zig").string;
 const milliseconds = @import("websocket.zig").milliseconds;
@@ -36,6 +38,14 @@ pub const Ready = enum {
     load,
 };
 
+/// Sees every event of a page, after the page itself.
+pub const Observer = struct {
+    context: *anyopaque,
+    /// Called in the middle of whatever call reads from the browser. It may `post`
+    /// commands but not wait for their replies. `params` is gone after it returns.
+    onEvent: *const fn (context: *anyopaque, page: *Page, method: []const u8, params: ?Value) anyerror!void,
+};
+
 pub const Page = struct {
     gpa: Allocator,
     io: Io,
@@ -50,6 +60,7 @@ pub const Page = struct {
     /// Errors that did not fit in the list.
     errors_dropped: usize = 0,
     is_crashed: bool = false,
+    observers: std.ArrayList(Observer) = .empty,
 
     const Document = struct {
         loader: []u8,
@@ -89,6 +100,7 @@ pub const Page = struct {
         self.connection.deinit();
         self.forgetDocuments();
         self.documents.deinit(self.gpa);
+        self.observers.deinit(self.gpa);
         self.gpa.free(self.main_frame);
         self.error_arena.deinit();
         self.* = undefined;
@@ -276,6 +288,70 @@ pub const Page = struct {
         return self.connection.call(arena, method, params, milliseconds(self.io, self.timeout_ms), self);
     }
 
+    /// Sends a command without waiting for its reply.
+    pub fn post(self: *Page, method: []const u8, params: anytype) !void {
+        if (self.is_crashed) return error.PageCrashed;
+        _ = try self.connection.post(method, params);
+    }
+
+    /// Handles what the browser sent, waiting at most `timeout_ms` for something.
+    /// Returns whether there was anything.
+    pub fn pump(self: *Page, timeout_ms: u32) !bool {
+        if (self.is_crashed) return error.PageCrashed;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        _ = self.connection.receive(arena_state.allocator(), milliseconds(self.io, timeout_ms), self) catch |err| switch (err) {
+            error.Timeout => return false,
+            else => |e| return e,
+        };
+        return true;
+    }
+
+    pub fn addObserver(self: *Page, observer: Observer) Allocator.Error!void {
+        try self.observers.append(self.gpa, observer);
+    }
+
+    /// Removes the observers that were added with this `context`. Not to be called
+    /// by an observer.
+    pub fn removeObserver(self: *Page, context: *anyopaque) void {
+        var index = self.observers.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.observers.items[index].context == context) _ = self.observers.orderedRemove(index);
+        }
+    }
+
+    /// Sets what `problem` returns, before returning an error.
+    pub fn setProblem(self: *Page, text: []const u8) Allocator.Error!void {
+        try self.connection.setProblem(text);
+    }
+
+    /// Elements that match a CSS selector. The page must not move while a locator
+    /// is in use.
+    pub fn locator(self: *Page, css: []const u8) Locator {
+        return .{ .page = self, .selector = .{ .css = css } };
+    }
+
+    /// Elements with an ARIA role, given or implied, and optionally with a name.
+    pub fn getByRole(self: *Page, role: []const u8, options: locators.RoleOptions) Locator {
+        return .{ .page = self, .selector = .{ .role = .{ .role = role, .options = options } } };
+    }
+
+    /// The innermost elements that show a text.
+    pub fn getByText(self: *Page, text: []const u8, options: locators.TextOptions) Locator {
+        return .{ .page = self, .selector = .{ .text = .{ .text = text, .options = options } } };
+    }
+
+    /// Form controls by the text of their label.
+    pub fn getByLabel(self: *Page, text: []const u8, options: locators.TextOptions) Locator {
+        return .{ .page = self, .selector = .{ .label = .{ .text = text, .options = options } } };
+    }
+
+    /// Elements by their `data-testid` attribute.
+    pub fn getByTestId(self: *Page, id: []const u8) Locator {
+        return .{ .page = self, .selector = .{ .test_id = id } };
+    }
+
     fn command(self: *Page, method: []const u8, params: anytype) !void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -283,7 +359,12 @@ pub const Page = struct {
     }
 
     /// For `Connection`.
-    pub fn onEvent(self: *Page, method: []const u8, params: ?Value) !void {
+    pub fn onEvent(self: *Page, method: []const u8, params: ?Value) anyerror!void {
+        try self.handleEvent(method, params);
+        for (self.observers.items) |observer| try observer.onEvent(observer.context, self, method, params);
+    }
+
+    fn handleEvent(self: *Page, method: []const u8, params: ?Value) !void {
         const Event = enum {
             @"Inspector.targetCrashed",
             @"Log.entryAdded",

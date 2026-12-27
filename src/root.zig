@@ -7,20 +7,35 @@
 
 pub const version = "0.1.0";
 
+pub const bench = @import("bench.zig");
 pub const browser = @import("browser.zig");
 pub const connection = @import("connection.zig");
+pub const daemon = @import("daemon.zig");
+pub const endpoint = @import("endpoint.zig");
+pub const expect = @import("expect.zig");
 pub const frame = @import("frame.zig");
+pub const locator = @import("locator.zig");
+pub const network = @import("network.zig");
 pub const page = @import("page.zig");
+pub const pipe = @import("pipe.zig");
+pub const probe = @import("probe.zig");
 pub const static_server = @import("static_server.zig");
+pub const storage = @import("storage.zig");
 pub const websocket = @import("websocket.zig");
 
 pub const Browser = browser.Browser;
+pub const Context = browser.Context;
 pub const LaunchOptions = browser.Options;
+pub const ConnectOptions = browser.ConnectOptions;
 pub const findExecutable = browser.findExecutable;
 
 pub const Page = page.Page;
 pub const PageError = page.PageError;
 pub const Ready = page.Ready;
+
+pub const Locator = locator.Locator;
+pub const Router = network.Router;
+pub const StorageState = storage.StorageState;
 
 pub const Server = static_server.Server;
 pub const ServerOptions = static_server.Options;
@@ -32,10 +47,19 @@ pub const serveFiles = static_server.serveFiles;
 pub const cross_origin_isolation = static_server.cross_origin_isolation;
 
 test {
+    _ = bench;
     _ = browser;
     _ = connection;
+    _ = daemon;
+    _ = endpoint;
+    _ = expect;
     _ = frame;
+    _ = locator;
+    _ = network;
     _ = page;
+    _ = pipe;
+    _ = probe;
     _ = static_server;
+    _ = storage;
     _ = websocket;
 }
