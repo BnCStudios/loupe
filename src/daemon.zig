@@ -1154,6 +1154,10 @@ fn kindOf(err: anyerror) []const u8 {
 
 const testing = std.testing;
 
+test {
+    _ = params_module;
+}
+
 fn expectItems(chunks: []const []const u8, max_bytes: usize, expected: []const []const u8) !void {
     var framer: Framer = .{ .max_bytes = max_bytes };
     defer framer.deinit(testing.allocator);
@@ -1220,13 +1224,15 @@ test "every wrong message is answered with its own error, in order" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const deep: [params_module.MAX_DEPTH + 1]u8 = @splat('[');
-    const long: [2000]u8 = @splat(' ');
+    const deep: [10_000]u8 = @splat('[');
+    const closed: [10_000]u8 = @splat(']');
+    const long: [30_000]u8 = @splat(' ');
     const cases = [_]struct { []const u8, Expected }{
         .{ "{", .{ .id = "null", .code = -32700, .kind = "ParseError" } },
         .{ "{\"id\":1,\"id\":2}", .{ .id = "null", .code = -32700, .kind = "ParseError" } },
         .{ "\"\xff\"", .{ .id = "null", .code = -32700, .kind = "ParseError" } },
         .{ &deep, .{ .id = "null", .code = -32700, .kind = "ParseError" } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cdp.send\",\"params\":{\"page\":\"p1\",\"method\":\"x\",\"params\":" ++ &deep ++ &closed ++ "}}", .{ .id = "null", .code = -32700, .kind = "ParseError" } },
         .{ "7", .{ .id = "null", .code = -32600, .kind = "InvalidRequest" } },
         .{ "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}]", .{ .id = "null", .code = -32600, .kind = "InvalidRequest" } },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}", .{ .id = "null", .code = -32600, .kind = "InvalidRequest" } },
@@ -1254,7 +1260,7 @@ test "every wrong message is answered with its own error, in order" {
         try input.append(arena, '\n');
     }
     try input.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"shutdown\"}");
-    const lines = try converse(arena, input.items, .{ .max_line_bytes = 1000 });
+    const lines = try converse(arena, input.items, .{ .max_line_bytes = 25_000 });
     try testing.expectEqual(cases.len + 1, lines.len);
     for (cases, lines[0..cases.len]) |case, line| try expectError(arena, line, case[1]);
     // Half a line is not acted upon, even when it looks complete.
@@ -1348,6 +1354,8 @@ test "a route waits for its decision and keeps the order of everything else" {
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"route.decide\",\"params\":{\"request\":\"r9\",\"decision\":{\"abort\":\"Failed\"}}}");
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"fulfil\":{}}}}");
     try waiting.say("not JSON with route.decide");
+    const deep: [10_000]u8 = @splat('[');
+    try waiting.say("{\"method\":\"route.decide\",\"params\":" ++ &deep);
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"fulfill\":{\"status\":201,\"headers\":[{\"name\":\"X\",\"value\":\"y\"}],\"bodyBase64\":\"aGk=\"}}}}");
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"page.last\"}");
     waiting.inbox.close(testing.io);
@@ -1358,7 +1366,7 @@ test "a route waits for its decision and keeps the order of everything else" {
     try waiting.daemon.run();
 
     const lines = try splitLines(arena, waiting.out.written(), 0);
-    try testing.expectEqual(7, lines.len);
+    try testing.expectEqual(8, lines.len);
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","method":"route.request","params":{"page":"p4","request":"r1","pattern":"**/api","url":"http://a/api","method":"POST","resourceType":"Fetch","headers":[{"name":"A","value":"b"}],"postData":null,"postDataBase64":"/w=="}}
     , lines[0]);
@@ -1367,7 +1375,8 @@ test "a route waits for its decision and keeps the order of everything else" {
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}", lines[3]);
     try expectError(arena, lines[4], .{ .id = "1", .code = -32601, .kind = "MethodNotFound" });
     try expectError(arena, lines[5], .{ .id = "null", .code = -32700, .kind = "ParseError" });
-    try expectError(arena, lines[6], .{ .id = "5", .code = -32601, .kind = "MethodNotFound" });
+    try expectError(arena, lines[6], .{ .id = "null", .code = -32700, .kind = "ParseError" });
+    try expectError(arena, lines[7], .{ .id = "5", .code = -32601, .kind = "MethodNotFound" });
 }
 
 test "a route without a decision is aborted and reported" {

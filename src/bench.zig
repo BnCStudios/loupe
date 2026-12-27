@@ -806,6 +806,10 @@ pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []con
 
 const testing = std.testing;
 
+test {
+    _ = process_tree;
+}
+
 test "the nearest rank is one of the samples" {
     try testing.expectEqual(7, percentile(&.{7}, 50));
     try testing.expectEqual(7, percentile(&.{7}, 95));
@@ -869,6 +873,21 @@ test "only a browser that is right gets a time" {
     comparisons.items.len = 0;
     try compare(arena, &comparisons, &.{ .name = "x", .description = "", .results = &results });
     try testing.expectEqual(0, comparisons.items.len);
+}
+
+test "a value or a request that is not as expected is wrong" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const server = try static_server.Server.start(testing.allocator, testing.io, .{ .files = &files, .echo_path = echo_path });
+    defer server.deinit();
+    var attempt: Attempt = .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .io = testing.io, .page = undefined, .server = server, .number = 7 };
+    try testing.expectEqualStrings("/echo?n=7", try attempt.target(echo_path));
+    try attempt.expect("run()", "[1]", "[1]");
+    try testing.expectError(error.WrongValue, attempt.expect("run()", "[1]", "[2]"));
+    try testing.expectEqualStrings("run() is [2] instead of [1]", attempt.detail);
+    try attempt.expectRequests("/echo?n=7", 0);
+    try testing.expectError(error.WrongValue, attempt.expectRequests("/echo?n=7", 1));
+    try testing.expectEqualStrings("the server got 0 requests for /echo?n=7 instead of 1", attempt.detail);
 }
 
 test "a failure becomes a verdict" {

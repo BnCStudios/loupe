@@ -14,7 +14,7 @@ const milliseconds = loupe.websocket.milliseconds;
 const files = [_]loupe.MemoryFile{
     .{ .path = "index.html", .body = "<!doctype html><title>home</title><h1 id=top>Hello</h1><button onclick=\"document.title = 'clicked'\">Go</button><script>setTimeout(() => { late.hidden = false }, 200)</script><p id=late hidden>late</p>" },
     .{ .path = "broken.html", .body = "<!doctype html><script>console.error('bad')</script>" },
-    .{ .path = "ticking.html", .body = "<!doctype html><script>setTimeout(() => fetch('/asked'), 300)</script>" },
+    .{ .path = "ticking.html", .body = "<!doctype html><script>setTimeout(() => { alert('Go on?'); fetch('/asked'); }, 300)</script>" },
 };
 
 const LIMIT_MS: u32 = 60_000;
@@ -243,10 +243,11 @@ test "requests are answered in order, idle pages go on, and nothing is left at t
     defer session.deinit();
     try session.open();
     _ = try session.ask("page.goto", .{ .page = "p1", .url = try session.url("/ticking.html") });
+    // The dialog stands in the way until the daemon has looked after the page.
     for (0..100) |_| {
         if (session.server.requestCount("/asked") > 0) break;
         try testing.io.sleep(.fromMilliseconds(50), .awake);
-    } else return error.TestTimerDidNotFire;
+    } else return error.TestDialogStillOpen;
 
     const slow = try session.send("page.waitForFunction", .{ .page = "p1", .expression = "new Promise((done) => setTimeout(() => done(true), 300))" });
     const quick = try session.send("page.title", .{ .page = "p1" });
