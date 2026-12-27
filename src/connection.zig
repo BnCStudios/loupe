@@ -296,6 +296,8 @@ pub const Session = struct {
     state: enum { open, crashed, closed } = .open,
     /// What was said about the last call that failed.
     problem: []u8 = &.{},
+    /// The number that the browser gave for that, if it was the browser.
+    problem_code: ?i64 = null,
     /// Whole messages, oldest first.
     queue: std.Deque([]u8) = .empty,
     queued_bytes: usize = 0,
@@ -322,6 +324,7 @@ pub const Session = struct {
 
     pub fn setProblem(self: *Session, text: []const u8) Allocator.Error!void {
         try self.setText(&self.problem, text);
+        self.problem_code = null;
     }
 
     fn setText(self: *Session, to: *[]u8, text: []const u8) Allocator.Error!void {
@@ -397,6 +400,7 @@ pub const Session = struct {
                 const reply = try parse(Value, arena, bytes);
                 if (member(reply, "error")) |refusal| {
                     try self.setProblem(string(member(refusal, "message")) orelse "no reason given");
+                    self.problem_code = integer(member(refusal, "code"));
                     return error.BrowserRefused;
                 }
                 return member(reply, "result") orelse error.UnexpectedReply;
@@ -517,6 +521,30 @@ pub fn integer(value: ?Value) ?i64 {
     };
 }
 
+/// Deepest value that `stringify` takes. The standard library does not go further.
+pub const MAX_DEPTH: usize = 256;
+
+/// A value as JSON. The caller frees it.
+pub fn stringify(gpa: Allocator, value: Value) error{ OutOfMemory, ValueTooDeep }![]u8 {
+    if (!isWithin(value, MAX_DEPTH)) return error.ValueTooDeep;
+    return std.json.Stringify.valueAlloc(gpa, value, .{});
+}
+
+fn isWithin(value: Value, depth: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (depth == 0) return false;
+            for (array.items) |item| if (!isWithin(item, depth - 1)) return false;
+        },
+        .object => |object| {
+            if (depth == 0) return false;
+            for (object.values()) |item| if (!isWithin(item, depth - 1)) return false;
+        },
+        else => {},
+    }
+    return true;
+}
+
 const testing = std.testing;
 
 test "members are read from whatever the browser sends" {
@@ -527,6 +555,26 @@ test "members are read from whatever the browser sends" {
     try testing.expectEqual(null, integer(member(parsed.value, "f")));
     try testing.expectEqual(null, string(member(parsed.value, "n")));
     try testing.expectEqual(null, member(member(parsed.value, "n"), "b"));
+}
+
+test "a value that is too deep is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]usize{ MAX_DEPTH, MAX_DEPTH + 1, 200_000 }) |depth| {
+        for ([_][2][]const u8{ .{ "[", "]" }, .{ "{\"a\":", "}" } }) |pair| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..depth) |_| try text.appendSlice(arena, pair[0]);
+            try text.append(arena, '1');
+            for (0..depth) |_| try text.appendSlice(arena, pair[1]);
+            const message = try std.mem.concat(arena, u8, &.{ "{\"id\":1,\"result\":", text.items, "}" });
+            _ = try parse(Connection.Head, arena, message);
+            const value = member(try parse(Value, arena, message), "result").?;
+            if (depth > MAX_DEPTH) {
+                try testing.expectError(error.ValueTooDeep, stringify(arena, value));
+            } else try testing.expectEqualStrings(text.items, try stringify(arena, value));
+        }
+    }
 }
 
 const Rig = struct {
@@ -586,9 +634,12 @@ test "commands are answered in any order" {
     var ids: [3]u32 = undefined;
     for (&ids, [_][]const u8{ "A.a", "B.b", "C.c" }) |*id, method| id.* = try root.send(method, .{ .x = @as(u8, 7) });
     try rig.expectCommand("{\"id\":1,\"method\":\"A.a\",\"params\":{\"x\":7}}");
-    try rig.loop.write("{\"id\":3,\"result\":{\"v\":\"three\"}}\x00{\"id\":1,\"result\":{\"v\":\"one\"}}\x00{\"id\":2,\"error\":{\"code\":-1,\"message\":\"no\"}}\x00");
+    try rig.loop.write("{\"id\":3,\"result\":{\"v\":\"three\"}}\x00{\"id\":1,\"result\":{\"v\":\"one\"}}\x00{\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}\x00");
     try testing.expectError(error.BrowserRefused, root.wait(arena, ids[1], soon(), {}));
     try testing.expectEqualStrings("no", root.problem);
+    try testing.expectEqual(-32601, root.problem_code);
+    try root.setProblem("own");
+    try testing.expectEqual(null, root.problem_code);
     try testing.expectEqualStrings("three", string(member(try root.wait(arena, ids[2], soon(), {}), "v")).?);
     try testing.expectEqualStrings("one", string(member(try root.wait(arena, ids[0], soon(), {}), "v")).?);
     try testing.expectEqual(0, rig.connection.pending.count());
@@ -621,6 +672,7 @@ test "sessions share a connection and nothing else" {
     try testing.expectError(error.BrowserRefused, two.wait(arena, of_two, soon(), &second));
     try testing.expectEqualStrings("ac", second.seen());
     try testing.expectEqualStrings("second", two.problem);
+    try testing.expectEqual(null, two.problem_code);
     try testing.expectEqualStrings("", one.problem);
     try testing.expectEqual(0, one.events_dropped + two.events_dropped);
 }

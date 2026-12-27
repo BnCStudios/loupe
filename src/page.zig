@@ -201,7 +201,8 @@ pub const Page = struct {
 
     /// The value of a JavaScript expression as JSON, or `null` for one that JSON
     /// does not have, such as `undefined`. Waits for promises. The caller frees it.
-    /// After `error.ScriptFailed`, `problem` has the exception.
+    /// After `error.ScriptFailed`, `problem` has the exception. More than 256 values in
+    /// each other are `error.ValueTooDeep`.
     pub fn evalJson(self: *Page, expression: []const u8) ![]u8 {
         return self.evalJsonUntil(expression, milliseconds(self.io, self.timeout_ms));
     }
@@ -229,7 +230,7 @@ pub const Page = struct {
             return error.ScriptFailed;
         }
         const value = member(object, "value") orelse return self.gpa.dupe(u8, "null");
-        return std.json.Stringify.valueAlloc(self.gpa, value, .{});
+        return connections.stringify(self.gpa, value);
     }
 
     /// The value of a JavaScript expression as a `T`. Free it with `deinit`.
@@ -530,7 +531,10 @@ fn describeArguments(arena: Allocator, args: ?Value) Allocator.Error![]const u8 
 
 /// A `RemoteObject` as the console would show it.
 fn describe(arena: Allocator, object: Value) Allocator.Error![]const u8 {
-    if (member(object, "value")) |value| return string(value) orelse std.json.Stringify.valueAlloc(arena, value, .{});
+    if (member(object, "value")) |value| return string(value) orelse connections.stringify(arena, value) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.ValueTooDeep => "(too deep)",
+    };
     for ([_][]const u8{ "description", "unserializableValue", "type" }) |name| if (string(member(object, name))) |text| return text;
     return "";
 }

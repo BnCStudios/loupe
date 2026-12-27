@@ -63,20 +63,28 @@ fn expectJson(page: *loupe.Page, expression: []const u8, json: []const u8) !void
     try testing.expectEqualStrings(json, text);
 }
 
-/// The number of things in a list that the browser itself gives.
-fn count(browser: *loupe.Browser, method: []const u8, name: []const u8) !usize {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const reply = try browser.control.call(arena_state.allocator(), method, struct {}{}, loupe.websocket.milliseconds(testing.io, 10_000), {});
-    return loupe.connection.member(reply, name).?.array.items.len;
+/// A list that the browser itself gives.
+fn list(arena: Allocator, browser: *loupe.Browser, method: []const u8, name: []const u8) ![]const std.json.Value {
+    const reply = try browser.control.call(arena, method, struct {}{}, loupe.websocket.milliseconds(testing.io, 10_000), {});
+    return loupe.connection.member(reply, name).?.array.items;
 }
 
 fn contextCount(browser: *loupe.Browser) !usize {
-    return count(browser, "Target.getBrowserContexts", "browserContextIds");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    return (try list(arena_state.allocator(), browser, "Target.getBrowserContexts", "browserContextIds")).len;
 }
 
-fn targetCount(browser: *loupe.Browser) !usize {
-    return count(browser, "Target.getTargets", "targetInfos");
+/// Only those of the tests, because some browsers open and close tabs of their own.
+fn tabCount(browser: *loupe.Browser) !usize {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var count: usize = 0;
+    for (try list(arena_state.allocator(), browser, "Target.getTargets", "targetInfos")) |target| {
+        const url = loupe.connection.string(loupe.connection.member(target, "url")).?;
+        if (std.mem.eql(u8, url, "about:blank") or std.mem.startsWith(u8, url, "http://127.0.0.1:")) count += 1;
+    }
+    return count;
 }
 
 test "pages of one browser take turns" {
@@ -163,7 +171,7 @@ test "contexts are gone with what they belong to" {
         errdefer std.debug.print("with a {t}\n", .{transport});
         const browser = &stand.browser;
         const contexts = try contextCount(browser);
-        const targets = try targetCount(browser);
+        const tabs = try tabCount(browser);
         for (0..3) |_| {
             var page = try browser.openPage();
             defer page.deinit();
@@ -199,9 +207,9 @@ test "contexts are gone with what they belong to" {
         try testing.expectError(error.Timeout, browser.openPage());
         browser.timeout_ms = timeout_ms;
         var tries: usize = 0;
-        while (try contextCount(browser) != contexts or try targetCount(browser) != targets) : (tries += 1) {
+        while (try contextCount(browser) != contexts or try tabCount(browser) != tabs) : (tries += 1) {
             if (tries == 100) {
-                std.debug.print("{d} contexts and {d} targets, not {d} and {d}\n", .{ try contextCount(browser), try targetCount(browser), contexts, targets });
+                std.debug.print("{d} contexts and {d} tabs, not {d} and {d}\n", .{ try contextCount(browser), try tabCount(browser), contexts, tabs });
                 return error.ContextStaysBehind;
             }
             try testing.io.sleep(.fromMilliseconds(50), .awake);
@@ -242,7 +250,7 @@ test "a browser that already runs is used and left as it was" {
     try own.navigate(stand.url);
     try expectJson(&own, "document.cookie = 'mark=mine'", "\"mark=mine\"");
     const contexts = try contextCount(&stand.browser);
-    const targets = try targetCount(&stand.browser);
+    const tabs = try tabCount(&stand.browser);
 
     const http = try stand.endpoint();
     defer testing.allocator.free(http);
@@ -273,7 +281,7 @@ test "a browser that already runs is used and left as it was" {
             try testing.expectEqual(contexts + 1, try contextCount(&stand.browser));
         }
         try testing.expectEqual(contexts, try contextCount(&stand.browser));
-        try testing.expectEqual(targets, try targetCount(&stand.browser));
+        try testing.expectEqual(tabs, try tabCount(&stand.browser));
         try expectJson(&own, "document.cookie", "\"mark=mine\"");
     }
     try testing.expectError(error.TlsUnsupported, loupe.Browser.connectOverCDP(testing.allocator, testing.io, "https://127.0.0.1:1", .{}));
