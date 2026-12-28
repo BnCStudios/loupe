@@ -432,7 +432,7 @@ const Daemon = struct {
                 const has_more = entry.page.pump(1) catch |err| {
                     if (err == error.Canceled) return err;
                     entry.failures = switch (err) {
-                        error.PageCrashed, error.ConnectionClosed => MAX_FAILURES,
+                        error.PageCrashed, error.PageClosed, error.ConnectionClosed => MAX_FAILURES,
                         else => entry.failures + 1,
                     };
                     std.log.warn("p{d}: {t} {s}", .{ entry.number, err, entry.page.problem() });
@@ -504,7 +504,7 @@ const Daemon = struct {
 
     fn sendFailure(self: *Daemon, arena: Allocator, id: Value, err: anyerror) !void {
         if (err == error.InvalidParams) return self.sendError(arena, id, -32602, "InvalidParams", self.detail);
-        const problem = if (self.detail.len > 0) self.detail else if (self.page) |entry| entry.page.problem() else if (self.browser) |browser| browser.control.problem else "";
+        const problem = if (self.detail.len > 0) self.detail else if (self.page) |entry| entry.page.problem() else if (self.browser) |browser| browser.problem() else "";
         const kind = kindOf(err);
         // An error without a name of its own is at least said in the text.
         const detail = if (std.mem.eql(u8, kind, @errorName(err))) problem else try std.fmt.allocPrint(arena, "{t}{s}{s}", .{ err, if (problem.len > 0) ": " else "", problem });
@@ -575,7 +575,7 @@ const Daemon = struct {
             return err;
         };
         self.browser = &entry.browser;
-        try entry.browser.control.setProblem("");
+        try entry.browser.control.root.setProblem("");
         return entry;
     }
 
@@ -585,7 +585,7 @@ const Daemon = struct {
             return err;
         };
         self.browser = &entry.owner.browser;
-        try entry.owner.browser.control.setProblem("");
+        try entry.owner.browser.control.root.setProblem("");
         return entry;
     }
 
@@ -820,10 +820,10 @@ const methods = struct {
         d.is_over = true;
     }
 
-    // TODO after the transport lane: `transport: @FieldType(browsers.Options, "transport") = .websocket`.
     pub fn @"browser.launch"(d: *Daemon, arena: Allocator, p: struct {
         executable: ?[]const u8 = null,
         args: []const []const u8 = &.{},
+        transport: @FieldType(browsers.Options, "transport") = .websocket,
         hasNoSandbox: bool = false,
         profileParent: ?[]const u8 = null,
         timeoutMs: u32 = 30_000,
@@ -836,6 +836,7 @@ const methods = struct {
         entry.* = .{ .browser = Browser.launch(d.gpa, d.io, d.environ_map, .{
             .executable = p.executable,
             .extra_args = p.args,
+            .transport = p.transport,
             .has_no_sandbox = p.hasNoSandbox,
             .profile_parent = p.profileParent orelse temporaryDir(d.environ_map),
             .timeout_ms = p.timeoutMs,
@@ -869,6 +870,23 @@ const methods = struct {
         d.contexts.add(entry);
         errdefer d.closeContext(entry);
         if (p.storageState) |state| try d.withPage(arena, entry, storage.importState, .{state});
+        return .{ .context = try Table(ContextEntry, "c").name(arena, entry) };
+    }
+
+    /// The same handle each time, as long as it is not closed.
+    pub fn @"browser.defaultContext"(d: *Daemon, arena: Allocator, p: OnBrowser) !struct { context: []const u8 } {
+        const owner = try d.useBrowser(p.browser);
+        const known = for (d.contexts.list.items) |own| {
+            if (own.owner == owner and own.context.id.len == 0) break own;
+        } else null;
+        const entry = known orelse made: {
+            try d.contexts.reserve(d.gpa);
+            const own = try d.gpa.create(ContextEntry);
+            errdefer d.gpa.destroy(own);
+            own.* = .{ .owner = owner, .context = try owner.browser.defaultContext() };
+            d.contexts.add(own);
+            break :made own;
+        };
         return .{ .context = try Table(ContextEntry, "c").name(arena, entry) };
     }
 
@@ -1101,14 +1119,14 @@ const methods = struct {
             break :result try browser.control.call(arena, p.method, p.params, milliseconds(d.io, p.timeoutMs orelse browser.timeout_ms), {});
         };
         // The JSON writer has a limit, and the browser has none.
-        if (!params_module.isShallowValue(result, params_module.MAX_DEPTH)) return error.ReplyTooDeep;
+        if (!params_module.isShallowValue(result, params_module.MAX_DEPTH)) return error.ValueTooDeep;
         return .{ .result = result };
     }
 
     pub fn @"probe.run"(d: *Daemon, arena: Allocator, p: struct { browser: []const u8, timeoutMs: u32 = 5_000 }) !probe.Report {
         if (p.timeoutMs == 0) return d.invalid("params.timeoutMs: has to be more than 0");
         const entry = try d.useBrowser(p.browser);
-        return probe.run(arena, d.io, entry.browser.port, .{ .timeout_ms = p.timeoutMs });
+        return probe.run(arena, entry.browser.control, .{ .timeout_ms = p.timeoutMs });
     }
 };
 
@@ -1138,10 +1156,34 @@ fn temporaryDir(environ_map: *const Environ.Map) []const u8 {
 /// Names that clients may rely on, see `docs/protocol.md`. They are those of the
 /// errors in Zig, and other errors are `Other`.
 const error_kinds = [_][]const u8{
-    "AlreadyInitialized", "AmbiguousLocator",    "BrowserExited",     "BrowserNotFound", "BrowserRefused", "Canceled",            "ConnectionClosed",
-    "ElementNotFound",    "ElementNotClickable", "ExpectationFailed", "OutOfMemory",     "PageCrashed",    "PageUnreachable",     "ReplyTooDeep",
-    "ScriptFailed",       "Timeout",             "TooManyHandles",    "UnexpectedReply", "UnknownHandle",  "UnknownRouteRequest", "UnsupportedProtocol",
+    "AlreadyInitialized",
+    "AmbiguousLocator",
+    "BrowserExited",
+    "BrowserNotFound",
+    "BrowserRefused",
+    "Canceled",
+    "ConnectionClosed",
+    "ElementNotClickable",
+    "ElementNotFound",
+    "EndpointRefused",
+    "EventsLost",
+    "ExpectationFailed",
+    "InvalidEndpoint",
     "NotImplemented",
+    "OutOfMemory",
+    "PageClosed",
+    "PageCrashed",
+    "PageUnreachable",
+    "PipeUnsupported",
+    "ScriptFailed",
+    "Timeout",
+    "TlsUnsupported",
+    "TooManyHandles",
+    "UnexpectedReply",
+    "UnknownHandle",
+    "UnknownRouteRequest",
+    "UnsupportedProtocol",
+    "ValueTooDeep",
 };
 
 fn kindOf(err: anyerror) []const u8 {

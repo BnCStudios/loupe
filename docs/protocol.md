@@ -96,12 +96,15 @@ unless given. Methods of a page or locator take a `timeoutMs` for this one reque
 | `ExpectationFailed` | from `expect.*`, with what was expected and what was there last |
 | `ScriptFailed` | the script threw, `detail` has the exception |
 | `PageUnreachable` | the address could not be loaded |
-| `PageCrashed` | close the page and open another one |
+| `PageCrashed`, `PageClosed` | close the page and open another one |
+| `EventsLost` | too much happened in the page while others were used. The request may have been done or not. |
 | `BrowserRefused` | `detail` has the words of the browser |
 | `BrowserNotFound`, `BrowserExited` | from `browser.launch`, with the last words of the browser |
+| `PipeUnsupported` | the system has no pipes for `"transport": "pipe"` |
+| `InvalidEndpoint`, `TlsUnsupported`, `EndpointRefused` | from `browser.connectOverCDP` |
 | `ConnectionClosed` | the browser has gone |
 | `UnexpectedReply` | the browser sent something that makes no sense |
-| `ReplyTooDeep` | the result of `cdp.send` is nested deeper than `limits.depth` |
+| `ValueTooDeep` | the value from the browser is nested deeper than 256, or than `limits.depth` for `cdp.send` |
 | `UnknownHandle`, `TooManyHandles` | |
 | `UnknownRouteRequest` | `route.decide` for something that does not wait, or no longer |
 | `NotInitialized`, `AlreadyInitialized`, `UnsupportedProtocol` | |
@@ -118,16 +121,24 @@ Clients should expect kinds that are not in this list.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `browser.launch` | `executable?`, `args?`, `hasNoSandbox?`, `profileParent?`, `timeoutMs?` | `{browser}` |
+| `browser.launch` | `executable?`, `args?`, `transport?`: `websocket` or `pipe`, `hasNoSandbox?`, `profileParent?`, `timeoutMs?` | `{browser}` |
 | `browser.connectOverCDP` | `endpoint`, `timeoutMs?` | `{browser}` |
 | `browser.newContext` | `browser`, `storageState?` | `{context}` |
+| `browser.defaultContext` | `browser` | `{context}` |
 | `browser.close` | `browser` | `null` |
 | `probe.run` | `browser`, `timeoutMs?` for each call | the report of `loupe probe --json` |
 
 Without `executable`, `CHROME`, `PATH` and the usual places are searched. `hasNoSandbox` is needed as root and in some
 containers, and only right for pages that you trust. The profile is made in `profileParent`, by default the directory for
 temporary files, and is removed when the browser is closed. `endpoint` is `http://127.0.0.1:9222` or the `ws://` address of
-a browser, and `browser.close` leaves such a browser running.
+a browser, and `browser.close` leaves such a browser running, without the contexts that were made here.
+
+With the `websocket` transport the browser listens on a port that every program of this machine can connect to. With `pipe`
+nobody else can, but not every system has it (`PipeUnsupported`).
+
+`browser.defaultContext` gives the context that the browser started with. For a browser that already runs it has the cookies
+of its user, who sees what happens there. The same handle comes back until it is closed. Closing it closes the pages that
+were opened through it, and keeps the cookies.
 
 ## Contexts
 

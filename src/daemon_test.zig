@@ -18,6 +18,8 @@ const files = [_]loupe.MemoryFile{
 };
 
 const LIMIT_MS: u32 = 60_000;
+/// Longest time for the daemon to end.
+const END_MS: u32 = 20_000;
 
 /// One direction between the client and the daemon.
 const Channel = struct {
@@ -102,6 +104,7 @@ const Session = struct {
     to: Channel,
     from: Channel,
     task: Io.Future(void),
+    is_over: Io.Event = .unset,
     last_id: u32 = 0,
     /// The profile is made in here, and should be gone in the end.
     profiles: testing.TmpDir,
@@ -114,6 +117,7 @@ const Session = struct {
         self.profiles = testing.tmpDir(.{ .iterate = true });
         self.to.init();
         self.from.init();
+        self.is_over = .unset;
         self.task = try testing.io.concurrent(run, .{self});
         _ = try self.ask("initialize", .{ .protocolVersion = 1 });
     }
@@ -121,14 +125,17 @@ const Session = struct {
     fn run(self: *Session) void {
         loupe.daemon.serve(testing.allocator, testing.io, &self.environ, &self.to.interface, &self.from.writer, .{}) catch |err| std.debug.print("daemon: {t}\n", .{err});
         self.from.close();
+        self.is_over.set(testing.io);
     }
 
-    /// Ends the input, waits for the daemon and looks for what it left behind.
+    /// Ends the input, waits for the daemon and looks for what it left behind. The
+    /// test runner would wait for a browser that is left, so that this has to be the
+    /// end of it.
     fn finish(self: *Session) !void {
         self.to.close();
-        self.task.await(testing.io);
+        self.is_over.waitTimeout(testing.io, milliseconds(testing.io, END_MS)) catch |err| std.debug.panic("the daemon goes on: {t}", .{err});
         var entries = self.profiles.dir.iterate();
-        try testing.expectEqual(null, try entries.next(testing.io));
+        if (try entries.next(testing.io)) |entry| std.debug.panic("a browser is left behind, with the profile {s}", .{entry.name});
     }
 
     fn deinit(self: *Session) void {
@@ -181,9 +188,9 @@ const Session = struct {
     }
 
     /// Launches a browser and opens `p1` in `c1` of `b1`.
-    fn open(self: *Session) !void {
+    fn open(self: *Session, transport: []const u8) !void {
         const parent = try self.profiles.dir.realPathFileAlloc(testing.io, ".", self.arena_state.allocator());
-        const launched = try self.ask("browser.launch", .{ .hasNoSandbox = true, .profileParent = parent });
+        const launched = try self.ask("browser.launch", .{ .hasNoSandbox = true, .profileParent = parent, .transport = transport });
         try testing.expectEqualStrings("b1", string(member(launched, "browser")).?);
         try testing.expectEqualStrings("c1", string(member(try self.ask("browser.newContext", .{ .browser = "b1" }), "context")).?);
         try testing.expectEqualStrings("p1", string(member(try self.ask("context.newPage", .{ .context = "c1" }), "page")).?);
@@ -194,7 +201,7 @@ test "a client opens, reads and closes a page" {
     var session: Session = undefined;
     try session.init();
     defer session.deinit();
-    try session.open();
+    try session.open("websocket");
 
     _ = try session.ask("page.goto", .{ .page = "p1", .url = try session.url("/") });
     try testing.expectEqualStrings("home", string(member(try session.ask("page.title", .{ .page = "p1" }), "title")).?);
@@ -241,7 +248,7 @@ test "requests are answered in order, idle pages go on, and nothing is left at t
     var session: Session = undefined;
     try session.init();
     defer session.deinit();
-    try session.open();
+    try session.open("pipe");
     _ = try session.ask("page.goto", .{ .page = "p1", .url = try session.url("/ticking.html") });
     // The dialog stands in the way until the daemon has looked after the page.
     for (0..100) |_| {
@@ -275,7 +282,7 @@ test "the probe finds what Chromium has" {
     var session: Session = undefined;
     try session.init();
     defer session.deinit();
-    try session.open();
+    try session.open("pipe");
     const report = try session.ask("probe.run", .{ .browser = "b1" });
     try testing.expectEqual(false, member(report, "connectionLost").?.bool);
     try testing.expectEqual(0, member(member(report, "counts"), "not_run").?.integer);
@@ -288,6 +295,105 @@ test "the probe finds what Chromium has" {
     }
     // It leaves the pages of others alone.
     _ = try session.ask("page.title", .{ .page = "p1" });
+}
+
+/// A browser that somebody else has started.
+const Other = struct {
+    browser: loupe.Browser,
+    address: []const u8,
+
+    fn start(arena: Allocator, environ: *const std.process.Environ.Map) !Other {
+        var browser: loupe.Browser = try .launch(testing.allocator, testing.io, environ, .{ .has_no_sandbox = true, .profile_parent = ".zig-cache/loupe-daemon" });
+        errdefer browser.deinit();
+        // Its first line is the port.
+        const path = try std.fs.path.join(arena, &.{ browser.profile, "DevToolsActivePort" });
+        const text = try Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1024));
+        const port, _ = std.mem.cutScalar(u8, text, '\n') orelse return error.TestNoPort;
+        return .{ .browser = browser, .address = try std.mem.concat(arena, u8, &.{ "http://127.0.0.1:", port }) };
+    }
+
+    /// It is still there, and nothing was left open in it.
+    fn check(self: *Other, arena: Allocator) !void {
+        const reply = try self.browser.control.call(arena, "Target.getTargets", struct {}{}, milliseconds(testing.io, 10_000), {});
+        var pages: usize = 0;
+        for (member(reply, "targetInfos").?.array.items) |info| pages += @intFromBool(std.mem.eql(u8, string(member(info, "type")).?, "page"));
+        try testing.expectEqual(1, pages);
+    }
+};
+
+test "a browser that already runs is used and left alone" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    const arena = session.arena_state.allocator();
+    var other: Other = try .start(arena, &session.environ);
+    defer other.browser.deinit();
+
+    _ = try session.expectKind("InvalidEndpoint", "browser.connectOverCDP", .{ .endpoint = "127.0.0.1" });
+    _ = try session.expectKind("TlsUnsupported", "browser.connectOverCDP", .{ .endpoint = "wss://127.0.0.1:1/a" });
+    try testing.expectEqualStrings("b1", string(member(try session.ask("browser.connectOverCDP", .{ .endpoint = other.address }), "browser")).?);
+    for (0..2) |_| try testing.expectEqualStrings("c1", string(member(try session.ask("browser.defaultContext", .{ .browser = "b1" }), "context")).?);
+    try testing.expectEqualStrings("c2", string(member(try session.ask("browser.newContext", .{ .browser = "b1" }), "context")).?);
+    for ([_][]const u8{ "c1", "c2" }, [_][]const u8{ "p1", "p2" }) |context, page| {
+        _ = try session.ask("context.newPage", .{ .context = context });
+        _ = try session.ask("page.goto", .{ .page = page, .url = try session.url("/") });
+        _ = try session.ask("page.evaluate", .{ .page = page, .function = "(name) => { document.cookie = name + '=1' }", .arg = context });
+    }
+    // Only the default context is that of the browser itself.
+    const cookies = try other.browser.control.call(arena, "Storage.getCookies", struct {}{}, milliseconds(testing.io, 10_000), {});
+    try testing.expectEqual(1, member(cookies, "cookies").?.array.items.len);
+    try testing.expectEqualStrings("c1", string(member(member(cookies, "cookies").?.array.items[0], "name")).?);
+    try session.finish();
+    try other.check(arena);
+}
+
+test "a benchmark of browsers that were started in all three ways" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ = try testing.environ.createMap(gpa);
+    defer environ.deinit();
+    var other: Other = try .start(arena, &environ);
+    defer other.browser.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const executable = try loupe.findExecutable(arena, io, &environ);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var log: Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    const status = try loupe.bench.main(gpa, io, &environ, &.{
+        "--browser",                                                          try std.fmt.allocPrintSentinel(arena, "piped={s}", .{executable}, 0),
+        "--browser",                                                          try std.fmt.allocPrintSentinel(arena, "template={s},--headless,--no-sandbox,--no-first-run,--use-mock-keychain,--user-data-dir={s}/profile,--remote-debugging-port={{port}},about:blank", .{ executable, root }, 0),
+        "--browser",                                                          try std.fmt.allocPrintSentinel(arena, "attached={s}", .{other.address}, 0),
+        "--browser",                                                          try std.fmt.allocPrintSentinel(arena, "missing={s}/none,{{port}}", .{root}, 0),
+        "--pid",                                                              try std.fmt.allocPrintSentinel(arena, "attached={d}", .{other.browser.process.id.?}, 0),
+        "--samples",                                                          "2",
+        "--warmups",                                                          "0",
+        "--scenario",                                                         "navigate",
+        "--scenario",                                                         "fetch",
+        "--transport",                                                        "pipe",
+        "--no-sandbox",                                                       "--json",
+        try std.fmt.allocPrintSentinel(arena, "{s}/report.json", .{root}, 0),
+    }, &out.writer, &log.writer);
+    errdefer std.debug.print("{s}\n{s}\n", .{ log.written(), out.written() });
+    try testing.expectEqual(0, status);
+    const report = try std.json.parseFromSliceLeaky(loupe.bench.Report, arena, try tmp.dir.readFileAlloc(io, "report.json", arena, .limited(1024 * 1024)), .{});
+    try testing.expectEqual(2, report.scenarios.len);
+    for (report.scenarios) |scenario| {
+        for (scenario.results[0..3]) |result| {
+            try testing.expectEqual(.ok, result.verdict);
+            try testing.expect(result.peakRssBytes.? > 0 and result.cpuMsPerSample != null);
+        }
+        try testing.expectEqual(.failed, scenario.results[3].verdict);
+        try testing.expectEqual(null, scenario.results[3].timesMs);
+    }
+    try testing.expectEqual(4, report.comparisons.len);
+    try other.check(arena);
 }
 
 test "a benchmark of one browser under two names" {

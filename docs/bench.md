@@ -14,11 +14,11 @@ The name is free. The first browser is the one that the others are compared with
 | | |
 |---|---|
 | `/path/to/chrome[,arg...]` | started as `Browser.launch` does, with your arguments after its own |
-| `/path/to/other,arg,{port}[,arg...]` | started with just these arguments. `{port}` becomes a free port, and the bench waits until `/json/version` answers there. For browsers that do not know the arguments of Chromium. |
+| `/path/to/other,arg,{port}[,arg...]` | started with just these arguments. `{port}` becomes a free port, and the bench tries until it can connect there, for at most `--timeout`. For browsers that do not know the arguments of Chromium. |
 | `http://127.0.0.1:9222` | runs already, and is left running. `--pid NAME=PID` names the process to measure. |
 
-A comma that belongs to an argument is written as `\,`, as in `--window-size=800\,600`. `--no-sandbox` applies to browsers
-of the first kind.
+A comma that belongs to an argument is written as `\,`, as in `--window-size=800\,600`. `--no-sandbox` and
+`--transport pipe` apply to browsers of the first kind. One that does not start is not tried again.
 
 All browsers stay open for the whole run. What an idle one does in the background slows down the others and counts as
 its own CPU time.
@@ -86,7 +86,7 @@ that does nothing else.
     {
       "schemaVersion": 1, "loupeVersion": "0.1.0",
       "host": {"name", "os", "release", "arch", "cpus"},
-      "options": {"samples", "warmups", "seed", "timeoutMs"},
+      "options": {"samples", "warmups", "seed", "timeoutMs", "transport"},
       "percentileMethod": "nearest-rank",
       "browsers": [{"name", "kind": "launch" | "template" | "attach", "product"}],
       "scenarios": [{"name", "description", "results": [{
@@ -99,7 +99,7 @@ The program ends with 0 when the run is complete, whatever the verdicts are, and
 
 # `loupe probe`
 
-    loupe probe [--json] [--timeout MS] [--no-sandbox] (--connect URL | --executable PATH)
+    loupe probe [--json] [--timeout MS] (--connect URL | --executable PATH [--no-sandbox] [--transport websocket|pipe])
 
 Tells which methods of the DevTools protocol a browser has, among those that loupe uses or a client that looks like Playwright
 would need. Each one is called once with something harmless, in a context and a page of its own. Without a context of its own
@@ -108,9 +108,9 @@ the methods that change cookies are left out.
 | | |
 |---|---|
 | `supported` | it answered as it should, or refused for a reason that shows that it knows the method |
-| `unsupported` | the browser does not know the method: error -32601, or words that mean the same |
+| `unsupported` | the browser does not know the method: error -32601, or words that mean the same, such as `'DOM.focus' wasn't found` or `UnknownMethod`. That a node or a session is not found does not count. |
 | `failed` | the browser knows it, but refused, took too long, or gave something else than it should |
 | `not_run` | not tried, because something that it needs is missing, the connection was lost, or two minutes were over |
 
-A method may come twice when it is called in two ways. `connectionLost` says that the browser went away. The call that was made
+`detail` has the code and the words of the browser. A method may come twice when it is called in two ways. `connectionLost` says that the browser went away. The call that was made
 then is `failed`, and the program ends with 1.

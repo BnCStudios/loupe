@@ -8,7 +8,8 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Io = std.Io;
-const Browser = @import("browser.zig").Browser;
+const browsers = @import("browser.zig");
+const Browser = browsers.Browser;
 const connection = @import("connection.zig");
 const Page = @import("page.zig").Page;
 const probe = @import("probe.zig");
@@ -308,24 +309,29 @@ const Contender = struct {
     /// Null after it has failed, until it is needed again.
     browser: ?*Browser = null,
     child: ?std.process.Child = null,
+    start_error: ?anyerror = null,
 
     fn open(self: *Contender, bench: *Bench) !*Browser {
         if (self.browser) |browser| return browser;
-        errdefer self.close(bench);
+        // One that did not start once is not waited for again.
+        if (self.start_error) |err| return err;
+        return self.openNow(bench) catch |err| {
+            self.start_error = err;
+            self.close(bench);
+            return err;
+        };
+    }
+
+    fn openNow(self: *Contender, bench: *Bench) !*Browser {
         const browser = try bench.gpa.create(Browser);
         errdefer bench.gpa.destroy(browser);
         const options = &bench.options;
         switch (self.source) {
             .launch => |argv| {
-                browser.* = try .launch(bench.gpa, bench.io, bench.environ_map, .{ .executable = argv[0], .extra_args = argv[1..], .has_no_sandbox = options.has_no_sandbox, .timeout_ms = options.timeout_ms, .log = bench.log });
+                browser.* = try .launch(bench.gpa, bench.io, bench.environ_map, .{ .executable = argv[0], .extra_args = argv[1..], .has_no_sandbox = options.has_no_sandbox, .transport = options.transport, .timeout_ms = options.timeout_ms, .log = bench.log });
                 if (builtin.os.tag != .windows) self.pid = browser.process.id;
             },
-            .template => |argv| {
-                const port = try freePort(bench.io);
-                try self.spawn(bench, argv, port);
-                const address = try std.fmt.allocPrint(bench.arena, "http://127.0.0.1:{d}", .{port});
-                browser.* = try .connectOverCDP(bench.gpa, bench.io, address, .{ .timeout_ms = options.timeout_ms });
-            },
+            .template => |argv| browser.* = try self.start(bench, argv),
             .attach => |address| browser.* = try .connectOverCDP(bench.gpa, bench.io, address, .{ .timeout_ms = options.timeout_ms }),
         }
         self.browser = browser;
@@ -334,19 +340,19 @@ const Contender = struct {
         return browser;
     }
 
-    fn spawn(self: *Contender, bench: *Bench, template: []const []const u8, port: u16) !void {
-        const digits = try std.fmt.allocPrint(bench.arena, "{d}", .{port});
+    /// Starts a program that is no Chromium, and connects as soon as it listens.
+    fn start(self: *Contender, bench: *Bench, template: []const []const u8) !Browser {
+        const port = try std.fmt.allocPrint(bench.arena, "{d}", .{try freePort(bench.io)});
         const argv = try bench.arena.alloc([]const u8, template.len);
-        for (argv, template) |*own, arg| own.* = try std.mem.replaceOwned(u8, bench.arena, arg, "{port}", digits);
+        for (argv, template) |*own, arg| own.* = try std.mem.replaceOwned(u8, bench.arena, arg, "{port}", port);
         self.child = try std.process.spawn(bench.io, .{ .argv = argv, .environ_map = bench.environ_map, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
         if (builtin.os.tag != .windows) self.pid = self.child.?.id;
+        const address = try std.mem.concat(bench.arena, u8, &.{ "http://127.0.0.1:", port });
         const timeout = milliseconds(bench.io, bench.options.timeout_ms);
         while (true) {
-            if (probe.version(bench.arena, bench.io, port, timeout)) |_| return else |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Timeout => return err,
-                else => {},
-            }
-            if (timeout.toDurationFromNow(bench.io).?.raw.nanoseconds <= 0) return error.Timeout;
+            const failure = if (Browser.connectOverCDP(bench.gpa, bench.io, address, .{ .timeout_ms = bench.options.timeout_ms })) |browser| return browser else |err| err;
+            if (failure == error.OutOfMemory or failure == error.Canceled) return failure;
+            if (timeout.toDurationFromNow(bench.io).?.raw.nanoseconds <= 0) return failure;
             try bench.io.sleep(.fromMilliseconds(POLL_MS), .awake);
         }
     }
@@ -383,6 +389,8 @@ fn freePort(io: Io) !u16 {
 const Tally = struct {
     verdict: ?Verdict = null,
     detail: []const u8 = "",
+    /// The browser refused because it does not have the method.
+    is_unknown: bool = false,
     times: std.ArrayList(u64) = .empty,
     first: ?process_tree.Usage = null,
     last: ?process_tree.Usage = null,
@@ -411,6 +419,8 @@ pub const Options = struct {
     seed: u64 = 1,
     timeout_ms: u32 = 30_000,
     has_no_sandbox: bool = false,
+    /// For browsers that are started like Chromium.
+    transport: @FieldType(browsers.Options, "transport") = .websocket,
     /// Only these, or all if it is empty.
     scenarios: []const []const u8 = &.{},
 };
@@ -420,7 +430,7 @@ pub const Report = struct {
     schemaVersion: u32 = SCHEMA_VERSION,
     loupeVersion: []const u8,
     host: Host,
-    options: struct { samples: u32, warmups: u32, seed: u64, timeoutMs: u32 },
+    options: struct { samples: u32, warmups: u32, seed: u64, timeoutMs: u32, transport: []const u8 },
     percentileMethod: []const u8 = "nearest-rank",
     browsers: []const BrowserInfo,
     scenarios: []const ScenarioResult,
@@ -481,7 +491,7 @@ const Bench = struct {
         return .{
             .loupeVersion = @import("root.zig").version,
             .host = try describeHost(self.arena),
-            .options = .{ .samples = options.samples, .warmups = options.warmups, .seed = options.seed, .timeoutMs = options.timeout_ms },
+            .options = .{ .samples = options.samples, .warmups = options.warmups, .seed = options.seed, .timeoutMs = options.timeout_ms, .transport = @tagName(options.transport) },
             .browsers = infos,
             .scenarios = results,
             .comparisons = comparisons.items,
@@ -501,7 +511,7 @@ const Bench = struct {
                 if (tally.verdict != null) continue;
                 self.sample(scenario, contender, tally, round >= self.options.warmups) catch |err| {
                     if (err == error.Canceled or err == error.OutOfMemory) return err;
-                    tally.verdict = verdictOf(err, tally.detail);
+                    tally.verdict = verdictOf(err, tally.is_unknown);
                     if (tally.detail.len == 0) tally.detail = @errorName(err);
                     // The next scenario starts with a new one.
                     if (tally.verdict == .failed) contender.close(self);
@@ -523,7 +533,8 @@ const Bench = struct {
         };
         if (is_counted and tally.times.items.len == 0) tally.first = try contender.measure(self);
         var page = browser.openPage() catch |err| {
-            tally.detail = try std.fmt.allocPrint(self.arena, "cannot open a page: {t} {s}", .{ err, browser.control.problem });
+            tally.is_unknown = err == error.BrowserRefused and probe.isUnknown(null, browser.control.root.problem_code, browser.problem());
+            tally.detail = try std.fmt.allocPrint(self.arena, "cannot open a page: {t} {s}", .{ err, browser.problem() });
             return err;
         };
         defer page.deinit();
@@ -533,6 +544,7 @@ const Bench = struct {
         defer scratch.deinit();
         var attempt: Attempt = .{ .gpa = self.gpa, .arena = scratch.allocator(), .io = self.io, .page = &page, .server = self.server, .number = self.attempts };
         scenario.run(&attempt) catch |err| {
+            tally.is_unknown = err == error.BrowserRefused and probe.isUnknown(null, page.session.problem_code, page.problem());
             tally.detail = if (err == error.WrongValue) try self.arena.dupe(u8, attempt.detail) else try std.fmt.allocPrint(self.arena, "{t} {s}", .{ err, page.problem() });
             return err;
         };
@@ -547,13 +559,9 @@ fn isChosen(names: []const []const u8, name: []const u8) bool {
     } else false;
 }
 
-fn verdictOf(err: anyerror, detail: []const u8) Verdict {
-    return switch (err) {
-        error.WrongValue => .wrong,
-        error.NotImplemented => .unsupported,
-        error.BrowserRefused => if (probe.isUnknown(null, detail)) .unsupported else .failed,
-        else => .failed,
-    };
+fn verdictOf(err: anyerror, is_unknown: bool) Verdict {
+    if (is_unknown or err == error.NotImplemented) return .unsupported;
+    return if (err == error.WrongValue) .wrong else .failed;
 }
 
 /// The order of the browsers in a round. The seed shuffles them once. Then every
@@ -674,6 +682,7 @@ pub const usage =
     \\  --seed N            for the order of the browsers, 1 by default
     \\  --scenario NAME     run only this one, can be repeated
     \\  --timeout MS        limit for each step, 30000 by default
+    \\  --transport HOW     websocket or pipe, for browsers that are started like Chromium
     \\  --no-sandbox        needed as root and in some containers
     \\  --json FILE         write the report there too
     \\
@@ -699,7 +708,7 @@ fn parseArgs(arena: Allocator, args: []const [:0]const u8, problem: *[]const u8)
             command.options.has_no_sandbox = true;
             continue;
         }
-        const name = std.meta.stringToEnum(enum { @"--browser", @"--pid", @"--samples", @"--warmups", @"--seed", @"--scenario", @"--timeout", @"--json" }, arg) orelse return null;
+        const name = std.meta.stringToEnum(enum { @"--browser", @"--pid", @"--samples", @"--warmups", @"--seed", @"--scenario", @"--timeout", @"--transport", @"--json" }, arg) orelse return null;
         index += 1;
         if (index == args.len) return null;
         const value = args[index];
@@ -730,6 +739,7 @@ fn parseArgs(arena: Allocator, args: []const [:0]const u8, problem: *[]const u8)
                 command.options.timeout_ms = std.fmt.parseInt(u32, value, 10) catch return null;
                 if (command.options.timeout_ms == 0) return null;
             },
+            .@"--transport" => command.options.transport = std.meta.stringToEnum(@TypeOf(command.options.transport), value) orelse return null,
             .@"--json" => command.json_path = value,
         }
     }
@@ -891,13 +901,13 @@ test "a value or a request that is not as expected is wrong" {
 }
 
 test "a failure becomes a verdict" {
-    for ([_]struct { anyerror, []const u8, Verdict }{
-        .{ error.WrongValue, "", .wrong },
-        .{ error.NotImplemented, "", .unsupported },
-        .{ error.BrowserRefused, "BrowserRefused 'Page.captureScreenshot' wasn't found", .unsupported },
-        .{ error.BrowserRefused, "BrowserRefused Unable to capture screenshot", .failed },
-        .{ error.PageCrashed, "", .failed },
-        .{ error.Timeout, "", .failed },
+    for ([_]struct { anyerror, bool, Verdict }{
+        .{ error.WrongValue, false, .wrong },
+        .{ error.NotImplemented, false, .unsupported },
+        .{ error.BrowserRefused, true, .unsupported },
+        .{ error.BrowserRefused, false, .failed },
+        .{ error.PageCrashed, false, .failed },
+        .{ error.Timeout, false, .failed },
     }) |case| try testing.expectEqual(case[2], verdictOf(case[0], case[1]));
 }
 
@@ -940,6 +950,7 @@ test "browsers are named in three ways" {
         &.{ "--browser", "a=/b", "--scenario", "fly" },
         &.{ "--browser", "a=/b", "--pid", "a=12" },
         &.{ "--browser", "a=http://127.0.0.1:1", "--pid", "b=12" },
+        &.{ "--browser", "a=/b", "--transport", "tcp" },
         &.{ "--browser", "a=/b", "--fast" },
     }) |args| try testing.expectEqual(null, try parseArgs(arena, args, &problem));
 }
@@ -967,7 +978,7 @@ test "the table says what was not measured" {
     try writeTable(arena_state.allocator(), &.{
         .loupeVersion = "0",
         .host = .{ .name = null, .os = "linux", .release = null, .arch = "x", .cpus = null },
-        .options = .{ .samples = 3, .warmups = 0, .seed = 1, .timeoutMs = 1 },
+        .options = .{ .samples = 3, .warmups = 0, .seed = 1, .timeoutMs = 1, .transport = "pipe" },
         .browsers = &.{ .{ .name = "a", .kind = "launch", .product = "A/1" }, .{ .name = "b", .kind = "attach", .product = null } },
         .scenarios = &.{.{ .name = "dom", .description = "", .results = &.{
             .{ .browser = "a", .verdict = .ok, .detail = "", .samples = 3, .minMs = 1, .p50Ms = 2, .p95Ms = 3 },

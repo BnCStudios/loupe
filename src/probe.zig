@@ -9,10 +9,11 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Io = std.Io;
 const Value = std.json.Value;
-const Browser = @import("browser.zig").Browser;
-const connection = @import("connection.zig");
-const websocket = @import("websocket.zig");
-const milliseconds = websocket.milliseconds;
+const browsers = @import("browser.zig");
+const Browser = browsers.Browser;
+const connections = @import("connection.zig");
+const pipe = @import("pipe.zig");
+const milliseconds = @import("websocket.zig").milliseconds;
 
 pub const Status = enum {
     supported,
@@ -166,58 +167,58 @@ const Reply = union(enum) {
     refused: struct { code: ?i64 = null, text: []const u8 = "" },
     late,
     malformed,
+    /// The page crashed or was closed, but the browser is still there.
+    gone: anyerror,
     lost: anyerror,
 };
 
-/// Its own connection, because it needs the code of an error, and browsers without
-/// all that `Page` needs should be probed as well.
+/// Uses the connection of a browser, whatever it goes over.
 const Peer = struct {
-    client: websocket.Client,
-    last_id: u32 = 0,
+    connection: *connections.Connection,
+    session: ?*connections.Session = null,
 
-    fn call(self: *Peer, arena: Allocator, session: ?[]const u8, method: []const u8, params: []const u8, timeout: Io.Timeout) !Reply {
-        self.last_id += 1;
-        const command = try std.fmt.allocPrint(arena, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}{s}{s}}}", .{ self.last_id, method, params, if (session != null) ",\"sessionId\":" else "", session orelse "" });
-        self.client.send(.text, command) catch |err| return failure(err);
-        while (true) {
-            const message = self.client.receive(timeout) catch |err| return failure(err);
-            const value = std.json.parseFromSliceLeaky(Value, arena, message.bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                else => return .malformed,
-            };
-            if (connection.string(connection.member(value, "method")) != null) continue;
-            if (connection.integer(connection.member(value, "id")) != self.last_id) continue;
-            return toReply(value);
-        }
+    fn deinit(self: *Peer) void {
+        if (self.session) |session| self.connection.detach(session);
     }
 
-    fn failure(err: anyerror) !Reply {
-        return switch (err) {
+    fn call(self: *Peer, arena: Allocator, session: ?[]const u8, method: []const u8, params: []const u8, timeout: Io.Timeout) !Reply {
+        const own = if (session != null) self.session.? else &self.connection.root;
+        try own.setProblem("");
+        return .{ .result = self.ask(own, arena, method, params, timeout) catch |err| return switch (err) {
             error.OutOfMemory, error.Canceled => err,
             error.Timeout => .late,
+            error.BrowserRefused => .{ .refused = .{ .code = own.problem_code, .text = try arena.dupe(u8, own.problem) } },
+            error.UnexpectedReply => if (self.connection.is_closed) .{ .lost = err } else .malformed,
+            error.PageCrashed, error.PageClosed => .{ .gone = err },
             else => .{ .lost = err },
+        } };
+    }
+
+    fn ask(self: *Peer, session: *connections.Session, arena: Allocator, method: []const u8, params: []const u8, timeout: Io.Timeout) !Value {
+        const value = std.json.parseFromSliceLeaky(Value, arena, params, .{}) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => unreachable, // They are in `checks`, and what is filled in is JSON.
         };
+        const result = if (std.mem.eql(u8, method, "Target.attachToTarget")) attached: {
+            self.session = try self.connection.attach(connections.string(connections.member(value, "targetId")).?, timeout);
+            var object: std.json.ObjectMap = .empty;
+            try object.put(arena, "sessionId", .{ .string = self.session.?.id });
+            break :attached Value{ .object = object };
+        } else if (std.mem.eql(u8, method, "Target.createBrowserContext"))
+            try self.connection.callToMake(arena, .context, method, value, timeout)
+        else if (std.mem.eql(u8, method, "Target.createTarget"))
+            try self.connection.callToMake(arena, .target, method, value, timeout)
+        else
+            try session.call(arena, method, value, timeout, {});
+        return if (result == .object) result else error.UnexpectedReply;
     }
 };
 
-fn toReply(value: Value) Reply {
-    if (connection.member(value, "error")) |refusal| {
-        if (refusal != .object) return .malformed;
-        return .{ .refused = .{ .code = connection.integer(connection.member(refusal, "code")), .text = connection.string(connection.member(refusal, "message")) orelse "" } };
-    }
-    const result = connection.member(value, "result") orelse return .malformed;
-    return if (result == .object) .{ .result = result } else .malformed;
-}
-
-/// Probes the browser that listens on a loopback port. The report lives in `arena`.
-pub fn run(arena: Allocator, io: Io, port: u16, options: Options) !Report {
-    return runAt(arena, io, port, try socketPath(arena, io, port, milliseconds(io, options.timeout_ms)), options);
-}
-
-fn runAt(arena: Allocator, io: Io, port: u16, path: []const u8, options: Options) !Report {
-    var peer: Peer = .{ .client = try .connect(arena, io, port, path, milliseconds(io, options.timeout_ms)) };
-    defer peer.client.deinit();
-    return runWith(arena, io, &peer, options);
+/// Probes a browser that is connected. The report lives in `arena`.
+pub fn run(arena: Allocator, connection: *connections.Connection, options: Options) !Report {
+    var peer: Peer = .{ .connection = connection };
+    defer peer.deinit();
+    return runWith(arena, connection.io, &peer, options);
 }
 
 fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
@@ -247,10 +248,11 @@ fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
         };
         const reply: Reply = try peer.call(arena, if (check.is_for_page) known.get(.session) else null, check.method, text, milliseconds(io, options.timeout_ms));
         if (reply == .lost) report.connectionLost = true;
+        if (reply == .gone) known.remove(.session);
         own.* = try judge(arena, &check, reply);
         if (own.status == .supported) if (check.saves) |variable| {
             known.put(variable, try std.json.Stringify.valueAlloc(arena, follow(reply.result, check.path.?).?, .{}));
-            if (variable == .product) report.product = connection.string(follow(reply.result, check.path.?)) orelse "";
+            if (variable == .product) report.product = connections.string(follow(reply.result, check.path.?)) orelse "";
         };
     }
     for (results) |result| switch (result.status) {
@@ -283,7 +285,7 @@ fn fillIn(arena: Allocator, text: []const u8, known: *const std.EnumMap(Variable
 fn follow(value: Value, path: []const u8) ?Value {
     var at: ?Value = value;
     var names = std.mem.splitScalar(u8, path, '.');
-    while (names.next()) |name| at = connection.member(at, name);
+    while (names.next()) |name| at = connections.member(at, name);
     return if (at == null or at.? == .null) null else at;
 }
 
@@ -291,10 +293,11 @@ fn judge(arena: Allocator, check: *const Check, reply: Reply) Allocator.Error!Re
     const status: Status, const detail: []const u8 = switch (reply) {
         .late => .{ .failed, "no reply in time" },
         .malformed => .{ .failed, "the reply is malformed" },
+        .gone => |err| .{ .failed, try std.fmt.allocPrint(arena, "the page is gone: {t}", .{err}) },
         .lost => |err| .{ .failed, try std.fmt.allocPrint(arena, "the connection is lost: {t}", .{err}) },
         .refused => |refusal| .{
-            if (isUnknown(refusal.code, refusal.text)) .unsupported else if (check.may_refuse) .supported else .failed,
-            if (refusal.code) |code| try std.fmt.allocPrint(arena, "{d} {s}", .{ code, refusal.text }) else refusal.text,
+            if (isUnknown(check.method, refusal.code, refusal.text)) .unsupported else if (check.may_refuse) .supported else .failed,
+            if (refusal.code) |code| try std.fmt.allocPrint(arena, "{d} {s}", .{ code, refusal.text }) else try std.fmt.allocPrint(arena, "(no code) {s}", .{refusal.text}),
         },
         .result => |result| outcome: {
             const path = check.path orelse break :outcome .{ .supported, "" };
@@ -309,97 +312,32 @@ fn judge(arena: Allocator, check: *const Check, reply: Reply) Allocator.Error!Re
 }
 
 /// Whether a refusal means that there is no such method. Not all browsers have the
-/// code for that.
-pub fn isUnknown(code: ?i64, text: []const u8) bool {
+/// code for that. Null for a `method` that is not known.
+pub fn isUnknown(method: ?[]const u8, code: ?i64, text: []const u8) bool {
     if (code == -32601) return true;
-    // "not found" alone is said about nodes and requests too.
-    return for ([_][]const u8{ "wasn't found", "method not found", "unknown method", "unknownmethod", "unknown domain", "unknowndomain", "unknown command", "not implemented", "notimplemented", "unimplemented", "not supported", "unsupported" }) |part| {
-        if (std.ascii.findIgnoreCase(text, part) != null) break true;
-    } else false;
-}
-
-/// What a browser says about itself at `/json/version`.
-pub const Version = struct {
-    Browser: []const u8 = "",
-    webSocketDebuggerUrl: []const u8 = "",
-};
-
-pub fn version(arena: Allocator, io: Io, port: u16, timeout: Io.Timeout) !Version {
-    const body = try get(arena, io, port, "/json/version", timeout);
-    return std.json.parseFromSliceLeaky(Version, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => |e| e,
-        else => error.UnexpectedReply,
-    };
-}
-
-fn socketPath(arena: Allocator, io: Io, port: u16, timeout: Io.Timeout) ![]const u8 {
-    return (try parseAddress((try version(arena, io, port, timeout)).webSocketDebuggerUrl)).path;
-}
-
-pub const Address = struct {
-    port: u16,
-    /// Empty or `/` for the address of a server, and else that of a WebSocket.
-    path: []const u8,
-};
-
-/// `http://127.0.0.1:9222` or `ws://127.0.0.1:9222/devtools/browser/...`. Only
-/// browsers on this machine are reached.
-pub fn parseAddress(text: []const u8) error{InvalidAddress}!Address {
-    const uri = std.Uri.parse(text) catch return error.InvalidAddress;
-    const is_socket = std.mem.eql(u8, uri.scheme, "ws");
-    if (!is_socket and !std.mem.eql(u8, uri.scheme, "http")) return error.InvalidAddress;
-    const host = switch (uri.host orelse return error.InvalidAddress) {
-        .raw, .percent_encoded => |own| own,
-    };
-    for ([_][]const u8{ "127.0.0.1", "localhost", "0.0.0.0", "[::1]" }) |own| {
-        if (std.mem.eql(u8, own, host)) break;
-    } else return error.InvalidAddress;
-    const path = switch (uri.path) {
-        .raw, .percent_encoded => |own| own,
-    };
-    if (is_socket and path.len == 0) return .{ .port = uri.port orelse return error.InvalidAddress, .path = "/" };
-    return .{ .port = uri.port orelse return error.InvalidAddress, .path = if (is_socket) path else "" };
-}
-
-const MAX_BODY_BYTES: usize = 1024 * 1024;
-
-/// The body of a small file from a server on this machine.
-fn get(gpa: Allocator, io: Io, port: u16, path: []const u8, timeout: Io.Timeout) ![]u8 {
-    var done: Io.Event = .unset;
-    var task = try io.concurrent(getInTask, .{ gpa, io, port, path, &done });
-    done.waitTimeout(io, timeout) catch |waited| {
-        return task.cancel(io) catch |err| if (err == error.Canceled) waited else err;
-    };
-    return task.await(io);
-}
-
-fn getInTask(gpa: Allocator, io: Io, port: u16, path: []const u8, done: *Io.Event) anyerror![]u8 {
-    defer done.set(io);
-    const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-    const stream = try address.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-    var writer = stream.writer(io, &.{});
-    writer.interface.print("GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{ path, port }) catch return writer.err orelse error.ConnectionClosed;
-    var buffer: [16 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &buffer);
-    return readBody(gpa, &reader.interface) catch |err| if (err == error.ReadFailed) reader.err orelse err else err;
-}
-
-fn readBody(gpa: Allocator, reader: *Io.Reader) ![]u8 {
-    var status = std.mem.tokenizeScalar(u8, try reader.takeDelimiterInclusive('\n'), ' ');
-    _ = status.next();
-    if (!std.mem.eql(u8, status.next() orelse "", "200")) return error.UnexpectedReply;
-    var len: ?usize = null;
-    while (true) {
-        const line = std.mem.trimEnd(u8, try reader.takeDelimiterInclusive('\n'), "\r\n");
-        if (line.len == 0) break;
-        const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) len = std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t"), 10) catch return error.UnexpectedReply;
+    for ([_][]const u8{ "method not found", "unknown method", "unknownmethod", "unsupported method", "unknown domain", "unknowndomain", "unknown command", "not implemented", "notimplemented", "unimplemented", "not supported" }) |part| {
+        if (std.ascii.findIgnoreCase(text, part) != null) return true;
     }
-    // Some servers keep the connection open in spite of what they were asked.
-    const own = len orelse return reader.allocRemaining(gpa, .limited(MAX_BODY_BYTES));
-    if (own > MAX_BODY_BYTES) return error.UnexpectedReply;
-    return reader.readAllocAll(gpa, own);
+    // Nodes, sessions and requests are not found either, so the method has to stand
+    // right before these words.
+    for ([_][]const u8{ "wasn't found", "was not found", "not found" }) |part| {
+        const at = std.ascii.findIgnoreCase(text, part) orelse continue;
+        const before = std.mem.trimEnd(u8, text[0..at], quotes ++ ":");
+        const name = before[if (std.mem.findLastAny(u8, before, quotes)) |last| last + 1 else 0..];
+        if (if (method) |own| std.ascii.eqlIgnoreCase(own, name) else isMethodName(name)) return true;
+    }
+    return false;
+}
+
+const quotes = " '\"`";
+
+fn isMethodName(name: []const u8) bool {
+    const domain, const rest = std.mem.cutScalar(u8, name, '.') orelse return false;
+    for ([_][]const u8{ domain, rest }) |part| {
+        if (part.len == 0) return false;
+        for (part) |byte| if (!std.ascii.isAlphanumeric(byte)) return false;
+    }
+    return std.ascii.isUpper(domain[0]) and std.ascii.isLower(rest[0]);
 }
 
 pub fn writeText(report: *const Report, out: *Io.Writer) !void {
@@ -411,7 +349,7 @@ pub fn writeText(report: *const Report, out: *Io.Writer) !void {
 }
 
 pub const usage =
-    \\loupe probe [--json] [--timeout MS] [--no-sandbox] (--connect URL | --executable PATH)
+    \\loupe probe [--json] [--timeout MS] (--connect URL | --executable PATH [--no-sandbox] [--transport websocket|pipe])
     \\
 ;
 
@@ -421,7 +359,7 @@ pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []con
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var is_json = false;
-    var has_no_sandbox = false;
+    var launch_options: browsers.Options = .{ .log = log };
     var options: Options = .{};
     var url: ?[]const u8 = null;
     var executable: ?[]const u8 = null;
@@ -433,30 +371,28 @@ pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []con
             continue;
         }
         if (std.mem.eql(u8, arg, "--no-sandbox")) {
-            has_no_sandbox = true;
+            launch_options.has_no_sandbox = true;
             continue;
         }
-        const name = std.meta.stringToEnum(enum { @"--timeout", @"--connect", @"--executable" }, arg);
+        const name = std.meta.stringToEnum(enum { @"--timeout", @"--connect", @"--executable", @"--transport" }, arg);
         if (name == null or index + 1 == args.len) return wrongUsage(log, arg);
         index += 1;
         switch (name.?) {
             .@"--timeout" => options.timeout_ms = std.fmt.parseInt(u32, args[index], 10) catch return wrongUsage(log, arg),
             .@"--connect" => url = args[index],
             .@"--executable" => executable = args[index],
+            .@"--transport" => launch_options.transport = std.meta.stringToEnum(@TypeOf(launch_options.transport), args[index]) orelse return wrongUsage(log, arg),
         }
     }
     if ((url == null) == (executable == null)) return wrongUsage(log, "either --connect or --executable is needed");
-    var browser: ?Browser = null;
-    defer if (browser) |*own| own.deinit();
-    const report = report: {
-        if (url) |text| {
-            const address = parseAddress(text) catch return wrongUsage(log, text);
-            if (address.path.len > 0) break :report try runAt(arena, io, address.port, address.path, options);
-            break :report try run(arena, io, address.port, options);
-        }
-        browser = try .launch(gpa, io, environ_map, .{ .executable = executable, .has_no_sandbox = has_no_sandbox, .log = log });
-        break :report try run(arena, io, browser.?.port, options);
-    };
+    if (options.timeout_ms == 0) return wrongUsage(log, "--timeout");
+    launch_options.executable = executable;
+    var browser: Browser = if (url) |address| Browser.connectOverCDP(gpa, io, address, .{}) catch |err| switch (err) {
+        error.InvalidEndpoint, error.TlsUnsupported => return wrongUsage(log, address),
+        else => |e| return e,
+    } else try .launch(gpa, io, environ_map, launch_options);
+    defer browser.deinit();
+    const report = try run(arena, browser.control, options);
     if (is_json) {
         try std.json.Stringify.value(report, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');
@@ -593,34 +529,63 @@ test "out of time, only what was opened is closed" {
     try testing.expectEqual(0, fake.calls.items.len);
 }
 
-test "replies of any shape are read" {
+test "words about a method are told from words about an object" {
+    for ([_]struct { ?i64, []const u8, bool }{
+        .{ -32601, "", true },
+        .{ -32000, "'DOM.focus' wasn't found", true },
+        .{ null, "DOM.focus was not found", true },
+        .{ null, "\"DOM.focus\": not found", true },
+        .{ -32000, "Method not found", true },
+        .{ -31998, "UnknownMethod", true },
+        .{ -32000, "DOM.focus is not implemented", true },
+        .{ -32000, "Not supported", true },
+        .{ -32000, "No node with given id found", false },
+        .{ -32001, "Session with given id not found.", false },
+        .{ -32000, "Node was not found", false },
+        .{ -32000, "DOM.focus: node not found", false },
+        .{ -32000, "'DOM.enable' wasn't found", false },
+        .{ -32602, "Invalid parameters", false },
+        .{ null, "", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try testing.expectEqual(case[2], isUnknown("DOM.focus", case[0], case[1]));
+    }
+    try testing.expect(isUnknown(null, null, "'Page.captureScreenshot' wasn't found"));
+    for ([_][]const u8{ "Node was not found", "file a.b not found", "1.5 not found", "not found" }) |text| try testing.expect(!isUnknown(null, null, text));
+}
+
+test "a page that is gone stops only what needs it" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    for ([_]struct { []const u8, std.meta.Tag(Reply) }{
-        .{ "{\"id\":1,\"result\":{}}", .result },
-        .{ "{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"x\"}}", .refused },
-        .{ "{\"id\":1,\"error\":{}}", .refused },
-        .{ "{\"id\":1,\"error\":\"x\"}", .malformed },
-        .{ "{\"id\":1,\"result\":7}", .malformed },
-        .{ "{\"id\":1}", .malformed },
-        .{ "[]", .malformed },
-    }) |case| try testing.expectEqual(case[1], std.meta.activeTag(toReply(try std.json.parseFromSliceLeaky(Value, arena_state.allocator(), case[0], .{}))));
+    var fake: Fake = .{ .answers = &.{.{ "Page.captureScreenshot", .{ .gone = error.PageCrashed } }} };
+    const report = try runWith(arena_state.allocator(), testing.io, &fake, .{});
+    try testing.expect(!report.connectionLost);
+    try testing.expectEqual(.failed, statusOf(&report, "Page.captureScreenshot"));
+    try testing.expectEqual(.not_run, statusOf(&report, "Page.printToPDF"));
+    try testing.expectEqual(.supported, statusOf(&report, "Target.closeTarget"));
 }
 
-test "addresses of a browser" {
-    try testing.expectEqualDeep(Address{ .port = 9222, .path = "" }, try parseAddress("http://127.0.0.1:9222"));
-    try testing.expectEqualDeep(Address{ .port = 1, .path = "/devtools/browser/a-b" }, try parseAddress("ws://localhost:1/devtools/browser/a-b"));
-    try testing.expectEqualDeep(Address{ .port = 1, .path = "/" }, try parseAddress("ws://127.0.0.1:1"));
-    for ([_][]const u8{ "", "127.0.0.1:9222", "http://127.0.0.1", "https://127.0.0.1:1", "ws://example.com:1/x" }) |text| try testing.expectError(error.InvalidAddress, parseAddress(text));
-}
-
-test "a body is read by its length" {
-    for ([_][]const u8{ "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}more", "HTTP/1.1 200 OK\r\nX: y\r\n\r\n{}" }) |text| {
-        var reader: Io.Reader = .fixed(text);
-        const body = try readBody(testing.allocator, &reader);
-        defer testing.allocator.free(body);
-        try testing.expectEqualStrings("{}", body);
-    }
-    var missing: Io.Reader = .fixed("HTTP/1.1 404 Not Found\r\n\r\n");
-    try testing.expectError(error.UnexpectedReply, readBody(testing.allocator, &missing));
+test "code and words of a refusal come from the connection, and so does its end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var loop: pipe.Loop = try .init();
+    const Task = struct {
+        fn run(own: *pipe.Loop) !void {
+            defer own.peer.deinit();
+            for ([_][]const u8{ "{\"id\":1,\"result\":{\"product\":\"Own/1\"}}\x00", "{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"No node with given id found\"}}\x00" }) |reply| {
+                _ = try own.hear();
+                try own.write(reply);
+            }
+        }
+    };
+    var task = try testing.io.concurrent(Task.run, .{&loop});
+    defer task.cancel(testing.io) catch {};
+    const connection: *connections.Connection = try .create(testing.allocator, testing.io, .{ .pipe = loop.client });
+    defer connection.destroy();
+    const report = try run(arena_state.allocator(), connection, .{ .timeout_ms = 10_000 });
+    try testing.expectEqualStrings("Own/1", report.product);
+    try testing.expect(report.connectionLost);
+    try testing.expectEqualDeep(Result{ .method = "Target.getTargets", .status = .failed, .detail = "-32000 No node with given id found" }, report.results[1]);
+    try testing.expectEqualDeep(Result{ .method = "Target.createBrowserContext", .status = .failed, .detail = "the connection is lost: ConnectionClosed" }, report.results[2]);
+    try testing.expectEqual(checks.len - 3, report.counts.not_run);
 }
