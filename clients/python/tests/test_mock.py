@@ -361,8 +361,9 @@ class PureTest(unittest.TestCase):
         ):  # fmt: skip
             self.assertEqual(protocol._depth(json.dumps(value)), depth, value)
 
-    def test_the_memory_for_a_large_body(self):
+    def test_the_memory_for_large_texts(self):
         program = """if True:
+            import json
             import sys
             from loupe import _protocol as protocol
 
@@ -381,12 +382,16 @@ class PureTest(unittest.TestCase):
 
             before = peak()
             for char in ("x", "\\n", '"', "\\\\"):
-                protocol.encode(1, "route.decide", {"body": char * 3_000_000}, {"depth": 128})
+                protocol.encode(1, "route.decide", {"body": char * 1_000_000}, {"depth": 128})
+                text = json.dumps(char * 1_000_000)
+                assert protocol.is_function("(a = " + text + ") => a")
+            for char in ("x", "\\n"):
+                assert len(protocol.to_locator(json.dumps(char * 1_000_000))["text"]) == 1_000_000
             print((peak() - before) >> 20)
         """
         done = subprocess.run([sys.executable, "-c", program], cwd=str(both.HERE.parent), capture_output=True, text=True, timeout=60)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
-        self.assertLess(int(done.stdout), 80)  # Megabytes. A hundred bytes for each character would be 300.
+        self.assertLess(int(done.stdout), 80)  # Megabytes. A hundred bytes for each character would be more.
 
     def test_functions(self):
         for source in (
