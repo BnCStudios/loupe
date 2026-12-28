@@ -112,8 +112,9 @@ try loupe.expect.expectUrl(&page, "**/home", .{});
 When several elements match, that is `error.AmbiguousLocator`, unless `first()`, `last()` or `nth(index)` picks one.
 `problem()` names the locator and says what was in the way. The assertions try again until they hold or the time is up.
 
-`page.locatorForNode(backendNodeId)` acts on exactly one node of the DOM, and fails with `error.StaleNode` once it has
-gone.
+`page.locatorForNode(backendNodeId)` acts on exactly one node of the document that the page shows now, and fails with
+`error.StaleNode` once it has gone. When a page takes an element away in the middle of a press, the rest of the press is
+stopped, and that is `error.PressInterrupted`.
 
 After a failure, `loupe.failure.screenshot` gives a PNG with a frame around the elements that were meant and the reason as
 a label; the clients do it with `failureScreenshots: true` or `failure_screenshots=True`.

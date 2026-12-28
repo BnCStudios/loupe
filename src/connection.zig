@@ -209,7 +209,7 @@ pub const Connection = struct {
     }
 
     /// Removes a command. Its reply is let go of.
-    fn forget(self: *Connection, id: u32) void {
+    pub fn forget(self: *Connection, id: u32) void {
         const entry = self.pending.fetchSwapRemove(id) orelse return;
         entry.value.deinit(self.gpa);
     }
@@ -515,7 +515,9 @@ pub const Session = struct {
         return self.waitOnly(arena, id, timeout, listener);
     }
 
-    fn waitOnly(self: *Session, arena: Allocator, id: u32, timeout: Io.Timeout, listener: anytype) !Value {
+    /// As `wait`, but after an error the command stays, so that it can be waited for again
+    /// or has to be let go of with `Connection.forget`.
+    pub fn waitOnly(self: *Session, arena: Allocator, id: u32, timeout: Io.Timeout, listener: anytype) !Value {
         // Others may have so much to say that something always comes in time.
         const deadline = timeout.toDeadline(self.connection.io);
         var has_read = false;
@@ -545,9 +547,15 @@ pub const Session = struct {
     /// kept come first, and nothing is sent when one of them is an error.
     pub fn call(self: *Session, arena: Allocator, method: []const u8, params: anytype, timeout: Io.Timeout, listener: anytype) !Value {
         const deadline = timeout.toDeadline(self.connection.io);
+        return self.wait(arena, try self.begin(method, params, deadline, listener), deadline, listener);
+    }
+
+    /// The first half of `call`: returns the id for `wait` or `waitOnly`.
+    pub fn begin(self: *Session, method: []const u8, params: anytype, timeout: Io.Timeout, listener: anytype) !u32 {
+        const deadline = timeout.toDeadline(self.connection.io);
         _ = try self.deliver(deadline, listener);
         if (self.queue.len > 0) return error.Timeout;
-        return self.wait(arena, try self.send(method, params, deadline), deadline, listener);
+        return self.send(method, params, deadline);
     }
 
     /// Hands events to `listener`, and waits for some if there are none. There may be

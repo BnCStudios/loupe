@@ -483,6 +483,8 @@ test "what was lost is told once" {
     // More than is kept for a page while another one is served.
     _ = try session.ask("page.evaluate", .{ .page = "p2", .expression = "setTimeout(() => { for (let i = 0; i < 40; i++) fetch('/api/big', { method: 'POST', body: 'x'.repeat(1 << 20) }).catch(() => {}); localStorage.sent = 1 }, 200); 0" });
     _ = try session.ask("page.waitForFunction", .{ .page = "p1", .expression = "localStorage.sent && new Promise((done) => setTimeout(() => done(true), 2000))" });
+    // A picture does not take it away from the next one, nor its words.
+    _ = try session.ask("page.failureScreenshot", .{ .page = "p2", .reason = "x", .timeoutMs = 30_000 });
     const lost = try session.expectKind("EventsLost", "page.title", .{ .page = "p2" });
     try testing.expect(std.mem.find(u8, string(member(lost, "detail")).?, "dropped") != null);
     _ = try session.ask("page.title", .{ .page = "p2" });

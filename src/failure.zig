@@ -15,6 +15,7 @@ const locators = @import("locator.zig");
 const Color = @import("png.zig").Color;
 const Page = @import("page.zig").Page;
 const Picture = @import("png.zig").Picture;
+const earlier = @import("websocket.zig").earlier;
 const isOver = @import("websocket.zig").isOver;
 const milliseconds = @import("websocket.zig").milliseconds;
 
@@ -37,7 +38,9 @@ pub const Options = struct {
 };
 
 /// A PNG file of what the page shows now, which the caller frees with the allocator of the
-/// page. It never waits for the elements. `Page.problem` stays as it is, also when this fails.
+/// page. It never waits for the elements. `Page.problem` stays as it is, also when this fails,
+/// unless that is with `error.EventsLost` or `error.RouteFailed`. These are told once, and
+/// whoever gets them has to know what they are about.
 pub fn screenshot(page: *Page, options: Options) ![]u8 {
     const gpa = page.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -46,30 +49,44 @@ pub fn screenshot(page: *Page, options: Options) ![]u8 {
     const session = page.session;
     // Whoever asks for a picture still has to tell the error itself.
     const problem, const code = .{ try session.connection.gpa.dupe(u8, session.problem), session.problem_code };
-    defer {
+    const taken = takePicture(page, arena, options, problem);
+    const has_news = if (taken) |_| false else |err| err == error.EventsLost or err == error.RouteFailed;
+    if (has_news) session.connection.gpa.free(problem) else {
         session.connection.gpa.free(session.problem);
         session.problem, session.problem_code = .{ problem, code };
     }
-    const own_limit = page.timeout_ms;
-    defer page.timeout_ms = own_limit;
+    return taken;
+}
+
+fn takePicture(page: *Page, arena: Allocator, options: Options, problem: []const u8) ![]u8 {
+    const gpa = page.gpa;
+    // It may be the problem of the page, which does not last until the end.
+    const reason = try arena.dupe(u8, options.reason orelse problem);
+    const own_limit, const own_cutoff = .{ page.timeout_ms, page.cutoff };
+    defer {
+        page.timeout_ms = own_limit;
+        page.cutoff = own_cutoff;
+    }
     const deadline = milliseconds(page.io, options.timeout_ms);
 
     // The picture counts more than the frames, so that these get less than half of the time.
     page.timeout_ms = @max(1, options.timeout_ms / 8);
+    page.cutoff = earlier(page.io, own_cutoff, milliseconds(page.io, options.timeout_ms / 2));
     const found: ?locators.Reply = if (options.locator) |locator| locator.findBoxes(arena) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled, error.PageCrashed, error.PageClosed, error.ConnectionClosed => return err,
+        error.OutOfMemory, error.Canceled, error.PageCrashed, error.PageClosed, error.ConnectionClosed, error.EventsLost, error.RouteFailed => return err,
         else => null,
     } else null;
     const left = deadline.toDurationFromNow(page.io).?.raw.toMilliseconds();
     if (left <= 0) return error.Timeout;
     page.timeout_ms = @intCast(left);
+    page.cutoff = own_cutoff;
     const png = try page.screenshotPng();
     errdefer gpa.free(png);
 
     // A picture without anything on it is better than none.
     var picture = try Picture.read(gpa, png) orelse return png;
     defer picture.deinit(gpa);
-    annotate(&picture, if (found) |reply| reply.boxes else &.{}, if (found) |reply| reply.width else 0, options.reason orelse problem);
+    annotate(&picture, if (found) |reply| reply.boxes else &.{}, if (found) |reply| reply.width else 0, reason);
     const out = try picture.write(gpa);
     gpa.free(png);
     return out;

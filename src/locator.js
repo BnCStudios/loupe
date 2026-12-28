@@ -3,7 +3,7 @@
 // `node` is the one that is meant by a locator that has no selector.
 (request, node) => {
   "use strict";
-  const world = (globalThis.loupe ??= { target: null, before: null, guard: null });
+  const world = (globalThis.loupe ??= { target: null, named: null, before: null, guard: null });
   const FRAME_MS = 100;
   const STALLED_TRIES = 10;
   const PREVIEWS = 3;
@@ -294,6 +294,16 @@
       return false;
     });
   };
+  /// Whether a click on `hit` does something to another element than `target`. Around both of
+  /// them there can be a link, but a label only stands for its own control.
+  const isStray = (hit, target) => {
+    if (belongs(hit, target)) return false;
+    const holds = (node) => someAbove(target, (own) => own === node);
+    return someAbove(hit, (node) => {
+      if (node.localName === "label") return Boolean(node.control) && (Boolean(target.labels) || !holds(node));
+      return node.matches("a[href], area[href], button, input, select, summary, textarea") && !holds(node);
+    });
+  };
   /// Where to press, or why that is not possible.
   const aim = (element) => {
     const boxes = getComputedStyle(element).display === "contents" ? childrenOf(element).filter((child) => child instanceof Element) : [element];
@@ -413,6 +423,7 @@
     const after = whyNotReady(element) ?? (request.action === "press" ? null : aim(element).reason);
     if (after) return { status: "wait", reason: after };
     world.target = element;
+    world.named = named;
     return { status: "ready" };
   };
 
@@ -425,6 +436,8 @@
   const MOUSE_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu"];
   const KEY_EVENTS = ["keydown", "beforeinput", "keypress", "input", "keyup"];
   const FIRST_EVENTS = ["pointerdown", "mousedown", "keydown", "beforeinput"];
+  /// Those that a key can still cause after its `keydown`.
+  const LATER_KEY_EVENTS = ["beforeinput", "keypress", "click"];
   /// Whether this is what the action is about, and not only a key that is held with it or
   /// one that is going to change a text.
   const isDeciding = (event) => {
@@ -447,6 +460,24 @@
   };
 
   const selectionIn = (element) => (element.getRootNode().getSelection ? element.getRootNode() : document).getSelection();
+  /// Whether there is anything to be seen of the text in `range`. An editor may leave out the
+  /// space between its blocks, but not one that is shown.
+  const isWritten = (element, range) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const part = document.createRange();
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (!range.intersectsNode(text)) continue;
+      const start = text === range.startContainer ? range.startOffset : 0;
+      const end = text === range.endContainer ? range.endOffset : text.length;
+      if (start >= end) continue;
+      if (/[^ \t\r\n\f]/.test(text.data.slice(start, end))) return true;
+      if (!/^(normal|nowrap)$/.test(getComputedStyle(text.parentElement ?? element).whiteSpace)) return true;
+      part.setStart(text, start);
+      part.setEnd(text, end);
+      if (rectsOf(part).length > 0) return true;
+    }
+    return false;
+  };
   /// Whether what is typed now replaces the text of `element`, and is not added to it or
   /// goes next to it in the same editor. An empty element has nothing that could stay.
   const isSelected = (element) => {
@@ -459,14 +490,27 @@
     const after = before.cloneRange();
     before.setEnd(range.startContainer, range.startOffset);
     after.setStart(range.endContainer, range.endOffset);
-    // An editor may leave out the space between its blocks.
-    return `${before}${after}`.trim() === "";
+    return !isWritten(element, before) && !isWritten(element, after);
+  };
+
+  const hasAll = (element, attributes) => (attributes ?? []).every(({ name, value }) => element.getAttribute(name) === (value ?? null));
+  /// Whether the element is still what it was at the last look. `later` is an event that comes
+  /// of a press which has arrived already.
+  const isMeant = (element, meant, later = null) => {
+    if (!meant) return true;
+    if (!hasAll(element, meant.attributes) || (!later && !hasAll(element, meant.states))) return false;
+    if (meant.checked === undefined) return true;
+    // A click has already changed the box when it is told about it.
+    const isTurned = later?.type === "click" && later.composedPath()[0] === element;
+    if (isTurned && element.type === "radio") return true;
+    return element.checked === (isTurned ? !meant.checked : meant.checked);
   };
 
   /// `target` is null in a document that came after the check, where every press is wrong.
   const arm = (target, point) => {
     world.guard?.disarm();
-    const types = request.is_mouse ? MOUSE_EVENTS : KEY_EVENTS;
+    // A key can click as well.
+    const types = request.is_mouse ? MOUSE_EVENTS : target ? [...KEY_EVENTS, "click"] : KEY_EVENTS;
     const unshield = point && !point.hit.matches(FRAMES) ? shieldFrames() : () => {};
     const at = point ?? request.point;
     const isRight = (event) => {
@@ -479,6 +523,21 @@
       const top = hitAt(event.clientX, event.clientY);
       return top !== null && belongs(top, target);
     };
+    /// Whether the rest of a press that arrived would now do something else. The same element
+    /// made anew is not the one node that was meant, but any other locator means it as well.
+    const isWrong = (event) => {
+      const hit = event.composedPath()[0];
+      if (!(hit instanceof Element)) return false;
+      if (request.is_mouse) {
+        if (guard.is_node && (!target.isConnected || target.control !== guard.control)) return true;
+        if (!target.isConnected) return false;
+        return isStray(hit, target) || !isMeant(world.named, guard.meant, event);
+      }
+      if (request.action !== "press" || !LATER_KEY_EVENTS.includes(event.type)) return false;
+      // Without any focus a key goes to the whole page, and Enter clicks on the button of a form.
+      if (!target.isConnected) return guard.is_node && event.type !== "click" && hit !== document.body && hit !== document.documentElement;
+      return belongs(hit, target) && !isMeant(world.named, guard.meant, event);
+    };
     // The text can still go to another part of an editor, for all of which there is one
     // event, so what counts is whether anything happened in the part that is meant.
     const changes = request.action === "fill" && target && !isTyped(target) ? new MutationObserver(() => (guard.has_change = true)) : null;
@@ -487,6 +546,12 @@
       token: request.token,
       state: "armed",
       is_next: target === null,
+      /// Whether it is about one node, and not about whatever a selector finds.
+      is_node: node != null,
+      /// What a label is for.
+      control: target?.control,
+      meant: request.meant,
+      has_click: false,
       has_input: false,
       has_change: false,
       point: at,
@@ -505,17 +570,21 @@
       if (!event.isTrusted) return;
       if (request.is_mouse && Math.hypot(event.clientX - at.x, event.clientY - at.y) > 1.5) return;
       if (guard.state === "armed" && FIRST_EVENTS.includes(event.type)) {
-        const isGood = isRight(event);
+        const isGood = isRight(event) && isMeant(world.named, guard.meant);
         if (isGood && !isDeciding(event)) return;
         guard.state = isGood ? "hit" : "missed";
         report(guard.state);
         // What the page did before is not the work of this input.
         changes?.takeRecords();
         guard.has_change = false;
-      } else if (guard.state === "hit" && event.type === "input") guard.has_input = true;
+      } else if (guard.state === "hit") {
+        if (isWrong(event)) report((guard.state = "cut"));
+        else if (event.type === "input") guard.has_input = true;
+        else if (event.type === "click") guard.has_click = true;
+      }
       // A later document can get the end of a press alone: an earlier one had the start, or
       // Chrome dropped it because nothing was painted yet. It says nothing about the press.
-      if (guard.state !== "missed" && !guard.is_next) return;
+      if (guard.state !== "missed" && guard.state !== "cut" && !guard.is_next) return;
       event.stopImmediatePropagation();
       // Without this one there would be no `mousedown`, whose default is to move the focus.
       if (event.type !== "pointerdown") event.preventDefault();
@@ -523,6 +592,15 @@
     const timer = setTimeout(guard.disarm, request.expires_ms);
     for (const type of types) addEventListener(type, onEvent, { capture: true, passive: false });
     world.guard = guard;
+  };
+
+  const CHANGED = "it changed right before the press";
+  /// The last word before the press. What the element has to be like can be known only now.
+  const hold = () => {
+    const { guard } = world;
+    if (guard?.token !== request.token || guard.is_next) return { status: "wait", reason: "the page is changing" };
+    guard.meant = request.meant;
+    return { status: "ready" };
   };
 
   const activeElement = () => {
@@ -545,7 +623,7 @@
   /// The page may have changed or replaced the element because of the focus. Null, or the
   /// answer in that case.
   const afterFocus = (element) => {
-    const reason = whyNotReady(element);
+    const reason = whyNotReady(element) ?? (isMeant(world.named, request.meant) ? null : CHANGED);
     return reason ? { status: "wait", reason } : settle(element);
   };
 
@@ -610,6 +688,7 @@
   const start = () => {
     const element = world.target;
     if (!element) return { status: "wait", reason: "the page is changing" };
+    if (!isMeant(world.named, request.meant)) return { status: "wait", reason: CHANGED };
     const settled = settle(element);
     if (settled) return settled;
     const point = request.action === "press" ? {} : aim(element);
@@ -619,6 +698,8 @@
     if (request.action === "select") return select(element);
     if (request.action === "press") {
       if (!takeFocus(element)) return { status: "wait", reason: "it does not take the focus" };
+      const changed = afterFocus(element);
+      if (changed) return changed;
       arm(element, null);
       return { status: "ready" };
     }
@@ -633,12 +714,14 @@
     const hasTaken = Boolean(target && guard?.hasTaken());
     guard?.disarm();
     const before = world.before;
-    world.target = world.before = null;
+    world.target = world.named = world.before = null;
     if (!target) return { status: "ok", state };
     if (state === "armed" && request.is_mouse) {
       const top = hitAt(guard.point.x, guard.point.y);
       if (top?.matches(FRAMES) && !belongs(top, target)) state = "missed";
     }
+    // The page took it away before the click, which then went nowhere.
+    if (state === "hit" && request.is_mouse && guard.is_node && !guard.has_click && !target.isConnected) state = "cut";
     const isFill = request.action === "fill";
     const text = isFill && textIn(target);
     return {
@@ -703,6 +786,8 @@
       return ready();
     case "start":
       return start();
+    case "hold":
+      return hold();
     case "finish":
       return finish();
     case "guard":
