@@ -385,6 +385,47 @@ test "text goes into its field and nowhere else" {
     try page.locator("#c").fill("new", long);
     try stand.expectJson("[$('a').value, $('b').value, $('c').textContent]", "[\"old\",\"NEW\",\"<new>\"]");
 
+    // An element that is replaced or locked because it has the focus, once.
+    for ([_][2][]const u8{ .{ "date", "2026-02-28" }, .{ "color", "#00ff00" }, .{ "range", "7" }, .{ "text", "mine" } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        for ([_][]const u8{ "const next = $('a').cloneNode(); $('a').replaceWith(next)", "$('a').readOnly = true; setTimeout(() => { $('a').readOnly = false }, 100)" }) |script| {
+            const html = try std.fmt.allocPrint(testing.allocator, "<input id=a type={s}>", .{case[0]});
+            defer testing.allocator.free(html);
+            const all = try std.fmt.allocPrint(testing.allocator, "window.seen = []; $('a').addEventListener('focus', () => {{ {s} }}, {{ once: true }}); addEventListener('input', (event) => seen.push(event.target.isConnected && !event.target.readOnly))", .{script});
+            defer testing.allocator.free(all);
+            try stand.show(html, all);
+            try page.locator("#a").fill(case[1], long);
+            try expect.expectValue(page.locator("#a"), case[1], short);
+            try stand.expectJson("seen", "[true]");
+        }
+    }
+
+    // A part of an editor takes its own text, wherever the page moves the selection. Here
+    // it does so once, then always, and then even after the last look at it.
+    const editor = "<div contenteditable><p id=a>one</p><p id=b>two</p></div>";
+    try stand.show(editor, "");
+    for (0..2) |_| try page.locator("#b").fill("new ", long);
+    try stand.expectJson("[$('a').textContent, $('b').textContent.trim()]", "[\"one\",\"new\"]");
+    const move = "window.move = () => getSelection().selectAllChildren($('b')); ";
+    try stand.show(editor, move ++ "$('a').parentNode.addEventListener('focus', () => setTimeout(move), { once: true }); window.count = 0;" ++
+        "document.addEventListener('selectionchange', () => { if (count++ === 0) move() })");
+    try page.locator("#a").fill("new", long);
+    try stand.expectJson("[$('a').textContent, $('b').textContent]", "[\"new\",\"two\"]");
+    try stand.show(editor, move ++ "document.addEventListener('selectionchange', move)");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").fill("new", short));
+    try stand.expectProblem("the page changed right before the press");
+    try stand.expectJson("[$('a').textContent, $('b').textContent]", "[\"one\",\"two\"]");
+    try stand.show(editor, move ++ "$('a').parentNode.addEventListener('beforeinput', move)");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").fill("new", short));
+    try stand.expectProblem("it did not take the text");
+    // An editor that changes the text to what it was before has taken it, and so has one
+    // that makes the element anew.
+    try stand.show(editor, "$('a').parentNode.addEventListener('input', () => { $('a').textContent = 'one' })");
+    try page.locator("#a").fill("ONE", long);
+    try stand.show(editor, "$('a').parentNode.addEventListener('input', () => { const next = document.createElement('p'); next.id = 'a'; next.textContent = $('a').textContent.toUpperCase(); $('a').replaceWith(next) })");
+    try page.locator("#a").fill("new", long);
+    try stand.expectJson("[$('a').textContent, $('b').textContent]", "[\"NEW\",\"two\"]");
+
     // The focus leaves between a key that is held and the one that counts.
     try stand.show("<input id=a> <input id=b>", "$('a').addEventListener('keydown', () => $('b').focus(), { once: true })");
     try page.locator("#a").press("Shift+E", long);

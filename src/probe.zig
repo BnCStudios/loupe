@@ -12,6 +12,7 @@ const Value = std.json.Value;
 const browsers = @import("browser.zig");
 const Browser = browsers.Browser;
 const connections = @import("connection.zig");
+const Made = connections.Made;
 const pipe = @import("pipe.zig");
 const milliseconds = @import("websocket.zig").milliseconds;
 
@@ -51,7 +52,25 @@ pub const Options = struct {
 };
 
 /// What a later call may need, as JSON.
-const Variable = enum { product, context, target, session, frame, object, node, script };
+const Variable = enum {
+    product,
+    context,
+    target,
+    session,
+    frame,
+    object,
+    node,
+    script,
+
+    /// Whether `value` can be one. A call with anything else would not say anything
+    /// about its method.
+    fn accepts(self: Variable, value: Value) bool {
+        return if (self == .node) connections.integer(value) != null else value == .string;
+    }
+};
+
+/// Most time to remove what a probe leaves behind that does not come to its end.
+const REMOVE_MS: u32 = 1_000;
 
 const Check = struct {
     method: []const u8,
@@ -77,7 +96,8 @@ const loaded = "new Promise((done) => document.readyState === 'complete' ? done(
 const checks = [_]Check{
     .{ .method = "Browser.getVersion", .is_for_page = false, .path = "product", .saves = .product },
     .{ .method = "Target.getTargets", .is_for_page = false, .path = "targetInfos" },
-    .{ .method = "Target.createBrowserContext", .is_for_page = false, .path = "browserContextId", .saves = .context },
+    // The browser removes it by itself when the connection ends before the probe does.
+    .{ .method = "Target.createBrowserContext", .params = "{\"disposeOnDetach\":true}", .is_for_page = false, .path = "browserContextId", .saves = .context },
     .{ .method = "Target.createTarget", .params = "{\"url\":\"about:blank\",\"browserContextId\":$context}", .or_else = "{\"url\":\"about:blank\"}", .is_for_page = false, .path = "targetId", .saves = .target },
     .{ .method = "Target.getTargetInfo", .params = "{\"targetId\":$target}", .is_for_page = false, .path = "targetInfo" },
     .{ .method = "Target.attachToTarget", .params = "{\"targetId\":$target,\"flatten\":true}", .is_for_page = false, .path = "sessionId", .saves = .session },
@@ -212,6 +232,10 @@ const Peer = struct {
             try session.call(arena, method, value, timeout, {});
         return if (result == .object) result else error.UnexpectedReply;
     }
+
+    fn remove(self: *Peer, made: Made, id: []const u8) void {
+        self.connection.remove(made, id, milliseconds(self.connection.io, REMOVE_MS)) catch {};
+    }
 };
 
 /// Probes a browser that is connected. The report lives in `arena`.
@@ -225,6 +249,11 @@ fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
     var report: Report = .{};
     var known: std.EnumMap(Variable, []const u8) = .init(.{});
     const end = milliseconds(io, options.total_ms);
+    // The browser may go on without us. Its context goes last, because of the tab in it.
+    var context: ?[]const u8 = null;
+    defer if (context) |id| peer.remove(.context, id);
+    var target: ?[]const u8 = null;
+    defer if (target) |id| peer.remove(.target, id);
     const results = try arena.alloc(Result, checks.len);
     for (results, checks) |*own, check| {
         own.* = .{ .method = check.method, .status = .not_run };
@@ -233,8 +262,8 @@ fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
             continue;
         }
         // What was opened is closed in any case.
-        const is_cleanup = !check.is_for_page and (std.mem.eql(u8, check.method, "Target.closeTarget") or std.mem.eql(u8, check.method, "Target.disposeBrowserContext"));
-        if (!is_cleanup and end.toDurationFromNow(io).?.raw.nanoseconds <= 0) {
+        const closes: ?*?[]const u8 = if (std.mem.eql(u8, check.method, "Target.closeTarget")) &target else if (std.mem.eql(u8, check.method, "Target.disposeBrowserContext")) &context else null;
+        if (closes == null and end.toDurationFromNow(io).?.raw.nanoseconds <= 0) {
             own.detail = "out of time";
             continue;
         }
@@ -247,6 +276,13 @@ fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
             continue;
         };
         const reply: Reply = try peer.call(arena, if (check.is_for_page) known.get(.session) else null, check.method, text, milliseconds(io, options.timeout_ms));
+        if (closes) |id| id.* = null;
+        if (reply == .result) if (check.saves) |variable| switch (variable) {
+            // First of all, because everything else can fail.
+            .context => context = connections.string(follow(reply.result, check.path.?)),
+            .target => target = connections.string(follow(reply.result, check.path.?)),
+            else => {},
+        };
         if (reply == .lost) report.connectionLost = true;
         if (reply == .gone) known.remove(.session);
         own.* = try judge(arena, &check, reply);
@@ -302,8 +338,11 @@ fn judge(arena: Allocator, check: *const Check, reply: Reply) Allocator.Error!Re
         .result => |result| outcome: {
             const path = check.path orelse break :outcome .{ .supported, "" };
             const found = follow(result, path) orelse break :outcome .{ .failed, try std.fmt.allocPrint(arena, "the reply has no {s}", .{path}) };
-            const wanted = check.is orelse break :outcome .{ .supported, "" };
+            const is_usable = if (check.saves) |variable| variable.accepts(found) else true;
+            if (is_usable and check.is == null) break :outcome .{ .supported, "" };
             const text = try std.json.Stringify.valueAlloc(arena, found, .{});
+            if (!is_usable) break :outcome .{ .failed, try std.fmt.allocPrint(arena, "{s} is {s}, which nothing can be done with", .{ path, text[0..@min(text.len, 200)] }) };
+            const wanted = check.is.?;
             if (std.mem.eql(u8, text, wanted)) break :outcome .{ .supported, "" };
             break :outcome .{ .failed, try std.fmt.allocPrint(arena, "{s} is {s} instead of {s}", .{ path, text[0..@min(text.len, 200)], wanted }) };
         },
@@ -413,9 +452,19 @@ const testing = std.testing;
 const Fake = struct {
     answers: []const struct { []const u8, Reply } = &.{},
     calls: std.ArrayList([]const u8) = .empty,
+    /// The call that ends the probe.
+    ends_at: []const u8 = "",
+    removed: std.EnumMap(Made, []const u8) = .init(.{}),
+
+    fn remove(self: *Fake, made: Made, id: []const u8) void {
+        // The tab has to go first.
+        std.debug.assert(!self.removed.contains(.context));
+        self.removed.put(made, id);
+    }
 
     fn call(self: *Fake, arena: Allocator, session: ?[]const u8, method: []const u8, params: []const u8, _: Io.Timeout) !Reply {
         try self.calls.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s}", .{ method, params, session orelse "" }));
+        if (std.mem.eql(u8, self.ends_at, method)) return error.Canceled;
         for (self.answers) |own| if (std.mem.eql(u8, own[0], method)) return own[1];
         const check = for (checks) |own| {
             if (std.mem.eql(u8, own.method, method) and (own.is != null or std.mem.find(u8, params, "(") == null or own.saves != null)) break own;
@@ -426,6 +475,7 @@ const Fake = struct {
             var names = std.mem.splitBackwardsScalar(u8, path, '.');
             while (names.next()) |name| text = try std.fmt.allocPrint(arena, "{{\"{s}\":{s}}}", .{ name, text });
         } else text = "{}";
+        if (std.mem.eql(u8, method, "DOM.getDocument")) text = "{\"root\":{\"nodeId\":7}}";
         if (std.mem.eql(u8, method, "Runtime.evaluate")) text = "{\"result\":{\"value\":2,\"objectId\":\"o\"}}";
         return .{ .result = try std.json.parseFromSliceLeaky(Value, arena, text, .{}) };
     }
@@ -454,6 +504,49 @@ test "a browser that has everything" {
     try testing.expect(fake.has("DOM.focus {\"objectId\":\"o\"}\"of Target.attachToTarget\""));
     try testing.expect(fake.has("Target.createTarget {\"url\":\"about:blank\",\"browserContextId\":\"of Target.createBrowserContext\"}"));
     try testing.expect(!fake.has("Browser.close"));
+    try testing.expect(fake.has("Target.createBrowserContext {\"disposeOnDetach\":true}"));
+    // Its last calls have removed all, and not twice.
+    try testing.expectEqual(0, fake.removed.count());
+}
+
+test "an id that is none is a failure, and is not used" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "Browser.getVersion", "{\"product\":[1]}", "product is [1], which nothing can be done with", "Browser.close" },
+        .{ "Target.createBrowserContext", "{\"browserContextId\":5}", "browserContextId is 5, which nothing can be done with", "Storage.setCookies" },
+        .{ "Target.createTarget", "{\"targetId\":7}", "targetId is 7, which nothing can be done with", "Target.attachToTarget" },
+        .{ "Target.attachToTarget", "{\"sessionId\":{}}", "sessionId is {}, which nothing can be done with", "Page.enable" },
+        .{ "Page.getFrameTree", "{\"frameTree\":{\"frame\":{\"id\":true}}}", "frameTree.frame.id is true, which nothing can be done with", "Page.createIsolatedWorld" },
+        .{ "DOM.getDocument", "{\"root\":{\"nodeId\":\"7\"}}", "root.nodeId is \"7\", which nothing can be done with", "DOM.querySelector" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var fake: Fake = .{ .answers = &.{.{ case[0], .{ .result = try std.json.parseFromSliceLeaky(Value, arena, case[1], .{}) } }} };
+        const report = try runWith(arena, testing.io, &fake, .{});
+        for (report.results) |result| if (std.mem.eql(u8, result.method, case[0])) try testing.expectEqualDeep(Result{ .method = case[0], .status = .failed, .detail = case[2] }, result);
+        try testing.expect(!fake.has(case[3]));
+        try testing.expect(!report.connectionLost);
+    }
+}
+
+test "a probe that is ended leaves nothing open" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, bool, bool }{
+        .{ "Target.createBrowserContext", false, false },
+        .{ "Target.createTarget", true, false },
+        .{ "Target.attachToTarget", true, true },
+        .{ "Page.navigate", true, true },
+        .{ "Target.disposeBrowserContext", true, false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var fake: Fake = .{ .ends_at = case[0] };
+        try testing.expectError(error.Canceled, runWith(arena, testing.io, &fake, .{}));
+        try testing.expectEqualDeep(@as(?[]const u8, if (case[1]) "of Target.createBrowserContext" else null), fake.removed.get(.context));
+        try testing.expectEqualDeep(@as(?[]const u8, if (case[2]) "of Target.createTarget" else null), fake.removed.get(.target));
+    }
 }
 
 test "a method that is missing is told apart from one that goes wrong" {

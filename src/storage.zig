@@ -5,10 +5,13 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Page = @import("page.zig").Page;
 const locators = @import("locator.zig");
+const pipe = @import("pipe.zig");
+const Connection = @import("connection.zig").Connection;
 const integer = @import("connection.zig").integer;
 const member = @import("connection.zig").member;
 const string = @import("connection.zig").string;
 const withoutSurrogates = @import("connection.zig").withoutSurrogates;
+const milliseconds = @import("websocket.zig").milliseconds;
 
 /// Longest wait for a tab to close.
 const LEAVE_MS: u32 = 2_000;
@@ -253,6 +256,8 @@ const Tab = struct {
     /// The answer to `last_id`, which the caller frees.
     answer: ?[]u8 = null,
 
+    /// The tab is asked for as every other one, so that it is closed again when it comes
+    /// too late. The rest goes through the page.
     fn open(page: *Page) !*Tab {
         const self = try page.gpa.create(Tab);
         errdefer page.gpa.destroy(self);
@@ -260,11 +265,17 @@ const Tab = struct {
         errdefer self.arena.deinit();
         errdefer if (self.answer) |text| page.gpa.free(text);
         const arena = self.arena.allocator();
-        const info = member(try page.call(arena, "Target.getTargetInfo", struct {}{}), "targetInfo");
-        const context = string(member(info, "browserContextId")) orelse return error.UnexpectedReply;
+        const connection = page.session.connection;
+        // The first context of a browser has no name.
+        const context: ?[]const u8 = if (page.context_id.len > 0) page.context_id else null;
         try page.addObserver(.{ .context = self, .onEvent = onEvent });
         errdefer page.removeObserver(self);
-        const made = try page.call(arena, "Target.createTarget", .{ .url = "about:blank", .browserContextId = context, .background = true });
+        const params = .{ .url = "about:blank", .browserContextId = context, .background = true };
+        try connection.root.setProblem("");
+        const made = connection.callToMake(arena, .target, "Target.createTarget", params, milliseconds(page.io, page.timeout_ms)) catch |err| {
+            try page.setProblem(connection.root.problem);
+            return err;
+        };
         self.target = string(member(made, "targetId")) orelse return error.UnexpectedReply;
         errdefer self.closeTarget();
         const attached = try page.call(arena, "Target.attachToTarget", .{ .targetId = self.target, .flatten = false });
@@ -287,11 +298,8 @@ const Tab = struct {
 
     /// Also waits until the tab has gone, but not for long.
     fn closeTarget(self: *Tab) void {
-        const params = .{ .targetId = self.target };
-        _ = self.page.call(self.arena.allocator(), "Target.closeTarget", params) catch {
-            // The page itself refuses once it has crashed.
-            self.page.session.post("Target.closeTarget", params) catch {};
-        };
+        // Not through the page, which may have crashed.
+        self.page.session.connection.remove(.target, self.target, milliseconds(self.page.io, LEAVE_MS)) catch {};
         if (self.session.len == 0) return;
         const wait: locators.Wait = .init(self.page, .{ .timeout_ms = LEAVE_MS });
         while (!self.is_gone and !wait.isOver()) _ = self.page.pump(wait.left()) catch return;
@@ -415,4 +423,55 @@ test "the state is JSON as others write it" {
     const written = try std.json.Stringify.valueAlloc(testing.allocator, parsed.value, .{ .emit_null_optional_fields = false });
     defer testing.allocator.free(written);
     try testing.expectEqualStrings(text, written);
+}
+
+test "a tab that comes too late is closed again, also in a context without a name" {
+    const Fake = struct {
+        loop: pipe.Loop,
+        made: u32 = 0,
+        has_named: bool = false,
+        has_asked: bool = false,
+        has_closed: bool = false,
+
+        fn run(self: *@This()) anyerror!void {
+            while (true) {
+                const text = self.loop.peer.receive(.none) catch return;
+                const command = try std.json.parseFromSlice(struct { id: u32, method: []const u8, sessionId: ?[]const u8 = null }, testing.allocator, text, .{ .ignore_unknown_fields = true });
+                defer command.deinit();
+                const method = command.value.method;
+                if (std.mem.find(u8, text, "browserContextId") != null) self.has_named = true;
+                if (std.mem.eql(u8, method, "Target.getTargetInfo")) self.has_asked = true;
+                if (std.mem.eql(u8, method, "Target.closeTarget") and std.mem.find(u8, text, "\"T2\"") != null) self.has_closed = true;
+                const is_target = std.mem.eql(u8, method, "Target.createTarget");
+                if (is_target) self.made += 1;
+                if (is_target and self.made == 2) try testing.io.sleep(.fromMilliseconds(400), .awake);
+                var buffer: [256]u8 = undefined;
+                const result = if (is_target)
+                    if (self.made == 1) "{\"targetId\":\"T1\"}" else "{\"targetId\":\"T2\"}"
+                else if (std.mem.eql(u8, method, "Target.attachToTarget"))
+                    "{\"sessionId\":\"S1\"}"
+                else if (std.mem.eql(u8, method, "Page.getFrameTree"))
+                    "{\"frameTree\":{\"frame\":{\"id\":\"F\"}}}"
+                else
+                    "{}";
+                self.loop.write(try std.mem.print(&buffer, "{{\"id\":{d},\"result\":{s}{s}}}\x00", .{ command.value.id, result, if (command.value.sessionId != null) ",\"sessionId\":\"S1\"" else "" })) catch return;
+            }
+        }
+    };
+    var fake: Fake = .{ .loop = try .init() };
+    defer fake.loop.peer.deinit();
+    var task = try testing.io.concurrent(Fake.run, .{&fake});
+    {
+        const connection: *Connection = try .create(testing.allocator, testing.io, .{ .pipe = fake.loop.client });
+        defer connection.destroy();
+        var page: Page = try .open(connection, "", 10_000);
+        defer page.deinit();
+        page.timeout_ms = 100;
+        try testing.expectError(error.Timeout, Tab.open(&page));
+        connection.settle(milliseconds(testing.io, 10_000));
+    }
+    try task.await(testing.io);
+    try testing.expectEqual(2, fake.made);
+    try testing.expect(fake.has_closed);
+    try testing.expect(!fake.has_named and !fake.has_asked);
 }

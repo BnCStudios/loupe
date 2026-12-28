@@ -444,6 +444,13 @@
     };
   };
 
+  const selectionIn = (element) => (element.getRootNode().getSelection ? element.getRootNode() : document).getSelection();
+  /// Whether what is typed now goes into `element`, and not next to it in the same editor.
+  const isSelected = (element) => {
+    const { anchorNode, focusNode } = selectionIn(element);
+    return anchorNode !== null && element.contains(anchorNode) && element.contains(focusNode);
+  };
+
   /// `target` is null in a document that came after the check, where every press is wrong.
   const arm = (target, point) => {
     world.guard?.disarm();
@@ -454,17 +461,28 @@
       unshield();
       const hit = event.composedPath()[0];
       if (!target?.isConnected || !(hit instanceof Element) || isDisabled(target) || !belongs(hit, target)) return false;
+      // The event is about the whole editor, whatever part of it is meant.
+      if (request.action === "fill" && !isTyped(target) && !isSelected(world.target)) return false;
       if (!request.is_mouse) return true;
       const top = hitAt(event.clientX, event.clientY);
       return top !== null && belongs(top, target);
     };
+    // The text can still go to another part of an editor, for all of which there is one
+    // event, so what counts is whether anything happened in the part that is meant.
+    const changes = request.action === "fill" && target && !isTyped(target) ? new MutationObserver(() => (guard.has_change = true)) : null;
+    changes?.observe(world.target, { childList: true, characterData: true, subtree: true });
     const guard = {
       token: request.token,
       state: "armed",
       is_next: target === null,
       has_input: false,
+      has_change: false,
       point: at,
+      /// Whether what is meant took some input. An editor may have put another element in
+      /// its place.
+      hasTaken: () => (changes && world.target.isConnected ? guard.has_change || changes.takeRecords().length > 0 : guard.has_input),
       disarm: () => {
+        changes?.disconnect();
         clearTimeout(timer);
         unshield();
         for (const type of types) removeEventListener(type, onEvent, true);
@@ -480,6 +498,9 @@
         if (isGood && !isDeciding(event)) return;
         guard.state = isGood ? "hit" : "missed";
         report(guard.state);
+        // What the page did before is not the work of this input.
+        changes?.takeRecords();
+        guard.has_change = false;
       } else if (guard.state === "hit" && event.type === "input") guard.has_input = true;
       if (guard.state !== "missed") return;
       event.stopImmediatePropagation();
@@ -508,14 +529,22 @@
     return { status: "done" };
   };
 
+  /// The page may have changed or replaced the element because of the focus. Null, or the
+  /// answer in that case.
+  const afterFocus = (element) => {
+    const reason = whyNotReady(element);
+    return reason ? { status: "wait", reason } : settle(element);
+  };
+
   const textIn = (element) => (isTyped(element) ? element.value : element.textContent);
   const startFill = (element) => {
     const { value } = request;
     if (element.localName === "input" && SET_TYPES.includes(element.type)) {
-      const own = accepted(element, value);
-      if (element.value === own) return { status: "done" };
+      if (element.value === accepted(element, value)) return { status: "done" };
       element.focus({ preventScroll: true });
-      element.value = own;
+      const changed = afterFocus(element);
+      if (changed) return changed;
+      element.value = accepted(element, value);
       // The page may leave because of these events, and the answer be lost.
       report("hit");
       return tell(element);
@@ -523,8 +552,10 @@
     const isField = isTyped(element);
     const host = isField ? element : editingHost(element);
     if (!takeFocus(host)) return { status: "wait", reason: "it does not take the focus" };
+    const changed = afterFocus(element);
+    if (changed) return changed;
     if (isField) element.select();
-    else (element.getRootNode().getSelection ? element.getRootNode() : document).getSelection().selectAllChildren(element);
+    else selectionIn(element).selectAllChildren(element);
     if (value === "" && textIn(element) === "" && !element.validity?.badInput) return { status: "done" };
     world.before = textIn(element);
     arm(host, null);
@@ -550,9 +581,8 @@
     const first = choose(element);
     if (first.status !== "ok") return first;
     element.focus({ preventScroll: true });
-    // The page may have changed them because of the focus.
-    const reason = whyNotReady(element);
-    if (reason) return { status: "wait", reason };
+    const changed = afterFocus(element);
+    if (changed) return changed;
     const { options, chosen, ...failure } = choose(element);
     if (failure.status !== "ok") return failure;
     if (options.every((option) => option.selected === chosen.has(option))) return { status: "done" };
@@ -587,6 +617,7 @@
     const { guard, target } = world;
     // In a document that came later, nothing seen means that nothing was pressed.
     let state = guard?.token !== request.token || (guard.is_next && guard.state === "armed") ? "gone" : guard.state;
+    const hasTaken = Boolean(target && guard?.hasTaken());
     guard?.disarm();
     const before = world.before;
     world.target = world.before = null;
@@ -602,7 +633,7 @@
       state,
       is_filled: isFill && text === request.value,
       // Editors of a page often stop the input and change the text themselves.
-      is_edited: isFill && (guard?.has_input || text !== before),
+      is_edited: isFill && (hasTaken || text !== before),
       is_detached: !target.isConnected,
       checked: checkedOf(target),
     };
