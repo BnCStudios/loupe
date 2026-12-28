@@ -25,8 +25,9 @@ test "the page counts clicks" {
     try page.navigate(url);
     try page.waitForFunction("window.ready", 5_000);
 
-    try page.clickSelector("#add");
-    try page.dispatchKey("Enter", "Enter");
+    const add = page.getByRole("button", .{ .name = "+" });
+    try add.click(.{});
+    try add.press("Enter", .{});
     const count = try page.eval(u32, "window.count");
     defer count.deinit();
     try std.testing.expectEqual(2, count.value);
@@ -50,7 +51,15 @@ tests.root_module.addImport("loupe", loupe.module("loupe"));
 `Browser.launch` starts the Chromium that `CHROME` names, or else the first one in `PATH` or in the usual places.
 `LaunchOptions` can name another one, add arguments, and set the time limit for each command.
 
-Every tab has cookies and storage of its own. `Browser.deinit` kills Chromium, waits until its helpers are gone and
+`openPage` gives a tab with cookies and storage of its own, which are gone when it is closed. Tabs of the same
+`newContext` share them. All tabs of a browser use one connection, from one task at a time: what happens in a tab is
+handled when that tab is used, or by its `pump`.
+
+`.transport = .pipe` talks to Chromium over pipes, so that no port is open. `Browser.connectOverCDP` uses a browser
+that already runs, given as `http://127.0.0.1:9222` or as its `ws://` address, and leaves it running. Its
+`defaultContext` has the cookies of its user.
+
+`Browser.deinit` kills Chromium, waits until its helpers are gone and
 removes its profile, which is below `.zig-cache/loupe`. Pass `.has_no_sandbox = true` as root or in a container without
 user namespaces, and only for pages that you trust.
 
@@ -62,10 +71,12 @@ user namespaces, and only for pages that you trust.
 | `eval(T, expr)`, `evalJson(expr)` | the value of an expression, after its promise; `problem()` has the exception after `error.ScriptFailed` |
 | `waitForFunction(expr, timeout_ms)` | waits until an expression or a function gives something true |
 | `setViewport(width, height, dpr)` | sets the size in CSS pixels, and the device pixels for each |
-| `clickSelector(selector)`, `clickPoint(x, y)` | clicks as a mouse does; `clickSelector` fails for an element that is hidden or covered |
+| `locator(css)`, `getByRole`, `getByText`, `getByLabel`, `getByTestId` | name elements, see below |
+| `clickSelector(selector)`, `clickPoint(x, y)` | click at once, as a mouse does; `clickSelector` fails for an element that is hidden or covered |
 | `dispatchKey(key, code)` | presses and releases a key |
 | `errors()`, `clearErrors()` | console errors, uncaught exceptions, and files that failed to load |
 | `screenshotPng()` | the bytes of a PNG file |
+| `pump(timeout_ms)` | handles what happened in the page, and waits for something if nothing did |
 | `call(arena, method, params)` | any other command of the protocol |
 
 Dialogs are accepted, because the page would stand still until someone answers.
@@ -81,6 +92,44 @@ var arena: std.heap.ArenaAllocator = .init(gpa);
 defer arena.deinit();
 _ = try page.call(arena.allocator(), "Emulation.setEmulatedMedia", .{ .media = "print" });
 ```
+
+## Locators
+
+A locator names an element and looks for it again each time it is used. Actions wait until the element is there,
+visible, enabled, at rest and not covered, and scroll to it. Should the page change right before the press, the press is
+stopped and tried again, so that it does not land on something else.
+
+```zig
+try page.getByLabel("Email", .{}).fill("ada@example.com", .{});
+try page.getByRole("checkbox", .{ .name = "Remember me" }).check(.{});
+try page.locator("#country").selectOption(&.{"Norway"}, .{});
+try page.getByRole("button", .{ .name = "Sign in" }).click(.{ .timeout_ms = 5_000 });
+
+try loupe.expect.expectText(page.getByTestId("greeting"), .{ .contains = "Ada" }, .{});
+try loupe.expect.expectUrl(&page, "**/home", .{});
+```
+
+When several elements match, that is `error.AmbiguousLocator`, unless `first()`, `last()` or `nth(index)` picks one.
+`problem()` names the locator and says what was in the way. The assertions try again until they hold or the time is up.
+
+## Network and storage
+
+```zig
+const router = try loupe.Router.init(gpa, &page);
+defer router.deinit();
+try router.route("**/api/user", .{ .decision = .{ .fulfill = .{ .content_type = "application/json", .body = "{\"name\":\"Ada\"}" } } });
+try router.route("**/*.png", .{ .decision = .{ .abort = .BlockedByClient } });
+```
+
+A route answers a request, lets it go on with changes, or stops it, or asks a function what to do. `requests` lists all
+that there were. `loupe.storage` has `cookies`, `addCookies` and `clearCookies`, and `exportState` and `importState` carry
+cookies and `localStorage` from one context to another.
+
+## Other languages
+
+`loupe --pipe` serves all this as JSON-RPC on its standard input and output, one message on each line, see
+[`docs/protocol.md`](docs/protocol.md). `loupe probe` tells which parts of the protocol a browser has, and `loupe bench`
+compares browsers on the same pages, see [`docs/bench.md`](docs/bench.md). `zig build` puts the program into `zig-out/bin`.
 
 ## Server
 
@@ -102,11 +151,13 @@ defer server.deinit();
 
 ## Platform support
 
-The unit tests run on Linux, macOS and Windows. The tests with a real browser run on Linux only.
+All tests run on Linux, macOS and Windows, those with a real browser too. That nothing of Chromium stays behind is only
+tested on Linux.
 
 ## Roadmap
 
-- Network interception: hold, change and answer requests of a page
+- Thin clients for JavaScript, TypeScript and Python on top of `loupe --pipe`
+- Frames of other origins, workers and popups
 - Emulation: devices, media features, locale, time zone and network speed
 - WebDriver BiDi, for browsers other than Chromium
 
