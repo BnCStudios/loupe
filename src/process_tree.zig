@@ -16,7 +16,8 @@ pub const Usage = struct {
     /// Includes processes that have ended, as soon as their parent has noticed.
     cpu_ns: ?u64 = null,
     /// Counts a page of memory once for each process that has it, so it is more than
-    /// the tree really takes.
+    /// the tree really takes. On Linux this is a little less exact for processes that do
+    /// not let others see how their memory is shared, such as those in a sandbox.
     rss_bytes: ?u64 = null,
     /// Splits shared pages among the processes that have them. Linux only.
     pss_bytes: ?u64 = null,
@@ -40,6 +41,8 @@ const Process = struct {
     ticks: u64,
     /// Its parent has not noticed yet. It has used time, but has no memory any more.
     is_ended: bool = false,
+    /// Pages of memory that it has.
+    resident_pages: ?u64 = null,
 };
 
 fn measureLinux(arena: Allocator, io: Io, root: i32) !?Usage {
@@ -60,20 +63,29 @@ fn measureLinux(arena: Allocator, io: Io, root: i32) !?Usage {
     for (tree) |process| {
         usage.cpu_ns.? += process.ticks * (std.time.ns_per_s / TICKS_PER_SECOND);
         if (process.is_ended) continue;
-        const text = readProc(io, dir, process.id, "smaps_rollup", &buffer) orelse {
-            // It may have ended since it was listed.
-            const stat = readProc(io, dir, process.id, "stat", &buffer) orelse continue;
-            if (parseStat(stat)) |now| if (now.is_ended) continue;
-            usage.processes += 1;
-            usage.rss_bytes = null;
-            usage.pss_bytes = null;
+        if (readProc(io, dir, process.id, "smaps_rollup", &buffer)) |text| {
+            addMemory(&usage, text, process);
             continue;
-        };
-        usage.processes += 1;
-        if (usage.rss_bytes) |*sum| sum.* += parseKilobytes(text, "Rss") orelse 0;
-        if (usage.pss_bytes) |*sum| sum.* += parseKilobytes(text, "Pss") orelse 0;
+        }
+        // It may have ended since it was listed.
+        const stat = readProc(io, dir, process.id, "stat", &buffer) orelse continue;
+        const now = parseStat(stat) orelse process;
+        if (!now.is_ended) addMemory(&usage, "", now);
     }
     return usage;
+}
+
+/// Adds a process that has not ended. `text` is its `smaps_rollup`, as far as it can be
+/// read. A sum in which something is missing is not known, and is not a smaller one.
+fn addMemory(usage: *Usage, text: []const u8, process: Process) void {
+    usage.processes += 1;
+    const pages: ?u64 = if (process.resident_pages) |count| count * std.heap.pageSize() else null;
+    usage.rss_bytes = sumOf(usage.rss_bytes, parseKilobytes(text, "Rss") orelse pages);
+    usage.pss_bytes = sumOf(usage.pss_bytes, parseKilobytes(text, "Pss"));
+}
+
+fn sumOf(a: ?u64, b: ?u64) ?u64 {
+    return (a orelse return null) + (b orelse return null);
 }
 
 fn readProc(io: Io, dir: Io.Dir, id: i32, name: []const u8, buffer: *[4096]u8) ?[]const u8 {
@@ -105,7 +117,16 @@ fn parseStat(text: []const u8) ?Process {
             else => {},
         }
     }
-    return .{ .id = std.fmt.parseInt(i32, std.mem.trim(u8, text[0..open], " "), 10) catch return null, .parent = parent, .ticks = ticks, .is_ended = is_ended };
+    // The next field is the 18th, and the pages are the 24th.
+    for (18..24) |_| _ = fields.next();
+    const pages: ?u64 = if (fields.next()) |field| std.fmt.parseInt(u64, field, 10) catch null else null;
+    return .{
+        .id = std.fmt.parseInt(i32, std.mem.trim(u8, text[0..open], " "), 10) catch return null,
+        .parent = parent,
+        .ticks = ticks,
+        .is_ended = is_ended,
+        .resident_pages = pages,
+    };
 }
 
 /// The bytes in a line such as `Pss:   12 kB` of `/proc/*/smaps_rollup`.
@@ -187,7 +208,7 @@ const testing = std.testing;
 
 test "a line of stat has the parent and all four times" {
     const line = "1234 (chrome (x) y) S 77 1234 1234 0 -1 4194560 100 200 3 4 11 22 33 44 20 0 5 0 100 1000 50 18446744073709551615 1 1\n";
-    try testing.expectEqualDeep(Process{ .id = 1234, .parent = 77, .ticks = 110 }, parseStat(line).?);
+    try testing.expectEqualDeep(Process{ .id = 1234, .parent = 77, .ticks = 110, .resident_pages = 50 }, parseStat(line).?);
     try testing.expect(parseStat("5 (chrome) Z 77 1 1 0 -1 1 1 1 1 1 1 1 1 1 20").?.is_ended);
     for ([_][]const u8{ "", "12", "12 (a", ")12(", "12 (a) S 1 2 3", "x (a) S 77 1 1 0 -1 1 1 1 1 1 1 1 1 1", "1 (a) S 77 1 1 0 -1 1 1 1 1 1 1 -1 1 1" }) |wrong| try testing.expectEqual(null, parseStat(wrong));
 }
@@ -197,6 +218,30 @@ test "sizes are found by their whole name" {
     try testing.expectEqual(1500 * 1024, parseKilobytes(text, "Rss").?);
     try testing.expectEqual(700 * 1024, parseKilobytes(text, "Pss").?);
     for ([_][]const u8{ "Swap", "SwapPss", "ss" }) |name| try testing.expectEqual(null, parseKilobytes(text, name));
+}
+
+test "memory that is not known does not count as none" {
+    const process: Process = .{ .id = 1, .parent = 0, .ticks = 0, .resident_pages = 3 };
+    const page = std.heap.pageSize();
+    const full = "Rss: 8 kB\nPss: 4 kB\n";
+    for ([_]struct { []const u8, ?u64, ?u64 }{
+        .{ full, 16 * 1024, 8 * 1024 },
+        // One that keeps its memory to itself still says how many pages it has.
+        .{ "", 8 * 1024 + 3 * page, null },
+        .{ "Rss: 1 kB\n", 9 * 1024, null },
+        .{ "Pss: 1 kB\n", 8 * 1024 + 3 * page, 5 * 1024 },
+        .{ "Rss: many kB\nPss: 1\n", 8 * 1024 + 3 * page, null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var usage: Usage = .{ .processes = 0, .rss_bytes = 0, .pss_bytes = 0 };
+        addMemory(&usage, full, process);
+        addMemory(&usage, case[0], process);
+        try testing.expectEqualDeep(Usage{ .processes = 2, .rss_bytes = case[1], .pss_bytes = case[2] }, usage);
+    }
+    var usage: Usage = .{ .processes = 0, .rss_bytes = 0, .pss_bytes = 0 };
+    addMemory(&usage, "Swap: 1 kB\n", .{ .id = 1, .parent = 0, .ticks = 0 });
+    addMemory(&usage, full, process);
+    try testing.expectEqualDeep(Usage{ .processes = 2 }, usage);
 }
 
 test "the tree has the root and what is below it" {

@@ -320,11 +320,13 @@ With `"callback": true` the client is asked for each request:
     < {"jsonrpc":"2.0","id":12,"result":null}
     > {"jsonrpc":"2.0","id":13,"method":"page.goto","params":{"page":"p1","url":"http://127.0.0.1:8080/"}}
     < {"jsonrpc":"2.0","method":"route.request","params":{"page":"p1","request":"r1","pattern":"**/api/*",
-       "url":"http://127.0.0.1:8080/api/user","method":"GET","resourceType":"Fetch","headers":[...],
+       "url":"http://127.0.0.1:8080/api/user","method":"GET","resourceType":"XHR","headers":[...],
        "postData":null,"postDataBase64":null}}
     > {"jsonrpc":"2.0","id":14,"method":"route.decide","params":{"request":"r1","decision":{"fulfill":{"body":"{}"}}}}
     < {"jsonrpc":"2.0","id":14,"result":null}
     < {"jsonrpc":"2.0","id":13,"result":null}
+
+Chromium says `XHR` as the `resourceType` of a request that `fetch()` makes, as here, and also of one by `XMLHttpRequest`.
 
 **A callback must not call the daemon and wait for the answer before it has decided.** The daemon does nothing else until
 the decision is there. It sets other requests aside and answers them later in their order, so a callback that waits for one
