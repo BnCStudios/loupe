@@ -11,8 +11,9 @@ const locators = @import("locator.zig");
 const Locator = locators.Locator;
 const member = connections.member;
 const string = connections.string;
-const milliseconds = @import("websocket.zig").milliseconds;
-const isOver = @import("websocket.zig").isOver;
+const websocket = @import("websocket.zig");
+const milliseconds = websocket.milliseconds;
+const isOver = websocket.isOver;
 
 /// Most errors kept. Later ones are only counted.
 pub const MAX_ERRORS: usize = 256;
@@ -43,6 +44,27 @@ pub const Ready = enum {
     load,
 };
 
+/// The id of one document that a frame loaded. The next document has another one, also
+/// when it has the same address.
+pub const Loader = struct {
+    /// Chromium has 32 characters.
+    bytes: [64]u8 = undefined,
+    len: usize = 0,
+
+    pub fn of(text: []const u8) Loader {
+        var self: Loader = .{ .len = @min(text.len, 64) };
+        @memcpy(self.bytes[0..self.len], text[0..self.len]);
+        return self;
+    }
+
+    pub fn eql(self: *const Loader, text: []const u8) bool {
+        return std.mem.eql(u8, self.bytes[0..self.len], text[0..@min(text.len, 64)]);
+    }
+};
+
+/// One use of `Page.startNavigation`.
+pub const Navigation = struct { number: u32 };
+
 /// Sees every event of a page, after the page itself.
 pub const Observer = struct {
     context: *anyopaque,
@@ -65,7 +87,14 @@ pub const Page = struct {
     owns_context: bool = false,
     /// Limit for each command.
     timeout_ms: u32,
+    /// When all commands have to be done, whatever `timeout_ms` leaves them. For several
+    /// that share the time of one task.
+    cutoff: Io.Timeout = .none,
     main_frame: []u8 = &.{},
+    /// Of the document that the main frame shows, as far as that was read.
+    loader: Loader = .{},
+    /// What `startNavigation` began last.
+    started: Started = .{},
     /// Documents that the main frame showed since `navigate` began.
     documents: std.ArrayList(Document) = .empty,
     error_arena: std.heap.ArenaAllocator,
@@ -78,6 +107,21 @@ pub const Page = struct {
     const Document = struct {
         loader: []u8,
         ready: ?Ready = null,
+        /// Whether it came after `endRedirects`.
+        is_foreign: bool = false,
+    };
+
+    const Started = struct {
+        number: u32 = 0,
+        state: union(enum) {
+            /// The command that the browser has not answered yet.
+            asked: u32,
+            loading: Loader,
+            /// Within the same document, which has nothing to load.
+            moved,
+            failed: anyerror,
+        } = .moved,
+        has_redirects: bool = true,
     };
 
     /// For `Browser`. Opens a tab in a context, or in that of the browser when
@@ -111,8 +155,9 @@ pub const Page = struct {
         ids[5] = try session.send("Page.getFrameTree", struct {}{}, timeout);
         var tree: Value = .null;
         for (ids) |id| tree = try session.wait(arena, id, timeout, &self);
-        const main_frame = string(member(member(member(tree, "frameTree"), "frame"), "id")) orelse return error.UnexpectedReply;
-        self.main_frame = try gpa.dupe(u8, main_frame);
+        const frame = member(member(tree, "frameTree"), "frame");
+        self.main_frame = try gpa.dupe(u8, string(member(frame, "id")) orelse return error.UnexpectedReply);
+        self.loader = .of(string(member(frame, "loaderId")) orelse "");
         return self;
     }
 
@@ -180,34 +225,111 @@ pub const Page = struct {
     }
 
     pub fn navigateUntil(self: *Page, url: []const u8, ready: Ready) !void {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        const end = try self.endOf(milliseconds(self.io, self.timeout_ms));
+        return self.awaitNavigation(try self.beginNavigation(url, end), ready, end);
+    }
+
+    /// Goes to `url` as `navigate` does, but does not wait for it. That is for
+    /// `waitForNavigation`.
+    pub fn startNavigation(self: *Page, url: []const u8) !Navigation {
+        return self.beginNavigation(url, try self.endOf(milliseconds(self.io, self.timeout_ms)));
+    }
+
+    /// Waits until the page of a navigation is loaded, or one that it moved on to by itself
+    /// before that. After `error.Timeout` it can be waited for again. When the page shows
+    /// another document by now, that is `error.NavigationSuperseded`, at once.
+    pub fn waitForNavigation(self: *Page, navigation: Navigation, ready: Ready, timeout_ms: u32) !void {
+        return self.awaitNavigation(navigation, ready, milliseconds(self.io, timeout_ms));
+    }
+
+    /// Says that somebody else is going to act in the page. A document that comes from now on
+    /// is none that a navigation moved on to by itself, but takes its place.
+    pub fn endRedirects(self: *Page) void {
+        self.started.has_redirects = false;
+    }
+
+    fn beginNavigation(self: *Page, url: []const u8, end: Io.Timeout) !Navigation {
         if (self.is_crashed) return error.PageCrashed;
         self.forgetDocuments();
-        const timeout = milliseconds(self.io, self.timeout_ms);
-        const result = try self.session.call(arena, "Page.navigate", .{ .url = url }, timeout, self);
-        if (string(member(result, "errorText"))) |text| if (text.len > 0) {
-            try self.session.setProblem(text);
-            return error.PageUnreachable;
+        if (self.started.state == .asked) self.session.connection.forget(self.started.state.asked);
+        self.started = .{ .number = self.started.number +% 1, .state = .{ .failed = error.Timeout } };
+        self.started.state = .{ .asked = try self.session.begin("Page.navigate", .{ .url = url }, end, self) };
+        return .{ .number = self.started.number };
+    }
+
+    fn awaitNavigation(self: *Page, navigation: Navigation, ready: Ready, end: Io.Timeout) !void {
+        if (self.is_crashed) return error.PageCrashed;
+        const started = &self.started;
+        if (navigation.number != started.number) return self.supersede();
+        if (started.state == .asked) {
+            const id = started.state.asked;
+            started.state = self.readNavigation(id, end) catch |err| {
+                if (err == error.Timeout) {
+                    try self.session.setProblem("the server has not answered yet");
+                    return err;
+                }
+                self.session.connection.forget(id);
+                started.state = .{ .failed = err };
+                return err;
+            };
+        }
+        const loader = switch (started.state) {
+            .asked => unreachable,
+            .loading => |own| own,
+            .moved => return for (self.documents.items) |document| {
+                if (document.is_foreign) break self.supersede();
+            },
+            .failed => |err| return err,
         };
-        // A move within the same document has no loader.
-        const loader = string(member(result, "loaderId")) orelse return;
         var has_waited = false;
-        while (!self.isReady(loader, ready)) : (has_waited = true) {
+        while (true) : (has_waited = true) {
+            switch (self.progressOf(&loader, ready)) {
+                .done => return,
+                .superseded => return self.supersede(),
+                .loading => {},
+            }
             // The page may have something to say all the time.
-            if (has_waited and isOver(self.io, timeout)) return error.Timeout;
-            try self.session.step(timeout, self);
+            const is_late = has_waited and isOver(self.io, end);
+            if (if (is_late) error.Timeout else self.session.step(end, self)) {} else |err| {
+                if (err == error.Timeout) try self.session.setProblem("the page is still loading");
+                return err;
+            }
         }
     }
 
-    fn isReady(self: *const Page, loader: []const u8, ready: Ready) bool {
-        const count = self.documents.items.len;
-        for (self.documents.items) |document| {
-            if (std.mem.eql(u8, document.loader, loader)) break;
-        } else return false;
-        const last = self.documents.items[count - 1].ready orelse return false;
-        return @backingInt(last) >= @backingInt(ready);
+    /// The answer to `Page.navigate`, which comes when the server has sent the head of the page.
+    fn readNavigation(self: *Page, id: u32, end: Io.Timeout) !@FieldType(Started, "state") {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const result = try self.session.waitOnly(arena_state.allocator(), id, end, self);
+        if (string(member(result, "errorText"))) |text| if (text.len > 0) {
+            // What somebody else did in the page can have stopped it.
+            if (!self.started.has_redirects and std.mem.eql(u8, text, "net::ERR_ABORTED")) return self.supersede();
+            try self.session.setProblem(text);
+            return error.PageUnreachable;
+        };
+        return if (string(member(result, "loaderId"))) |loader| .{ .loading = .of(loader) } else .moved;
+    }
+
+    fn supersede(self: *Page) error{ OutOfMemory, NavigationSuperseded } {
+        self.session.setProblem("the page went to another address before this one was loaded") catch |err| return err;
+        return error.NavigationSuperseded;
+    }
+
+    fn progressOf(self: *const Page, loader: *const Loader, ready: Ready) enum { loading, done, superseded } {
+        const documents = self.documents.items;
+        const own = for (documents, 0..) |document, index| {
+            if (loader.eql(document.loader)) break index;
+        } else return .loading;
+        for (documents[own + 1 ..]) |document| if (document.is_foreign) return .superseded;
+        const last = documents[documents.len - 1].ready orelse return .loading;
+        return if (@backingInt(last) >= @backingInt(ready)) .done else .loading;
+    }
+
+    /// The deadline for a command that has until `timeout`, unless `cutoff` comes first.
+    fn endOf(self: *const Page, timeout: Io.Timeout) error{Timeout}!Io.Timeout {
+        if (isOver(self.io, self.cutoff)) return error.Timeout;
+        return websocket.earlier(self.io, timeout, self.cutoff);
     }
 
     /// The value of a JavaScript expression as JSON, or `null` for one that JSON
@@ -228,7 +350,7 @@ pub const Page = struct {
             .returnByValue = true,
             .awaitPromise = true,
             .userGesture = true,
-        }, timeout, self);
+        }, try self.endOf(timeout), self);
         if (member(reply, "exceptionDetails")) |details| {
             try self.session.setProblem(try describeException(arena, details));
             return error.ScriptFailed;
@@ -345,7 +467,7 @@ pub const Page = struct {
     /// Sends any command of the protocol. The result lives in `arena`.
     pub fn call(self: *Page, arena: Allocator, method: []const u8, params: anytype) !Value {
         if (self.is_crashed) return error.PageCrashed;
-        return self.session.call(arena, method, params, milliseconds(self.io, self.timeout_ms), self);
+        return self.session.call(arena, method, params, try self.endOf(milliseconds(self.io, self.timeout_ms)), self);
     }
 
     /// Sends a command without waiting for its reply. `failedPosts` counts those that
@@ -417,9 +539,15 @@ pub const Page = struct {
     /// The one element with this `backendNodeId`, as `Accessibility.getFullAXTree` and
     /// others of the protocol give it. Once it has left the page, or the page has gone on
     /// to another document, everything fails with `error.StaleNode` at once, but for
-    /// waiting until it is hidden or detached.
+    /// waiting until it is hidden or detached. The id has to be one of the document that the
+    /// page shows now, because the next one can have the same id for something else.
     pub fn locatorForNode(self: *Page, backend_node_id: i64) Locator {
-        return .{ .page = self, .selector = .{ .node = backend_node_id } };
+        return .{ .page = self, .selector = .{ .node = .{ .id = backend_node_id, .loader = self.loader } } };
+    }
+
+    /// As `locatorForNode`, for a node of the document that has this `loaderId`.
+    pub fn locatorForNodeOf(self: *Page, backend_node_id: i64, loader: []const u8) Locator {
+        return .{ .page = self, .selector = .{ .node = .{ .id = backend_node_id, .loader = .of(loader) } } };
     }
 
     fn command(self: *Page, method: []const u8, params: anytype) !void {
@@ -495,9 +623,10 @@ pub const Page = struct {
     }
 
     fn addDocument(self: *Page, loader: []const u8) Allocator.Error!void {
+        self.loader = .of(loader);
         const own = try self.gpa.dupe(u8, loader);
         errdefer self.gpa.free(own);
-        try self.documents.append(self.gpa, .{ .loader = own });
+        try self.documents.append(self.gpa, .{ .loader = own, .is_foreign = !self.started.has_redirects });
     }
 
     fn forgetDocuments(self: *Page) void {

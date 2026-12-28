@@ -31,6 +31,7 @@ pub const LaunchOptions = browser.Options;
 pub const ConnectOptions = browser.ConnectOptions;
 pub const findExecutable = browser.findExecutable;
 
+pub const Navigation = page.Navigation;
 pub const Page = page.Page;
 pub const PageError = page.PageError;
 pub const Ready = page.Ready;

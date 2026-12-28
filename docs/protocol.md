@@ -80,7 +80,7 @@ closed, and then fail with `UnknownHandle`. Closing a browser closes its context
 All times are in milliseconds, in fields that end in `Ms`, and have to be more than 0. Every request ends. `timeoutMs`
 of `browser.launch` or `browser.connectOverCDP` is the limit for that and the default for all requests to its pages, 30000
 unless given. Methods of a page or locator take a `timeoutMs` for this one request. A locator, an expectation or a wait for an address or an element
-may take about ten seconds longer when the page is busy and does not answer, so that the error has the reason.
+may take about ten seconds longer in all when the page is busy and does not answer, so that the error has the reason.
 
 The limit is also there when the page has something to say all the time, and when the browser does not read what it is sent.
 The request then fails with `Timeout`. If only a part of a command was sent by then, nothing can follow it, and later
@@ -108,6 +108,7 @@ requests for this browser fail with `ConnectionClosed`. Close it then, and start
 | `ElementNotFound` | nothing matched until the time was up |
 | `ElementNotClickable` | it was there, but was hidden, disabled, covered or moving until the time was up |
 | `ElementNotReady` | the same for `locator.fill`, `locator.press` and `locator.selectOption` |
+| `PressInterrupted` | the press had begun, and then the element was replaced or changed, so that the rest of it was stopped. At once. Look at the page before trying again. |
 | `OptionNotFound` | the `<select>` has no such option |
 | `StateNotReached` | `locator.check` or `locator.uncheck` clicked, and it did not help |
 | `WrongElement` | the element cannot do this, such as text into a button. At once. |

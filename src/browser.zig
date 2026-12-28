@@ -608,7 +608,7 @@ test "a browser that does not start says why and leaves nothing behind" {
     defer testing.allocator.free(parent);
     for ([_]@FieldType(Options, "transport"){ .websocket, .pipe }) |transport| for ([_]struct { []const u8, u32, anyerror, []const u8 }{
         .{ "#!/bin/sh\necho no usable sandbox >&2\nexit 1\n", 10_000, error.BrowserExited, "no usable sandbox" },
-        .{ "#!/bin/sh\necho thinking >&2\nexec sleep 60\n", 300, error.Timeout, "thinking" },
+        .{ "#!/bin/sh\necho thinking >&2\nexec sleep 60\n", 3_000, error.Timeout, "thinking" },
     }) |case| {
         const path = try fixture.program("broken", case[0]);
         defer testing.allocator.free(path);

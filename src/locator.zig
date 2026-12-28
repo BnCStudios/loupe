@@ -4,6 +4,8 @@
 //! - `error.InvalidSelector`, at once: a selector or a role that cannot be.
 //! - `error.AmbiguousLocator`, at once: more than one match, see `Pick`.
 //! - `error.StaleNode`, at once: the node of `Page.locatorForNode` has left the page.
+//! - `error.PressInterrupted`, at once: it had begun to press, and then the element was
+//!   replaced or became something else, so that the rest of the press was stopped.
 //! - `error.WrongElement`, at once: one that cannot do this, such as text into a link.
 //! - `error.InvalidValue`, at once: a value that the control does not take.
 //! - `error.InvalidKey`, at once: a key that has no such name.
@@ -19,15 +21,17 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
+const Loader = @import("page.zig").Loader;
 const Page = @import("page.zig").Page;
 const integer = @import("connection.zig").integer;
 const member = @import("connection.zig").member;
 const string = @import("connection.zig").string;
+const earlier = @import("websocket.zig").earlier;
 const milliseconds = @import("websocket.zig").milliseconds;
 
 const POLL_MS: u32 = 25;
-/// How much longer than its limit a wait may take while the page does not answer, which
-/// a busy machine can cause as well.
+/// How much longer than its limit a wait may take in all while the page does not answer,
+/// which a busy machine can cause as well.
 const GRACE_MS: u32 = 10_000;
 /// Tries to reach the next document after a click that changed it.
 const FINISH_TRIES: usize = 40;
@@ -55,8 +59,9 @@ pub const Selector = union(enum) {
     text: struct { text: []const u8, options: TextOptions = .{} },
     label: struct { text: []const u8, options: TextOptions = .{} },
     test_id: []const u8,
-    /// The `backendNodeId` that the protocol has for one node of the DOM.
-    node: i64,
+    /// One node of the DOM. The `backendNodeId` that the protocol has for it only counts
+    /// together with its document: each process of the browser gives the same small numbers.
+    node: struct { id: i64, loader: Loader },
 };
 
 pub const Pick = union(enum) {
@@ -71,7 +76,32 @@ pub const Pick = union(enum) {
 pub const WaitOptions = struct {
     /// Null takes the limit of the page.
     timeout_ms: ?u32 = null,
+    /// For actions, another look at the element at the last moment.
+    check: ?Check = null,
 };
+
+/// Asked when nothing is left to do but the press itself: after the mouse has moved over the
+/// element, and before and after a key press gives it the focus. It may use the page. When it
+/// fails, nothing is pressed, and the action fails with the same error.
+pub const Check = struct {
+    context: *anyopaque,
+    look: *const fn (context: *anyopaque, arena: Allocator) anyerror!Expected,
+};
+
+/// What the element that the locator names must be like for the press. The page compares it
+/// in the event itself, before any code of its own runs, so that nothing comes in between.
+/// If it is something else by then, nothing is pressed, and the action goes on waiting.
+pub const Expected = struct {
+    /// Compared up to the click that comes of the press.
+    attributes: []const Attribute = &.{},
+    /// Only compared when the press arrives, because it can change them itself.
+    states: []const Attribute = &.{},
+    /// Of a checkbox or a radio button of HTML, compared up to the click.
+    checked: ?bool = null,
+};
+
+/// Null for one that the element does not have.
+pub const Attribute = struct { name: []const u8, value: ?[]const u8 };
 
 pub const State = enum { attached, detached, visible, hidden };
 
@@ -205,7 +235,7 @@ pub const Locator = struct {
             .text => |own| try writer.print("getByText(\"{s}\")", .{own.text}),
             .label => |own| try writer.print("getByLabel(\"{s}\")", .{own.text}),
             .test_id => |id| try writer.print("getByTestId(\"{s}\")", .{id}),
-            .node => |id| try writer.print("locatorForNode({d})", .{id}),
+            .node => |own| try writer.print("locatorForNode({d})", .{own.id}),
         }
         switch (self.pick) {
             .only => {},
@@ -297,10 +327,12 @@ pub const Locator = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.page.gpa);
         defer arena_state.deinit();
         const wait: Wait = .init(self.page, options);
+        const own_cutoff = limitCalls(self.page, wait);
+        defer self.page.cutoff = own_cutoff;
         var attempt: u32 = 0;
         while (true) : (attempt +|= 1) {
             _ = arena_state.reset(.retain_capacity);
-            const reply: Reply = self.actOnce(arena_state.allocator(), wait, action, attempt) catch |err| switch (err) {
+            const reply: Reply = self.actOnce(arena_state.allocator(), wait, action, attempt, options.check) catch |err| switch (err) {
                 error.BetweenPages => .{ .status = .wait, .reason = between_pages },
                 else => |e| return e,
             };
@@ -325,7 +357,7 @@ pub const Locator = struct {
 
     /// Tries it once. The status is `done`, `ok` for a click whose effect is not to be
     /// seen yet, or else one that says why nothing was pressed.
-    fn actOnce(self: Locator, arena: Allocator, wait: Wait, action: Action, attempt: u32) !Reply {
+    fn actOnce(self: Locator, arena: Allocator, wait: Wait, action: Action, attempt: u32, last_look: ?Check) !Reply {
         const page = self.page;
         var request: Request = .{ .op = .ready, .action = action, .attempt = attempt };
         switch (action) {
@@ -349,25 +381,36 @@ pub const Locator = struct {
         request.is_mouse = action.isMouse();
         request.expires_ms = page.timeout_ms;
         if (action == .press) request.key = action.press.key.name;
-        const start = self.look(arena, wait, request) catch |err| {
-            // The events of the element took the page away, but it was done before.
-            if ((err == error.BetweenPages or err == error.StaleNode) and watch.outcome == .hit) return .{ .status = .done };
-            return err;
-        };
-        if (start.status != .ready) return start;
-
-        var input: Press = .{ .page = page, .at = .{ .x = start.x, .y = start.y }, .request = request };
+        var input: Press = .{ .page = page, .wait = wait, .check = last_look, .request = request };
         errdefer input.abandon();
-        try input.guardNextDocument(arena);
-        const is_sent = sent: {
-            const own_limit = page.timeout_ms;
-            defer page.timeout_ms = own_limit;
-            page.timeout_ms = @min(own_limit, wait.left() +| GRACE_MS);
-            break :sent try input.send(arena, action);
+        if (!request.is_mouse) {
+            if (last_look) |own| input.request.meant = try own.look(own.context, arena);
+            // The focus alone can make the page go on to another one.
+            if (action != .select) try input.guardNextDocument(arena);
+        }
+        const start = self.look(arena, wait, input.request) catch |err| {
+            // The events of the element took the page away, but it was done before.
+            if ((err != error.BetweenPages and err != error.StaleNode) or watch.outcome != .hit) return err;
+            input.abandon();
+            return .{ .status = .done };
         };
-        const end = try input.finish(arena, wait);
+        if (start.status != .ready) {
+            input.abandon();
+            return start;
+        }
+        input.is_armed = true;
+        if (request.is_mouse) {
+            input.at = .{ .x = start.x, .y = start.y };
+            try input.guardNextDocument(arena);
+        }
+        const is_sent = try input.send(arena, action);
+        const end = try input.finish(arena);
         // What the first press met counts, wherever the page is now.
         const outcome = watch.outcome orelse end.state;
+        if (outcome == .cut or end.state == .cut) {
+            try self.setProblem(@tagName(action), .{ .reason = "it was replaced or changed when the press had begun, and the rest of the press was stopped" });
+            return error.PressInterrupted;
+        }
         // A press into a frame is only seen in there.
         const is_lost = outcome == .missed or end.state == .missed or (outcome == .gone and !start.is_frame);
         if (!is_sent or (is_lost and !end.is_filled)) return .{ .status = .wait, .reason = "the page changed right before the press" };
@@ -423,9 +466,14 @@ pub const between_pages = "the page is loading";
 pub const Wait = struct {
     page: *Page,
     timeout: Io.Timeout,
+    /// The end of all that is asked of the page for it, also after `timeout`.
+    last: Io.Timeout,
 
     pub fn init(page: *Page, options: WaitOptions) Wait {
-        return .{ .page = page, .timeout = milliseconds(page.io, options.timeout_ms orelse page.timeout_ms) };
+        const timeout = milliseconds(page.io, options.timeout_ms orelse page.timeout_ms);
+        var last = timeout;
+        last.deadline.raw.nanoseconds += @as(i96, GRACE_MS) * std.time.ns_per_ms;
+        return .{ .page = page, .timeout = timeout, .last = last };
     }
 
     pub fn isOver(self: Wait) bool {
@@ -479,7 +527,7 @@ const Point = struct { x: f64, y: f64 };
 
 /// What `locator.js` is asked. Null members are left out.
 pub const Request = struct {
-    op: enum { count, look, boxes, ready, start, finish, guard, url },
+    op: enum { count, look, boxes, ready, start, hold, finish, guard, url },
     selector: ?WireSelector = null,
     /// Null takes the only match, and -1 the last one.
     index: ?i64 = null,
@@ -495,6 +543,7 @@ pub const Request = struct {
     /// The one that is pressed, and not only held.
     key: ?[]const u8 = null,
     point: ?Point = null,
+    meant: ?Expected = null,
     /// When a guard that nobody took back leaves by itself.
     expires_ms: u32 = 0,
 };
@@ -548,6 +597,8 @@ const Outcome = enum {
     hit,
     /// The press was stopped.
     missed,
+    /// The press arrived, and what came of it was stopped.
+    cut,
     /// The document is another one, and saw nothing either.
     gone,
 };
@@ -558,23 +609,28 @@ pub fn ask(page: *Page, arena: Allocator, wait: Wait, request: Request) !Reply {
 }
 
 /// As `ask`, about one node of the DOM.
-fn askNode(page: *Page, arena: Allocator, wait: Wait, request: Request, id: i64) !Reply {
-    const own_limit = limitCalls(page, wait);
-    defer page.timeout_ms = own_limit;
+fn askNode(page: *Page, arena: Allocator, wait: Wait, request: Request, node: @FieldType(Selector, "node")) !Reply {
+    const own_cutoff = limitCalls(page, wait);
+    defer page.cutoff = own_cutoff;
+    const gone: Reply = .{ .status = .stale, .reason = "the page has no such node any more" };
     const world = try openWorld(page, arena);
-    const found = callPage(page, arena, "DOM.resolveNode", .{ .backendNodeId = id, .objectGroup = world_name, .executionContextId = world }) catch |err| switch (err) {
-        error.BrowserRefused => return .{ .status = .stale, .reason = "the page has no such node any more" },
+    const found = callPage(page, arena, "DOM.resolveNode", .{ .backendNodeId = node.id, .objectGroup = world_name, .executionContextId = world }) catch |err| switch (err) {
+        error.BrowserRefused => return gone,
         else => |e| return e,
     };
     // Objects keep their nodes in memory. The whole group is no error when it has gone.
     defer page.post("Runtime.releaseObjectGroup", .{ .objectGroup = world_name }) catch {};
-    const reply = try callPage(page, arena, "Runtime.callFunctionOn", .{
+    // In another process the same number is another node. The object is not, so that the
+    // page can go on after this.
+    const tree = try callPage(page, arena, "Page.getFrameTree", struct {}{});
+    if (!node.loader.eql(string(member(member(member(tree, "frameTree"), "frame"), "loaderId")) orelse return error.UnexpectedReply)) return .{ .status = .stale, .reason = "the page went on to another document" };
+    const reply = callPage(page, arena, "Runtime.callFunctionOn", .{
         .functionDeclaration = library,
         .executionContextId = world,
         .arguments = .{ .{ .value = request }, .{ .objectId = string(member(member(found, "object"), "objectId")) orelse return error.UnexpectedReply } },
         .returnByValue = true,
         .awaitPromise = true,
-    });
+    }) catch |err| return if (err == error.BrowserRefused) gone else err;
     return readReply(arena, try resultOf(page, reply));
 }
 
@@ -587,8 +643,8 @@ fn readReply(arena: Allocator, value: Value) !Reply {
 
 /// The value of an expression in the world of `locator.js`, which lives in `arena`.
 pub fn evaluate(page: *Page, arena: Allocator, wait: Wait, expression: []const u8) !Value {
-    const own_limit = limitCalls(page, wait);
-    defer page.timeout_ms = own_limit;
+    const own_cutoff = limitCalls(page, wait);
+    defer page.cutoff = own_cutoff;
     const reply = try callPage(page, arena, "Runtime.evaluate", .{
         .expression = expression,
         .contextId = try openWorld(page, arena),
@@ -598,12 +654,12 @@ pub fn evaluate(page: *Page, arena: Allocator, wait: Wait, expression: []const u
     return resultOf(page, reply);
 }
 
-/// Lets each call take what is left of `wait`, and returns the limit that is to be put
-/// back into `page.timeout_ms`.
-fn limitCalls(page: *Page, wait: Wait) u32 {
-    const own_limit = page.timeout_ms;
-    page.timeout_ms = @min(own_limit, wait.left() +| GRACE_MS);
-    return own_limit;
+/// Lets all calls together take what is left of `wait`, and returns the limit that is to
+/// be put back into `page.cutoff`.
+fn limitCalls(page: *Page, wait: Wait) Io.Timeout {
+    const own_cutoff = page.cutoff;
+    page.cutoff = earlier(page.io, own_cutoff, wait.last);
+    return own_cutoff;
 }
 
 /// The world of `locator.js` in the document that the page shows now.
@@ -653,7 +709,7 @@ const Watch = struct {
 
     fn onEvent(context: *anyopaque, page: *Page, method: []const u8, params: ?Value) anyerror!void {
         const self: *Watch = @ptrCast(@alignCast(context));
-        if (self.outcome != null or !std.mem.eql(u8, method, "Runtime.bindingCalled")) return;
+        if (!std.mem.eql(u8, method, "Runtime.bindingCalled")) return;
         if (!std.mem.eql(u8, string(member(params, "name")) orelse return, binding_name)) return;
         const Report = struct { token: []const u8, state: Outcome };
         const report = std.json.parseFromSlice(Report, page.gpa, string(member(params, "payload")) orelse return, .{}) catch |err| switch (err) {
@@ -661,18 +717,24 @@ const Watch = struct {
             else => return,
         };
         defer report.deinit();
-        if (std.mem.eql(u8, report.value.token, self.token)) self.outcome = report.value.state;
+        if (!std.mem.eql(u8, report.value.token, self.token)) return;
+        if (self.outcome == null or report.value.state == .cut) self.outcome = report.value.state;
     }
 };
 
 /// Input that the guard of `locator.js` watches, from when it is armed.
 const Press = struct {
     page: *Page,
-    at: Point,
-    /// The one that armed the guard.
+    wait: Wait,
+    check: ?Check,
+    /// For the mouse.
+    at: ?Point = null,
+    /// The one that arms the guard.
     request: Request,
     /// The script that guards the documents to come.
     script_id: ?[]const u8 = null,
+    /// Whether some document may have a guard.
+    is_armed: bool = false,
     is_down: bool = false,
 
     /// If the page goes on to another document now, the press must not reach that one.
@@ -682,6 +744,7 @@ const Press = struct {
         request.value = null;
         request.point = self.at;
         const source = try script(arena, request);
+        self.is_armed = true;
         const made = try self.page.call(arena, "Page.addScriptToEvaluateOnNewDocument", .{ .source = source, .worldName = world_name });
         self.script_id = string(member(made, "identifier")) orelse return error.UnexpectedReply;
     }
@@ -691,26 +754,45 @@ const Press = struct {
         switch (action) {
             .click, .check, .uncheck => {
                 self.mouse(arena, "mouseMoved", 0) catch |err| return if (err == error.BetweenPages) false else err;
+                // Without a check the guard sees all by itself when the press arrives.
+                if (self.check != null and !try self.hold(arena)) return false;
                 self.is_down = true;
                 try self.mouse(arena, "mousePressed", 1);
                 try self.mouse(arena, "mouseReleased", 0);
                 self.is_down = false;
             },
-            .fill => |value| if (value.len > 0) {
-                _ = try callPage(self.page, arena, "Input.insertText", .{ .text = value });
-            } else try self.chord(arena, Chord.parse("Delete").?),
-            .press => |own| try self.chord(arena, own),
+            .fill => |value| {
+                if (!try self.hold(arena)) return false;
+                if (value.len > 0) {
+                    _ = try callPage(self.page, arena, "Input.insertText", .{ .text = value });
+                } else try self.chord(arena, Chord.parse("Delete").?);
+            },
+            .press => |own| {
+                if (!try self.hold(arena)) return false;
+                try self.chord(arena, own);
+            },
             .select => unreachable,
         }
         return true;
+    }
+
+    /// Returns whether the guard still stands in the page, and tells it what the element has
+    /// to be like.
+    fn hold(self: *Press, arena: Allocator) !bool {
+        var request = self.request;
+        request.op = .hold;
+        request.value = null;
+        if (self.check) |own| request.meant = try own.look(own.context, arena);
+        const reply = ask(self.page, arena, self.wait, request) catch |err| return if (err == error.BetweenPages) false else err;
+        return reply.status == .ready;
     }
 
     fn mouse(self: *Press, arena: Allocator, kind: []const u8, buttons: u8) !void {
         const is_move = std.mem.eql(u8, kind, "mouseMoved");
         _ = try callPage(self.page, arena, "Input.dispatchMouseEvent", .{
             .type = kind,
-            .x = self.at.x,
-            .y = self.at.y,
+            .x = self.at.?.x,
+            .y = self.at.?.y,
             .button = if (is_move) "none" else "left",
             .buttons = buttons,
             .clickCount = @as(u8, if (is_move) 0 else 1),
@@ -750,15 +832,15 @@ const Press = struct {
     }
 
     /// Takes the guard back, and tells what it saw.
-    fn finish(self: *Press, arena: Allocator, wait: Wait) !Reply {
+    fn finish(self: *Press, arena: Allocator) !Reply {
         if (self.script_id) |id| try self.page.post("Page.removeScriptToEvaluateOnNewDocument", .{ .identifier = id });
         self.script_id = null;
         var request = self.request;
         request.op = .finish;
         for (0..FINISH_TRIES) |_| {
-            return ask(self.page, arena, wait, request) catch |err| switch (err) {
+            return ask(self.page, arena, self.wait, request) catch |err| switch (err) {
                 error.BetweenPages => {
-                    try wait.pause();
+                    try self.wait.pause();
                     continue;
                 },
                 else => |e| return e,
@@ -768,8 +850,9 @@ const Press = struct {
         return .{ .state = .gone };
     }
 
-    /// Takes everything back after a failure whose problem is kept.
+    /// Takes everything back when nothing is to be pressed any more. The problem stays.
     fn abandon(self: *Press) void {
+        if (!self.is_armed) return;
         const page = self.page;
         const problem = page.gpa.dupe(u8, page.problem()) catch null;
         defer if (problem) |text| {
@@ -778,8 +861,8 @@ const Press = struct {
         };
         var arena_state: std.heap.ArenaAllocator = .init(page.gpa);
         defer arena_state.deinit();
-        if (self.is_down) page.post("Input.dispatchMouseEvent", .{ .type = "mouseReleased", .x = self.at.x, .y = self.at.y, .button = "left", .clickCount = 1 }) catch {};
-        _ = self.finish(arena_state.allocator(), .init(page, .{ .timeout_ms = 0 })) catch {};
+        if (self.is_down) page.post("Input.dispatchMouseEvent", .{ .type = "mouseReleased", .x = self.at.?.x, .y = self.at.?.y, .button = "left", .clickCount = 1 }) catch {};
+        _ = self.finish(arena_state.allocator()) catch {};
     }
 };
 
@@ -955,6 +1038,25 @@ test "chords are read as they are written" {
         errdefer std.debug.print("'{s}'\n", .{text});
         try testing.expectEqual(null, Chord.parse(text));
     }
+}
+
+test "all that is asked for one wait ends at the same time" {
+    const io = testing.io;
+    var page: Page = .{ .gpa = testing.allocator, .io = io, .session = undefined, .timeout_ms = 1, .error_arena = .init(testing.allocator) };
+    defer page.error_arena.deinit();
+    const wait: Wait = .init(&page, .{ .timeout_ms = 0 });
+    try testing.expect(limitCalls(&page, wait) == .none);
+    const end = page.cutoff;
+    const left = end.toDurationFromNow(io).?.raw.toMilliseconds();
+    try testing.expect(left > GRACE_MS / 2 and left <= GRACE_MS);
+    // Neither a later call nor one inside of another one has more.
+    try io.sleep(.fromMilliseconds(5), .awake);
+    _ = limitCalls(&page, wait);
+    try testing.expectEqual(end, page.cutoff);
+    const sooner = milliseconds(io, 10);
+    page.cutoff = sooner;
+    _ = limitCalls(&page, wait);
+    try testing.expectEqual(sooner, page.cutoff);
 }
 
 test "a locator is written as it was made" {

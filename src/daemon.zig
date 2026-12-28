@@ -257,11 +257,29 @@ const PageEntry = struct {
     pause_ms: u32 = 0,
     /// Crashed or closed, or its browser has gone. That does not change any more.
     is_gone: bool = false,
-    /// Lost between two requests, and told to the next one for this page. What the
-    /// page said about it is still its problem then.
-    unheard: ?error{ EventsLost, RouteFailed } = null,
+    /// Lost between two requests, and told to the next one for this page.
+    unheard: ?Unheard = null,
     /// The client is not asked about its requests any more.
     is_closing: bool = false,
+
+    const Unheard = struct {
+        err: error{ EventsLost, RouteFailed },
+        /// What the page said about it.
+        problem: []u8,
+    };
+
+    /// Keeps the first one that nobody was told about.
+    fn keepUnheard(self: *PageEntry, err: @FieldType(Unheard, "err")) void {
+        if (self.unheard != null) return;
+        const gpa = self.page.gpa;
+        // Without memory for the words, the error alone is better than nothing.
+        self.unheard = .{ .err = err, .problem = gpa.dupe(u8, self.page.problem()) catch &.{} };
+    }
+
+    fn forgetUnheard(self: *PageEntry) void {
+        if (self.unheard) |own| self.page.gpa.free(own.problem);
+        self.unheard = null;
+    }
 
     fn pause(self: *PageEntry, io: Io) void {
         self.pause_ms = std.math.clamp(self.pause_ms * 2, MIN_PAUSE_MS, MAX_PAUSE_MS);
@@ -402,6 +420,7 @@ const Daemon = struct {
         if (entry.router) |router| router.deinit();
         for (entry.routes.items) |route| route.destroy();
         entry.routes.deinit(self.gpa);
+        entry.forgetUnheard();
         entry.page.deinit();
         self.gpa.destroy(entry);
     }
@@ -450,7 +469,7 @@ const Daemon = struct {
                     switch (err) {
                         error.Canceled => return err,
                         error.EventsLost, error.RouteFailed => |e| {
-                            entry.unheard = e;
+                            entry.keepUnheard(e);
                             // What comes after it can be handled.
                             is_busy = true;
                         },
@@ -499,6 +518,7 @@ const Daemon = struct {
         defer if (self.page) |entry| {
             entry.page.timeout_ms = self.page_timeout_ms;
             entry.page.session.deadline = .none;
+            entry.page.cutoff = .none;
             self.page = null;
         };
         if (!self.is_initialized and !std.mem.eql(u8, request.method, "initialize")) {
@@ -591,9 +611,11 @@ const Daemon = struct {
         self.page_timeout_ms = entry.page.timeout_ms;
         if (timeout_ms) |limit| entry.page.timeout_ms = limit;
         entry.page.session.deadline = milliseconds(self.io, entry.page.timeout_ms);
-        if (entry.unheard) |err| {
-            entry.unheard = null;
-            return err;
+        entry.page.cutoff = entry.page.session.deadline;
+        if (entry.unheard) |own| {
+            defer entry.forgetUnheard();
+            try entry.page.setProblem(own.problem);
+            return own.err;
         }
         // The words of an older failure say nothing about this one.
         try entry.page.setProblem("");
@@ -807,6 +829,7 @@ const Daemon = struct {
     fn useToWait(self: *Daemon, handle: []const u8, timeout_ms: ?u32) !*Page {
         const page = try self.use(handle, timeout_ms);
         page.timeout_ms = self.page_timeout_ms;
+        page.cutoff = .none;
         return page;
     }
 
@@ -1045,14 +1068,16 @@ const methods = struct {
         // Whoever has just got one error should not miss another one.
         const unheard = if (entry) |own| own.unheard else null;
         if (entry) |own| own.unheard = null;
-        defer if (entry) |own| if (unheard) |err| {
-            own.unheard = err;
+        defer if (entry) |own| if (unheard) |older| {
+            own.forgetUnheard();
+            own.unheard = older;
         };
         const page = try d.use(p.page, p.timeoutMs);
         const locator = if (p.locator) |own| try d.toLocator(page, own) else null;
         const png = failures.screenshot(page, .{ .locator = locator, .reason = p.reason, .timeout_ms = p.timeoutMs }) catch |err| {
             switch (err) {
-                error.EventsLost, error.RouteFailed => |e| entry.?.unheard = e,
+                // Its answer may be let go of, because it is only about a picture.
+                error.EventsLost, error.RouteFailed => |e| entry.?.keepUnheard(e),
                 else => {},
             }
             return err;
@@ -1101,7 +1126,7 @@ const methods = struct {
 
     pub fn @"page.close"(d: *Daemon, _: Allocator, p: OnPage) !void {
         // Whatever was lost does not matter any more.
-        if (d.pages.find(p.page)) |entry| entry.unheard = null else |_| {}
+        if (d.pages.find(p.page)) |entry| entry.forgetUnheard() else |_| {}
         _ = try d.use(p.page, p.timeoutMs);
         d.closePage(d.page.?);
     }
@@ -1285,6 +1310,7 @@ const error_kinds = [_][]const u8{
     "PageUnreachable",
     "PatternTooLong",
     "PipeUnsupported",
+    "PressInterrupted",
     "RouteFailed",
     "ScriptFailed",
     "StateNotReached",

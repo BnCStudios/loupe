@@ -42,6 +42,13 @@ pub fn atMost(io: Io, deadline: Io.Timeout, count: u32) Io.Timeout {
     return if (left.raw.toMilliseconds() < count) deadline else milliseconds(io, count);
 }
 
+/// The one of two that comes first.
+pub fn earlier(io: Io, a: Io.Timeout, b: Io.Timeout) Io.Timeout {
+    const left = a.toDurationFromNow(io) orelse return b;
+    const other = b.toDurationFromNow(io) orelse return a;
+    return if (left.raw.nanoseconds <= other.raw.nanoseconds) a else b;
+}
+
 /// `deadline`, or a later one if that is too soon for the rest of a message.
 pub fn withRest(io: Io, deadline: Io.Timeout) Io.Timeout {
     const left = deadline.toDurationFromNow(io) orelse return deadline;
