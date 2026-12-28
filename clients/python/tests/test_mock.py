@@ -1,0 +1,173 @@
+"""The client without a browser. Runs anywhere: python -m unittest discover -s tests -p "test_mock.py"."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import both
+
+both.load("mock_suite.py", globals())
+
+from loupe import _protocol as protocol  # noqa: E402
+from loupe import sync_api  # noqa: E402
+
+MOCK = str(both.HERE / "mock_loupe.py")
+
+
+class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
+    async def start(self, **steps):
+        from loupe.async_api import async_playwright
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log = os.path.join(folder.name, "log")
+        playwright = await async_playwright().start()
+        self.addAsyncCleanup(playwright.stop)
+        script = json.dumps({name.replace("_", ".", 1): own for name, own in steps.items()})
+        self.browser = await playwright.chromium.launch(loupe_path=[sys.executable, MOCK, self.log, script])
+        return await self.browser.new_page()
+
+    async def test_many_calls_at_once(self):
+        page = await self.start(page_title=[{"result": {"title": str(n)}} for n in range(300)])
+        titles = await asyncio.gather(*(page.title() for _ in range(300)))
+        self.assertEqual(titles, [str(n) for n in range(300)])
+
+    async def test_a_decision_does_not_wait_behind_many_requests(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+
+        async def handler(route):
+            await asyncio.sleep(0.5)  # Until all the others have been asked for.
+            await route.fulfill(body="x")
+
+        await page.route("**", handler)
+        results = await asyncio.gather(page.goto("http://x.test/"), *(page.title() for _ in range(150)))
+        self.assertEqual(results, [None] + ["the title"] * 150)
+        with open(self.log, encoding="utf-8") as file:
+            methods = [json.loads(line)["method"] for line in file]
+        before = methods[methods.index("page.goto") : methods.index("route.decide")]
+        self.assertEqual(len(before), 64)
+        self.assertEqual(methods.count("page.title"), 150)
+
+    async def test_what_is_held_back_fails_when_the_browser_is_closed(self):
+        page = await self.start(page_title=[{"sleep": 2}])
+        calls = asyncio.gather(*(page.title() for _ in range(150)), return_exceptions=True)
+        await asyncio.sleep(0.1)
+        await asyncio.wait_for(self.browser.close(), 10)
+        results = await asyncio.wait_for(calls, 1)
+        self.assertEqual(results[:32], ["the title"] * 32)
+        self.assertEqual([getattr(own, "kind", own) for own in results[32:]], ["ConnectionClosed"] * 118)
+        self.assertRegex(str(results[-1]), "page.title: the browser has been closed")
+        self.assertEqual(self.browser._connection.process.poll(), 0)
+
+    async def test_a_call_that_is_canceled_harms_no_other(self):
+        page = await self.start(page_title=[{"sleep": 0.5, "result": {"title": "late"}}, {}])
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(page.title(), 0.1)
+        self.assertEqual(await page.title(), "the title")
+
+    async def test_the_loop_goes_on_while_a_call_waits(self):
+        page = await self.start(page_title=[{"sleep": 0.5}])
+        task = asyncio.ensure_future(page.title())
+        ticks = 0
+        while not task.done():
+            await asyncio.sleep(0.01)
+            ticks += 1
+        self.assertGreater(ticks, 10)
+
+    async def test_the_death_of_the_daemon_ends_all_calls(self):
+        page = await self.start(page_title=[{"sleep": 0.3, "exit": 4}])
+        results = await asyncio.gather(*(page.title() for _ in range(5)), return_exceptions=True)
+        self.assertEqual([getattr(own, "kind", own) for own in results], ["DaemonExited"] * 5)
+
+    async def test_a_failure_waits_for_its_page(self):
+        page = await self.start()
+        other = await self.browser.new_page()
+        other._handle = "p2"
+        page._connection.failures.append(("p2", ValueError("of the other one")))
+        await page.title()
+        with self.assertRaisesRegex(ValueError, "of the other one"):
+            await other.title()
+
+
+class OnlySyncTest(unittest.TestCase):
+    def test_an_async_handler_is_refused(self):
+        script = json.dumps({"page.goto": [{"routes": [{}]}]})
+        with sync_api.sync_playwright() as p:
+            page = p.chromium.launch(loupe_path=[sys.executable, MOCK, os.devnull, script]).new_page()
+
+            async def handler(route):
+                pass
+
+            page.route("**", handler)
+            with self.assertRaisesRegex(sync_api.Error, "cannot be async"):
+                page.goto("http://x.test/")
+
+    def test_a_program_that_forgets_to_stop_ends_and_its_daemon_too(self):
+        program = """if True:
+            import sys
+            from loupe.sync_api import sync_playwright
+            page = sync_playwright().start().chromium.launch(loupe_path=[sys.executable, sys.argv[1], sys.argv[2], '{}']).new_page()
+            print(page.title())
+        """
+        log = both.HERE / f"forgotten-{os.getpid()}.log"
+        self.addCleanup(lambda: log.exists() and log.unlink())
+        done = subprocess.run([sys.executable, "-c", program, MOCK, str(log)], cwd=str(both.HERE.parent), capture_output=True, text=True, timeout=30)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "the title\n", ""))
+        until = time.monotonic() + 10
+        while time.monotonic() < until and '"end": true' not in log.read_text("utf-8"):
+            time.sleep(0.05)
+        self.assertIn('"end": true', log.read_text("utf-8"))
+
+
+class PureTest(unittest.TestCase):
+    def test_the_sync_flavour_is_up_to_date(self):
+        package = both.HERE.parent / "loupe"
+        made = __import__("make_sync").make_sync((package / "async_api.py").read_text("utf-8"))
+        self.assertEqual((package / "sync_api.py").read_text("utf-8"), made)
+
+    def test_functions(self):
+        for source in (
+            "() => 5", "x => x", "async x => x", "async () => 1", "(a, b) => a", "function () {}", "async function f() {}", "({ a, b }) => a", "(a = ')') => a",
+            "(a = (1)) => a", "  // why\n /* and ( how */ () => 1", "(() => 5)", "(function () { return 1 })", "$x=>1", "(\n) => 1;", "(a /* ) */) => a", "((a) => a);",
+        ):  # fmt: skip
+            self.assertTrue(protocol.is_function(source), source)
+        for source in ("1 + 1", "(1 + 1)", "(() => 5)()", "(function () {})()", "document.title", "functional", "asyncThing", "(a) + ((b) => b)", "'() => 1'", "", "[() => 1]", "async", "(a", "f(() => 1)"):
+            self.assertFalse(protocol.is_function(source), source)
+
+    def test_globs(self):
+        """The cases of src/network.zig."""
+        url = "https://a.test/api/v1/users?page=2"
+        for pattern in (
+            url, "**", "**/api/**", "https://a.test/api/*/users?page=2", "**/users?page=*", "https://*.test/**", "**/{users,posts}?page=2", "{http,https}://**",
+            "**/v1/{posts,use{r,x}s}*", "**/api/v1/users{,?page=2}", "https://a.test/{api/**,other}", "**{**}**", "https:**2", "***", "{**/none,**/users*}",
+        ):  # fmt: skip
+            self.assertTrue(protocol.glob_matches(pattern, url), pattern)
+        for pattern in (
+            "", "*", "https://a.test/*", "**/api", "**/users", "**/users?page=?", "https://a.test/api/*?page=2", "**/{posts}*", "**/users{?page=3,}",
+            "HTTPS://**", "{https}", "https://a.test/api/v1/users.page=2",
+        ):  # fmt: skip
+            self.assertFalse(protocol.glob_matches(pattern, url), pattern)
+        for pattern, own in (("a{b", "a{b"), ("a}b,c", "a}b,c"), ("{a,{b}", "{a,b"), ("", ""), ("{}", ""), ("a*", "a"), ("{a,b}{c,d}", "bc")):
+            self.assertTrue(protocol.glob_matches(pattern, own), pattern)
+        self.assertFalse(protocol.glob_matches("{a,b}", "a,b"))
+
+    def test_texts(self):
+        self.assertTrue(protocol.text_matches(" a  b", "a\n\u00a0b ", False))
+        self.assertFalse(protocol.text_matches("a", "a b", False))
+        self.assertTrue(protocol.text_matches("a", "a b", True))
+
+    def test_addresses(self):
+        for base, url, whole in (
+            (None, "http://x.test", "http://x.test/"), (None, "http://x.test/a", "http://x.test/a"), ("http://x.test/a/b", "c", "http://x.test/a/c"),
+            ("http://x.test", "/", "http://x.test/"), ("http://x.test", "**/a", "**/a"), ("http://x.test", "http://y.test/", "http://y.test/"), (None, "about:blank", "about:blank"),
+        ):  # fmt: skip
+            self.assertEqual(protocol.resolve(base, url), whole)
+
+
+if __name__ == "__main__":
+    unittest.main()
