@@ -38,6 +38,8 @@ const Process = struct {
     parent: i32,
     /// With that of its children that have ended.
     ticks: u64,
+    /// Its parent has not noticed yet. It has used time, but has no memory any more.
+    is_ended: bool = false,
 };
 
 fn measureLinux(arena: Allocator, io: Io, root: i32) !?Usage {
@@ -53,17 +55,21 @@ fn measureLinux(arena: Allocator, io: Io, root: i32) !?Usage {
         try all.append(arena, parseStat(text) orelse continue);
     }
     const tree = try treeOf(arena, all.items, root);
-    if (tree.len == 0) return null;
-    var usage: Usage = .{ .processes = tree.len, .cpu_ns = 0, .rss_bytes = 0, .pss_bytes = 0 };
+    if (tree.len == 0 or tree[0].is_ended) return null;
+    var usage: Usage = .{ .processes = 0, .cpu_ns = 0, .rss_bytes = 0, .pss_bytes = 0 };
     for (tree) |process| {
         usage.cpu_ns.? += process.ticks * (std.time.ns_per_s / TICKS_PER_SECOND);
+        if (process.is_ended) continue;
         const text = readProc(io, dir, process.id, "smaps_rollup", &buffer) orelse {
-            const is_gone = readProc(io, dir, process.id, "stat", &buffer) == null;
-            if (is_gone) continue;
+            // It may have ended since it was listed.
+            const stat = readProc(io, dir, process.id, "stat", &buffer) orelse continue;
+            if (parseStat(stat)) |now| if (now.is_ended) continue;
+            usage.processes += 1;
             usage.rss_bytes = null;
             usage.pss_bytes = null;
             continue;
         };
+        usage.processes += 1;
         if (usage.rss_bytes) |*sum| sum.* += parseKilobytes(text, "Rss") orelse 0;
         if (usage.pss_bytes) |*sum| sum.* += parseKilobytes(text, "Pss") orelse 0;
     }
@@ -86,18 +92,20 @@ fn parseStat(text: []const u8) ?Process {
     var fields = std.mem.tokenizeAny(u8, text[close + 1 ..], " \n");
     var ticks: u64 = 0;
     var parent: i32 = 0;
+    var is_ended = false;
     // The state is the third field.
     var number: usize = 3;
     while (number <= 17) : (number += 1) {
         const field = fields.next() orelse return null;
         switch (number) {
+            3 => is_ended = field[0] == 'Z' or field[0] == 'X',
             4 => parent = std.fmt.parseInt(i32, field, 10) catch return null,
             // Its own time as a user and in the system, and that of its children.
             14, 15, 16, 17 => ticks += std.fmt.parseInt(u64, field, 10) catch return null,
             else => {},
         }
     }
-    return .{ .id = std.fmt.parseInt(i32, std.mem.trim(u8, text[0..open], " "), 10) catch return null, .parent = parent, .ticks = ticks };
+    return .{ .id = std.fmt.parseInt(i32, std.mem.trim(u8, text[0..open], " "), 10) catch return null, .parent = parent, .ticks = ticks, .is_ended = is_ended };
 }
 
 /// The bytes in a line such as `Pss:   12 kB` of `/proc/*/smaps_rollup`.
@@ -180,6 +188,7 @@ const testing = std.testing;
 test "a line of stat has the parent and all four times" {
     const line = "1234 (chrome (x) y) S 77 1234 1234 0 -1 4194560 100 200 3 4 11 22 33 44 20 0 5 0 100 1000 50 18446744073709551615 1 1\n";
     try testing.expectEqualDeep(Process{ .id = 1234, .parent = 77, .ticks = 110 }, parseStat(line).?);
+    try testing.expect(parseStat("5 (chrome) Z 77 1 1 0 -1 1 1 1 1 1 1 1 1 1 20").?.is_ended);
     for ([_][]const u8{ "", "12", "12 (a", ")12(", "12 (a) S 1 2 3", "x (a) S 77 1 1 0 -1 1 1 1 1 1 1 1 1 1", "1 (a) S 77 1 1 0 -1 1 1 1 1 1 1 -1 1 1" }) |wrong| try testing.expectEqual(null, parseStat(wrong));
 }
 
@@ -216,4 +225,23 @@ test "this process uses memory, where the system tells" {
     try testing.expect(usage.rss_bytes.? > 100 * 1024);
     if (usage.pss_bytes) |pss| try testing.expect(pss <= usage.rss_bytes.?);
     try testing.expectEqual(null, try measure(testing.allocator, testing.io, std.math.maxInt(i32)));
+}
+
+test "a process that has ended but was not waited for does not hide the memory of the others" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const id = std.os.linux.getpid();
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer _ = child.wait(io) catch {};
+    var dir = try Io.Dir.cwd().openDir(io, "/proc", .{});
+    defer dir.close(io);
+    var buffer: [4096]u8 = undefined;
+    for (0..1000) |_| {
+        if (parseStat(readProc(io, dir, child.id.?, "stat", &buffer).?).?.is_ended) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.ChildGoesOn;
+    const usage = (try measure(testing.allocator, io, id)).?;
+    try testing.expect(usage.rss_bytes.? > 100 * 1024);
+    try testing.expect(usage.pss_bytes != null);
+    try testing.expectEqual(null, try measure(testing.allocator, io, child.id.?));
 }
