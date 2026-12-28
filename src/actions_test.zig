@@ -922,7 +922,7 @@ test "a navigation is waited for later, and is not taken for another one" {
     try testing.expectError(error.Timeout, page.waitForNavigation(navigation, .load, 500));
     try stand.expectProblem("the page is still loading");
     page.endRedirects();
-    try page.waitForNavigation(navigation, .dom_content_loaded, 0);
+    for ([_]u32{ 15_000, 0 }) |limit_ms| try page.waitForNavigation(navigation, .dom_content_loaded, limit_ms);
     try stand.expectJson("image.removeAttribute('src'), 0", "0");
     try page.waitForNavigation(navigation, .load, 15_000);
     try page.waitForNavigation(navigation, .load, 0);
