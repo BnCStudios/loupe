@@ -79,12 +79,6 @@ const Stand = struct {
         try testing.expectEqual(targets.len, index);
     }
 
-    /// After a new layout Chrome moves the mouse once more to where it was, which must
-    /// not be on what the next page shows.
-    fn parkMouse(self: *Stand) !void {
-        try self.page.post("Input.dispatchMouseEvent", .{ .type = "mouseMoved", .x = 700, .y = 500 });
-    }
-
     fn expectJson(self: *Stand, expression: []const u8, json: []const u8) !void {
         return expectPage(&self.page, expression, json);
     }
@@ -252,10 +246,12 @@ test "a press never lands on something else" {
     defer stand.deinit();
     const page = &stand.page;
     errdefer explain(page);
-    // The mouse moves after the check and before the press, so this is right between them.
+    // The mouse moves between the check and the press. Chrome also moves it by itself after a
+    // new layout, but only while the guard is there it has a style of its own.
+    const between = "window.between = (change) => { let isDone = false; addEventListener('pointermove', () => { if (isDone || document.adoptedStyleSheets.length === 0) return; isDone = true; change() }) };";
     const buttons = "<style>button, iframe, #trap { position: absolute; left: 0; top: 0; width: 200px; height: 100px; border: 0 }</style><button id=go>go</button><div id=shade></div>";
-    const swap = "$('shade').attachShadow({ mode: 'open' }); window.seen = []; for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'focusin']) document.addEventListener(name, (event) => seen.push(name + ':' + event.target.id), true);" ++
-        "$('go').addEventListener('pointermove', () => { CHANGE }, { once: true })";
+    const swap = between ++ "$('shade').attachShadow({ mode: 'open' }); window.seen = []; for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'focusin']) document.addEventListener(name, (event) => seen.push(name + ':' + event.target.id), true);" ++
+        "between(() => { CHANGE })";
     const good = "[\"pointerdown:go\",\"mousedown:go\",\"focusin:go\",\"pointerup:go\",\"mouseup:go\"]";
     for ([_][]const u8{
         // Replaced by a new one, with something else in between.
@@ -274,7 +270,6 @@ test "a press never lands on something else" {
         errdefer std.debug.print("{s}\n", .{change});
         const script = try std.mem.replaceOwned(u8, testing.allocator, swap, "CHANGE", change);
         defer testing.allocator.free(script);
-        try stand.parkMouse();
         try stand.show(buttons, script);
         try page.locator("#go").click(long);
         try stand.expectJson("log", "[\"go\"]");
@@ -286,33 +281,37 @@ test "a press never lands on something else" {
     }
 
     // Covered for good: nothing at all is clicked.
-    try stand.parkMouse();
-    try stand.show(buttons, "$('go').addEventListener('pointermove', () => document.body.insertAdjacentHTML('beforeend', '<button id=trap>no</button>'), { once: true })");
-    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(.{ .timeout_ms = 1_500 }));
+    try stand.show(buttons, between ++ "between(() => document.body.insertAdjacentHTML('beforeend', '<button id=trap>no</button>'))");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    // The first time can have ended with the press that was stopped.
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
     try stand.expectProblem("covered by <button id=\"trap\">");
     try stand.expectJson("[log, document.activeElement.localName]", "[[],\"body\"]");
 
     // A frame that insists on the mouse gets it, but nobody says that this was the button.
-    try stand.parkMouse();
-    try stand.show(buttons, "$('go').addEventListener('pointermove', () => document.body.insertAdjacentHTML('beforeend', '<iframe id=trap style=\"pointer-events:auto!important\"></iframe>'), { once: true })");
-    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(.{ .timeout_ms = 1_500 }));
+    try stand.show(buttons, between ++ "between(() => document.body.insertAdjacentHTML('beforeend', '<iframe id=trap style=\"pointer-events:auto!important\"></iframe>'))");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    // The first time can have ended with the press that was stopped.
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
     try stand.expectProblem("covered by <iframe id=\"trap\">");
 
     // Another document has the same place, and a button there.
     var slow: SlowReader = .{ .server = stand.server };
-    try stand.parkMouse();
-    try stand.show(buttons, "$('go').addEventListener('pointermove', () => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); }, { once: true })");
+    try stand.show(buttons, between ++ "between(() => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); })");
     try page.addObserver(.{ .context = &slow, .onEvent = SlowReader.onEvent });
     defer page.removeObserver(&slow);
-    try testing.expectError(error.ElementNotFound, page.locator("#go").click(.{ .timeout_ms = 1_500 }));
+    // It depends on the time that is left whether the new page is looked at as well.
+    if (page.locator("#go").click(short)) return error.TestUnexpectedResult else |err| {
+        if (err != error.ElementNotFound and err != error.ElementNotClickable) return err;
+    }
     try testing.expectEqual(1, slow.count);
+    try expect.waitForUrl(page, "**/second.html", long);
     try stand.expectJson("[location.pathname, sessionStorage.length]", "[\"/second.html\",0]");
     try page.clickPoint(100, 50);
     try stand.expectJson("sessionStorage.click", "\"other\"");
 
     // The page's own clicks, and presses elsewhere, are not those of the guard.
-    try stand.parkMouse();
-    try stand.show(buttons ++ "<button id=far style='left:400px'>far</button>", "$('go').addEventListener('pointermove', () => { $('far').click(); $('go').outerHTML = '<button id=go>go</button>' }, { once: true })");
+    try stand.show(buttons ++ "<button id=far style='left:400px'>far</button>", between ++ "between(() => { $('far').click(); $('go').outerHTML = '<button id=go>go</button>' })");
     try page.locator("#go").click(long);
     try stand.expectJson("log", "[\"far?\",\"go\"]");
 }
