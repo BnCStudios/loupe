@@ -1,0 +1,103 @@
+//! The `loupe-mcp` program.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const loupe = @import("loupe");
+const turret = @import("turret");
+const loupe_mcp = @import("loupe_mcp");
+const Io = std.Io;
+
+const usage =
+    \\loupe-mcp: an MCP server on stdin and stdout that gives agents a headless Chromium.
+    \\
+    \\  --chrome PATH       the Chromium to start; else CHROME, or the first one found
+    \\  --no-sandbox        needed as root and in containers; only for pages that you trust.
+    \\                      LOUPE_NO_SANDBOX=1 does the same
+    \\  --profile-dir DIR   where profiles are made, and removed again; else the temporary directory
+    \\  --pipe              talk to Chromium over pipes, so that no port is open
+    \\  --version           print the version
+    \\
+;
+
+var is_told_to_stop: std.atomic.Value(bool) = .init(false);
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var out_buffer: [64 * 1024]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &out_buffer);
+    const out = &stdout.interface;
+    var stderr = Io.File.stderr().writerStreaming(io, &.{});
+    const errors = &stderr.interface;
+
+    var launch: loupe.LaunchOptions = .{
+        .has_no_sandbox = std.mem.eql(u8, init.environ_map.get("LOUPE_NO_SANDBOX") orelse "", "1"),
+        .profile_parent = try std.fs.path.join(arena, &.{ temporary(init.environ_map), "loupe-mcp" }),
+        .log = errors,
+    };
+    const args = try init.minimal.args.toSlice(arena);
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const Flag = enum { @"--chrome", @"--no-sandbox", @"--profile-dir", @"--pipe", @"--version", @"--help" };
+        const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
+            try errors.print("unknown option `{s}`\n\n{s}", .{ args[index], usage });
+            return 2;
+        };
+        switch (flag) {
+            .@"--chrome", .@"--profile-dir" => {
+                index += 1;
+                if (index == args.len) {
+                    try errors.print("{t} needs a value\n", .{flag});
+                    return 2;
+                }
+                if (flag == .@"--chrome") launch.executable = args[index] else launch.profile_parent = args[index];
+            },
+            .@"--no-sandbox" => launch.has_no_sandbox = true,
+            .@"--pipe" => launch.transport = .pipe,
+            .@"--version", .@"--help" => {
+                if (flag == .@"--help") try out.writeAll(usage) else try out.print("loupe-mcp {s}\n", .{loupe_mcp.version});
+                try out.flush();
+                return 0;
+            },
+        }
+    }
+
+    catchSignals();
+    var host: loupe_mcp.Host = .init(init.gpa, io, init.environ_map, .{ .launch = launch, .stop = &is_told_to_stop });
+    defer host.deinit();
+    var blobs: turret.blobs.Blobs = .{ .gpa = init.gpa };
+    defer blobs.deinit();
+    var server: turret.mcp.Server = .{
+        .engine = .{ .gpa = init.gpa, .registry = loupe_mcp.registry, .context = host.context(), .blobs = &blobs },
+        .store = .{ .gpa = init.gpa },
+        .name = "loupe-mcp",
+        .version = loupe_mcp.version,
+        .instructions = loupe_mcp.instructions,
+        .example = loupe_mcp.example,
+        .waiter = host.waiter(),
+    };
+    defer server.store.deinit();
+    const in_buffer = try init.gpa.alloc(u8, turret.mcp.MAX_LINE);
+    defer init.gpa.free(in_buffer);
+    var stdin = Io.File.stdin().readerStreaming(io, in_buffer);
+    const is_whole = try loupe_mcp.serve.serve(init.gpa, io, &server, &host, &stdin.interface, out, .{ .stop = &is_told_to_stop });
+    return if (is_whole) 0 else 1;
+}
+
+/// A server is started in any directory, also in one that cannot be written to.
+fn temporary(environ_map: *const std.process.Environ.Map) []const u8 {
+    for ([_][]const u8{ "TMPDIR", "TEMP", "TMP" }) |name| if (environ_map.get(name)) |path| if (path.len > 0) return path;
+    return if (builtin.os.tag == .windows) "." else "/tmp";
+}
+
+/// A client that ends the server should not leave a browser behind.
+fn catchSignals() void {
+    if (builtin.os.tag == .windows) return;
+    const posix = std.posix;
+    const action: posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = posix.sigemptyset(), .flags = 0 };
+    for ([_]posix.SIG{ .TERM, .INT, .HUP }) |signal| posix.sigaction(signal, &action, null);
+}
+
+fn onSignal(_: std.posix.SIG) callconv(.c) void {
+    is_told_to_stop.store(true, .release);
+}

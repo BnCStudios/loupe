@@ -1,0 +1,390 @@
+//! Reads what Chromium itself says about a page: its accessibility tree, joined with the
+//! attributes of the elements by `backendNodeId`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const loupe = @import("loupe");
+const member = loupe.connection.member;
+const string = loupe.connection.string;
+const integer = loupe.connection.integer;
+const Page = loupe.Page;
+const snapshot = @import("snapshot.zig");
+const Attribute = snapshot.Attribute;
+const Node = snapshot.Node;
+const Text = snapshot.Text;
+
+/// Most elements of a page that is read. The browser would need seconds, and hundreds of
+/// megabytes, to describe a larger one.
+pub const MAX_ELEMENTS: i64 = 30_000;
+
+/// Which document the page shows. Lives in the arena that it was read with.
+pub const Frame = struct {
+    loader: []const u8,
+    url: []const u8,
+    /// Whether this is the page of the browser for an address that cannot be loaded.
+    is_unreachable: bool,
+};
+
+pub fn frame(page: *Page, arena: Allocator) !Frame {
+    const tree = try page.call(arena, "Page.getFrameTree", struct {}{});
+    const own = member(member(tree, "frameTree"), "frame");
+    const url = string(member(own, "url")) orelse return error.UnexpectedReply;
+    return .{
+        .loader = string(member(own, "loaderId")) orelse return error.UnexpectedReply,
+        .url = try std.mem.concat(arena, u8, &.{ url, string(member(own, "urlFragment")) orelse "" }),
+        .is_unreachable = member(own, "unreachableUrl") != null,
+    };
+}
+
+pub const Seen = struct {
+    frame: Frame,
+    title: []const u8,
+    nodes: []const Node,
+    cut: usize,
+};
+
+/// The nodes that the page shows now. `scratch` may be freed afterwards, `arena` holds
+/// the result.
+pub fn all(page: *Page, arena: Allocator, scratch: Allocator) !Seen {
+    const wait: loupe.locator.Wait = .init(page, .{});
+    while (true) {
+        return allOnce(page, arena, scratch, wait) catch |err| {
+            // The old document may go in the middle of it.
+            if (err != error.BetweenPages and err != error.BrowserRefused) return err;
+            if (wait.isOver()) return if (err == error.BetweenPages) error.Timeout else err;
+            try wait.pause();
+            continue;
+        };
+    }
+}
+
+fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait) !Seen {
+    const before = try frame(page, arena);
+    const count = integer(try loupe.locator.evaluate(page, scratch, wait, "document.getElementsByTagName('*').length")) orelse return error.UnexpectedReply;
+    if (count > MAX_ELEMENTS) {
+        var buffer: [160]u8 = undefined;
+        try page.setProblem(std.mem.print(&buffer, "the page has {d} elements, and only {d} can be listed; use locators or page.eval", .{ count, MAX_ELEMENTS }) catch unreachable);
+        return error.PageTooLarge;
+    }
+    const tree = try page.call(scratch, "Accessibility.getFullAXTree", struct {}{});
+    const document = try page.call(scratch, "DOMSnapshot.captureSnapshot", .{ .computedStyles = &[0][]const u8{} });
+    const after = try frame(page, arena);
+    if (!std.mem.eql(u8, before.loader, after.loader)) return error.BetweenPages;
+    const listed = try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, document));
+    return .{ .frame = after, .title = listed.title, .nodes = listed.nodes, .cut = listed.cut };
+}
+
+/// One node as the page has it now, without its place, or null if it is not listed any
+/// more: it is gone, or not to be seen.
+pub fn one(page: *Page, arena: Allocator, id: i64) !?Node {
+    const tree = page.call(arena, "Accessibility.getPartialAXTree", .{ .backendNodeId = id, .fetchRelatives = false }) catch |err| return if (err == error.BrowserRefused) null else err;
+    const node = for (items(member(tree, "nodes"))) |node| {
+        if (integer(member(node, "backendDOMNodeId")) == id) break node;
+    } else return null;
+    if (isIgnored(node)) return null;
+    const described = page.call(arena, "DOM.describeNode", .{ .backendNodeId = id, .depth = 0 }) catch |err| return if (err == error.BrowserRefused) null else err;
+    const own = member(described, "node");
+    var attributes: std.ArrayList([2][]const u8) = .empty;
+    const flat = items(member(own, "attributes"));
+    var index: usize = 0;
+    while (index + 1 < flat.len) : (index += 2) try attributes.append(arena, .{ string(flat[index]) orelse "", string(flat[index + 1]) orelse "" });
+    return try describe(arena, node, id, .{ .tag = string(member(own, "nodeName")) orelse "", .attributes = attributes.items });
+}
+
+const Element = struct {
+    tag: []const u8,
+    /// Names and values.
+    attributes: []const [2][]const u8,
+
+    fn attribute(self: Element, name: []const u8) ?[]const u8 {
+        for (self.attributes) |own| if (std.mem.eql(u8, own[0], name)) return own[1];
+        return null;
+    }
+
+    fn is(self: Element, tag: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(self.tag, tag);
+    }
+
+    /// Also a field that shows its password, as long as it says what it is for.
+    fn isPassword(self: Element) bool {
+        if (!self.is("input")) return false;
+        if (std.ascii.eqlIgnoreCase(self.attribute("type") orelse "", "password")) return true;
+        return std.ascii.findIgnoreCase(self.attribute("autocomplete") orelse "", "password") != null;
+    }
+};
+
+/// The elements of `DOMSnapshot.captureSnapshot`, which gives columns of indexes into a
+/// table of strings.
+const Elements = struct {
+    arena: Allocator,
+    strings: []const Value,
+    names: []const Value,
+    attributes: []const Value,
+    /// Rows by `backendNodeId`.
+    rows: std.array_hash_map.Auto(i64, usize) = .empty,
+
+    fn init(arena: Allocator, reply: Value) !Elements {
+        const documents = items(member(reply, "documents"));
+        if (documents.len == 0) return error.UnexpectedReply;
+        const nodes = member(documents[0], "nodes");
+        var self: Elements = .{
+            .arena = arena,
+            .strings = items(member(reply, "strings")),
+            .names = items(member(nodes, "nodeName")),
+            .attributes = items(member(nodes, "attributes")),
+        };
+        for (items(member(nodes, "backendNodeId")), 0..) |id, row| try self.rows.put(arena, integer(id) orelse return error.UnexpectedReply, row);
+        return self;
+    }
+
+    fn text(self: Elements, index: Value) []const u8 {
+        const at = std.math.cast(usize, integer(index) orelse return "") orelse return "";
+        return if (at < self.strings.len) string(self.strings[at]) orelse "" else "";
+    }
+
+    fn get(self: Elements, id: i64) Allocator.Error!?Element {
+        const row = self.rows.get(id) orelse return null;
+        if (row >= self.names.len or row >= self.attributes.len) return null;
+        const flat = items(self.attributes[row]);
+        const attributes = try self.arena.alloc([2][]const u8, flat.len / 2);
+        for (attributes, 0..) |*own, index| own.* = .{ self.text(flat[index * 2]), self.text(flat[index * 2 + 1]) };
+        return .{ .tag = self.text(self.names[row]), .attributes = attributes };
+    }
+};
+
+const Listed = struct { title: []const u8, nodes: []const Node, cut: usize };
+
+/// Walks the tree in document order. What a node that is left out holds belongs to the
+/// node above it.
+fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements: Elements) !Listed {
+    var by_id: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    for (tree, 0..) |node, index| try by_id.put(scratch, string(member(node, "nodeId")) orelse return error.UnexpectedReply, index);
+
+    const Step = struct {
+        index: usize,
+        /// The listed node above it, as an index into `nodes`.
+        parent: ?usize,
+        /// What the name above it says already, also if that node is cut.
+        covered: []const u8,
+    };
+    var steps: std.ArrayList(Step) = .empty;
+    if (tree.len > 0) try steps.append(scratch, .{ .index = 0, .parent = null, .covered = "" });
+    const is_visited = try scratch.alloc(bool, tree.len);
+    @memset(is_visited, false);
+    var is_listed: std.array_hash_map.Auto(i64, void) = .empty;
+    var nodes: std.ArrayList(Node) = .empty;
+    // The last child so far of each listed node.
+    var last: std.ArrayList(?i64) = .empty;
+    var last_top: ?i64 = null;
+    var bytes: usize = 0;
+    var cut: usize = 0;
+    var is_full = false;
+
+    while (steps.pop()) |step| {
+        if (is_visited[step.index]) continue;
+        is_visited[step.index] = true;
+        const own = tree[step.index];
+        var parent = step.parent;
+        var covered = step.covered;
+        var has_children = true;
+        if (try wanted(own, covered)) |id| if (!(try is_listed.getOrPut(scratch, id)).found_existing) {
+            const element = try elements.get(id);
+            // Its text is its value, and for a password it shows how long that is.
+            has_children = if (element) |known| !known.is("input") and !known.is("textarea") else true;
+            var node = try describe(arena, own, id, element);
+            node.parent = if (parent) |at| nodes.items[at].id else null;
+            const before: *?i64 = if (parent) |at| &last.items[at] else &last_top;
+            node.after = before.*;
+            is_full = is_full or nodes.items.len == snapshot.MAX_NODES or bytes + node.size() > snapshot.MAX_VIEW_BYTES;
+            if (is_full) {
+                // The rest is only counted, so that nothing is missing in between.
+                cut += 1;
+            } else {
+                bytes += node.size();
+                before.* = id;
+                parent = nodes.items.len;
+                try nodes.append(arena, node);
+                try last.append(scratch, null);
+            }
+            covered = if (hasNameFromContent(node.role)) try plain(scratch, member(own, "name")) else "";
+        };
+        if (!has_children) continue;
+        const children = items(member(own, "childIds"));
+        var index = children.len;
+        while (index > 0) {
+            index -= 1;
+            const child = by_id.get(string(children[index]) orelse continue) orelse continue;
+            try steps.append(scratch, .{ .index = child, .parent = parent, .covered = covered });
+        }
+    }
+    const title = if (tree.len > 0) try snapshot.clip(arena, try plain(scratch, member(tree[0], "name")), snapshot.MAX_TEXT_BYTES) else "";
+    return .{ .title = title, .nodes = nodes.items, .cut = cut };
+}
+
+fn isIgnored(node: Value) bool {
+    const ignored = member(node, "ignored") orelse return false;
+    return ignored == .bool and ignored.bool;
+}
+
+/// The id of a node that says something of its own.
+fn wanted(node: Value, covered: []const u8) !?i64 {
+    if (isIgnored(node)) return null;
+    // What styles add has none, and cannot be acted on.
+    const id = integer(member(node, "backendDOMNodeId")) orelse return null;
+    const role = string(member(member(node, "role"), "value")) orelse return null;
+    const name = string(member(member(node, "name"), "value")) orelse "";
+    const Skipped = enum { InlineTextBox, LineBreak, LabelText, MenuListPopup };
+    if (std.meta.stringToEnum(Skipped, role) != null) return null;
+    if (std.mem.eql(u8, role, "StaticText")) {
+        const text = std.mem.trim(u8, name, " \t\r\n");
+        return if (text.len == 0 or std.mem.find(u8, covered, text) != null) null else id;
+    }
+    const is_plain = std.mem.eql(u8, role, "generic") or std.mem.eql(u8, role, "none");
+    if (is_plain and name.len == 0 and property(node, "focusable") == null) return null;
+    return id;
+}
+
+fn hasNameFromContent(role: []const u8) bool {
+    const Role = enum { button, cell, checkbox, columnheader, gridcell, heading, link, menuitem, menuitemcheckbox, menuitemradio, option, radio, rowheader, @"switch", tab, treeitem };
+    return std.meta.stringToEnum(Role, role) != null;
+}
+
+const shown_attributes = [_][]const u8{ "href", "type", "placeholder", "id", "data-testid" };
+
+/// Copies all it keeps, because the replies are gone long before the node.
+/// `element` is null for one that came after the elements were read. Then it is not known
+/// whether it is a password, so that its value is left out.
+fn describe(arena: Allocator, node: Value, id: i64, element: ?Element) Allocator.Error!Node {
+    const role = try plain(arena, member(node, "role"));
+    var attributes: std.ArrayList(Attribute) = .empty;
+    if (element) |own| for (shown_attributes) |name| {
+        if (own.attribute(name)) |value| if (value.len > 0) try attributes.append(arena, .{ .name = name, .value = try .of(arena, value) });
+    };
+    const is_open = if (element) |own| !own.isPassword() else false;
+    const value = if (is_open) try plain(arena, member(node, "value")) else "";
+    const is_text = std.mem.eql(u8, role, "StaticText");
+    const name = try plain(arena, member(node, "name"));
+    return .{
+        .id = id,
+        .role = if (is_text) "text" else if (std.mem.eql(u8, role, "RootWebArea")) "document" else try arena.dupe(u8, role),
+        .name = try .of(arena, if (is_text) name else try onOneLine(arena, name)),
+        .value = if (value.len > 0) try .of(arena, value) else null,
+        .states = try states(arena, node),
+        .attributes = attributes.items,
+    };
+}
+
+/// Some versions of Chromium leave the space around the text of a label in the name, and
+/// others do not.
+fn onOneLine(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, name, " \t\r\n");
+    while (words.next()) |word| {
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, word);
+    }
+    return out.items;
+}
+
+fn states(arena: Allocator, node: Value) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "disabled", "readonly", "required", "focused", "selected", "modal", "busy" }) |name| {
+        const value = try plain(arena, property(node, name));
+        if (std.mem.eql(u8, value, "true")) try out.append(arena, name);
+    }
+    // For these it says something as well that they are off, or a level.
+    for ([_][]const u8{ "checked", "pressed", "expanded", "invalid", "level" }) |name| {
+        const value = try plain(arena, property(node, name));
+        if (value.len == 0 or (std.mem.eql(u8, name, "invalid") and std.mem.eql(u8, value, "false"))) continue;
+        try out.append(arena, if (std.mem.eql(u8, value, "true")) name else try std.fmt.allocPrint(arena, "{s}={s}", .{ name, value }));
+    }
+    return out.items;
+}
+
+fn property(node: Value, name: []const u8) ?Value {
+    for (items(member(node, "properties"))) |own| {
+        if (std.mem.eql(u8, string(member(own, "name")) orelse continue, name)) return member(own, "value");
+    }
+    return null;
+}
+
+/// The text of an `AXValue`, or nothing.
+fn plain(arena: Allocator, value: ?Value) Allocator.Error![]const u8 {
+    return switch (member(value, "value") orelse return "") {
+        .string, .number_string => |text| text,
+        .bool => |is| if (is) "true" else "false",
+        .integer => |number| std.fmt.allocPrint(arena, "{d}", .{number}),
+        .float => |number| std.fmt.allocPrint(arena, "{d}", .{number}),
+        else => "",
+    };
+}
+
+fn items(value: ?Value) []const Value {
+    const own = value orelse return &.{};
+    return if (own == .array) own.array.items else &.{};
+}
+
+const testing = std.testing;
+
+const TestPage = struct {
+    tree: []const u8,
+    document: []const u8 = "{\"documents\":[{\"nodes\":{\"nodeName\":[0,1,2],\"backendNodeId\":[1,3,4],\"attributes\":[[],[3,4],[5,6]]}}],\"strings\":[\"#document\",\"INPUT\",\"A\",\"type\",\"password\",\"href\",\"/x\"]}",
+
+    fn list(self: TestPage, arena: Allocator) !Listed {
+        const tree = try std.json.parseFromSliceLeaky(Value, arena, self.tree, .{});
+        const document = try std.json.parseFromSliceLeaky(Value, arena, self.document, .{});
+        return listNodes(arena, arena, items(tree), try .init(arena, document));
+    }
+};
+
+test "nodes are joined with their attributes, and passwords stay hidden" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const page: TestPage = .{ .tree =
+        \\[{"nodeId":"1","ignored":false,"role":{"value":"RootWebArea"},"name":{"value":"Title"},"backendDOMNodeId":1,"childIds":["2"]},
+        \\ {"nodeId":"2","ignored":true,"backendDOMNodeId":2,"childIds":["3","5","6","9"]},
+        \\ {"nodeId":"3","ignored":false,"role":{"value":"textbox"},"name":{"value":" Secret\n  "},"value":{"value":"hunter2"},"backendDOMNodeId":3,"childIds":["4"],"properties":[{"name":"required","value":{"value":true}},{"name":"invalid","value":{"value":"false"}}]},
+        \\ {"nodeId":"4","ignored":false,"role":{"value":"StaticText"},"name":{"value":"*******"},"backendDOMNodeId":30},
+        \\ {"nodeId":"5","ignored":false,"role":{"value":"link"},"name":{"value":"a b"},"backendDOMNodeId":4,"childIds":["7","8"],"properties":[{"name":"expanded","value":{"value":false}}]},
+        \\ {"nodeId":"6","ignored":false,"role":{"value":"textbox"},"name":{"value":"New"},"value":{"value":"maybe secret"},"backendDOMNodeId":9},
+        \\ {"nodeId":"7","ignored":false,"role":{"value":"StaticText"},"name":{"value":"a "},"backendDOMNodeId":5},
+        \\ {"nodeId":"8","ignored":false,"role":{"value":"img"},"name":{"value":"b"},"backendDOMNodeId":6},
+        \\ {"nodeId":"9","ignored":false,"role":{"value":"StaticText"},"name":{"value":"free"},"childIds":["1"]}]
+    };
+    const listed = try page.list(arena_state.allocator());
+    try testing.expectEqualStrings("Title", listed.title);
+    try testing.expectEqual(5, listed.nodes.len);
+    const secret = listed.nodes[1];
+    try testing.expectEqualStrings("Secret", secret.name.shown);
+    try testing.expectEqual(null, secret.value);
+    try testing.expectEqual(1, secret.states.len);
+    try testing.expectEqualStrings("password", secret.attributes[0].value.shown);
+    try testing.expectEqual(1, secret.parent.?);
+    const link = listed.nodes[2];
+    try testing.expectEqual(3, link.after.?);
+    try testing.expectEqualStrings("expanded=false", link.states[0]);
+    try testing.expectEqualStrings("/x", link.attributes[0].value.shown);
+    try testing.expectEqual(4, listed.nodes[3].parent.?);
+    // Its element is not known.
+    try testing.expectEqual(null, listed.nodes[4].value);
+}
+
+test "a page that is too long is cut at its end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: std.Io.Writer.Allocating = .init(arena);
+    try tree.writer.writeAll("[{\"nodeId\":\"1\",\"role\":{\"value\":\"RootWebArea\"},\"backendDOMNodeId\":1,\"childIds\":[");
+    const count = snapshot.MAX_NODES + 7;
+    for (2..count + 1) |id| try tree.writer.print("{s}\"{d}\"", .{ if (id == 2) "" else ",", id });
+    try tree.writer.writeAll("]}");
+    for (2..count + 1) |id| try tree.writer.print(",{{\"nodeId\":\"{d}\",\"role\":{{\"value\":\"button\"}},\"name\":{{\"value\":\"Go\"}},\"backendDOMNodeId\":{d},\"childIds\":[\"t{d}\"]}}", .{ id, id, id });
+    // They say nothing that is not in the names, so that they do not count.
+    for (2..count + 1) |id| try tree.writer.print(",{{\"nodeId\":\"t{d}\",\"role\":{{\"value\":\"StaticText\"}},\"name\":{{\"value\":\"Go\"}},\"backendDOMNodeId\":{d}}}", .{ id, 10 * count + id });
+    try tree.writer.writeByte(']');
+    const listed = try (TestPage{ .tree = tree.written() }).list(arena);
+    try testing.expectEqual(snapshot.MAX_NODES, listed.nodes.len);
+    try testing.expectEqual(7, listed.cut);
+    try testing.expectEqual(@as(i64, snapshot.MAX_NODES) - 1, listed.nodes[listed.nodes.len - 1].after.?);
+}

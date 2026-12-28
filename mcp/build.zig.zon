@@ -1,0 +1,20 @@
+.{
+    .name = .loupe_mcp,
+    .version = "0.1.0",
+    .fingerprint = 0x7c81d0a604046d39,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .loupe = .{ .path = ".." },
+        .turret = .{
+            .url = "https://github.com/William-BnCRocks/turret/archive/a1471e2c28563fd73abc210efc90516c12aa7b55.tar.gz",
+            .hash = "turret-0.1.0-Y5RgE8i5CwAq1AlWbkUAZH3uuwhglYfXxX6K97UHtIR6",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "README.md",
+    },
+}
