@@ -1,4 +1,4 @@
-"""Against mock_loupe.py, which refuses whatever docs/protocol.md does not allow. Run by test_mock.py, see both.py."""
+"""Against mock_loupe.py, which refuses whatever the protocol of `loupe --pipe` does not allow. Run by test_mock.py, see both.py."""
 
 import asyncio  # noqa: F401
 import json

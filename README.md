@@ -134,9 +134,10 @@ cookies and `localStorage` from one context to another.
 
 ## Other languages
 
-`loupe --pipe` serves all this as JSON-RPC on its standard input and output, one message on each line, see
-[`docs/protocol.md`](docs/protocol.md). `loupe probe` tells which parts of the protocol a browser has, and `loupe bench`
-compares browsers on the same pages, see [`docs/bench.md`](docs/bench.md). `zig build program` puts the program into `zig-out/bin`.
+`loupe --pipe` serves all this as JSON-RPC on its standard input and output, one message on each line. The answer to
+`initialize` lists its methods and limits, and `loupe --help` the other commands: `loupe probe` tells which parts of the
+protocol a browser has, see `loupe probe --help`, and `loupe bench` compares browsers on the same pages, see
+`loupe bench --help`. `zig build program` puts the program into `zig-out/bin`.
 
 There are two thin clients of it without dependencies, with the names and signatures of Playwright for the part of it that
 most scripts use: [`clients/js`](clients/js/README.md) for JavaScript and TypeScript, and
@@ -201,7 +202,11 @@ tested on Linux.
 - `zig build test` - unit tests, without a browser
 - `zig build test-browser` - the tests with a real Chromium
 - `zig build fmt` - check the formatting
+- `zig build audit` - all that needs no browser: formatting, repo boundaries, unit tests, and a package that uses loupe
+- `zig build audit-map` - show the public modules, the entry points and the build steps
 - `zig build program` - only the program, which the tests of the clients need, see their READMEs
+
+`git config core.hooksPath .githooks` turns on the hooks, which check each commit and run the audit before a push.
 
 loupe pairs nicely with `burin`: cut with `burin`, inspect with `loupe`.
 

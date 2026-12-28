@@ -56,7 +56,7 @@ Nothing is ignored.
 
 ## Errors
 
-`Error` has `message`, `kind` and `detail`. The kinds are those of [`docs/protocol.md`](../../docs/protocol.md), and a few
+`Error` has `message`, `kind` and `detail`. The kinds are those of `loupe --pipe`, and a few
 of the client, which its docstring lists. `TimeoutError` is an `Error` for what did not happen in time. An expectation that
 fails is an `ExpectationError`, which is an `AssertionError`. When several elements match, the message has "strict mode
 violation" and lists them.

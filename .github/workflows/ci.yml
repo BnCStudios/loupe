@@ -33,6 +33,8 @@ jobs:
         run: zig build -j2 --summary all
       - name: Test
         run: zig build test -j2 --summary all
+      - name: Audit
+        run: zig build audit -j2 --summary all
       - name: Test with optimizations
         run: zig build test -j2 -Doptimize=ReleaseSafe --summary all
       # All images come with Chrome.

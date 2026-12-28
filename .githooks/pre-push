@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Runs the audit on exactly what is pushed.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+ZIG="${ZIG:-zig}"
+
+fail() {
+    printf 'pre-push: %s\n' "$1" >&2
+    exit 1
+}
+
+[ -z "$(git status --porcelain --untracked-files=no)" ] || fail "tracked files have changes that are not committed"
+
+head="$(git rev-parse HEAD)"
+has_commits=0
+while read -r local_ref local_oid _; do
+    # Only zeros stand for a ref that is deleted.
+    case "$local_oid" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+    commit="$(git rev-parse --verify --quiet "$local_oid^{commit}")" || fail "$local_ref is not a commit"
+    [ "$commit" = "$head" ] || fail "$local_ref is not HEAD, check it out before the push"
+    has_commits=1
+done
+[ "$has_commits" -eq 1 ] || exit 0
+
+# The audit reads the working tree, so a file that is not pushed can make it pass.
+untracked="$(git ls-files --others --exclude-standard)"
+[ -z "$untracked" ] || fail "these files are not tracked, commit, ignore or remove them:
+$untracked"
+
+command -v "$ZIG" >/dev/null 2>&1 || fail "zig is not on PATH"
+"$ZIG" build audit -j2 --summary all </dev/null

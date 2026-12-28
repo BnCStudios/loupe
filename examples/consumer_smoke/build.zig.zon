@@ -1,0 +1,14 @@
+.{
+    .name = .consumer_smoke,
+    .version = "0.1.0",
+    .fingerprint = 0x822bb40da64cba0d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .loupe = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

@@ -6,9 +6,9 @@ const loupe = @import("loupe");
 const Io = std.Io;
 
 const usage =
-    \\loupe --pipe      serve JSON-RPC on stdin and stdout, see docs/protocol.md
+    \\loupe --pipe      serve JSON-RPC on stdin and stdout, one message on each line
     \\loupe probe ...   find out which parts of the protocol a browser has
-    \\loupe bench ...   compare browsers, see docs/bench.md
+    \\loupe bench ...   compare browsers on the same pages
     \\loupe --version
     \\
 ;
@@ -29,6 +29,14 @@ pub fn main(init: std.process.Init) !u8 {
         var stdin = Io.File.stdin().readerStreaming(io, in_buffer);
         try loupe.daemon.serve(init.gpa, io, init.environ_map, &stdin.interface, out, .{ .stop = &is_told_to_stop });
         return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[2], "--help")) {
+        const text: ?[]const u8 = if (std.mem.eql(u8, command, "probe")) loupe.probe.usage else if (std.mem.eql(u8, command, "bench")) loupe.bench.usage else null;
+        if (text) |t| {
+            try out.writeAll(t);
+            try out.flush();
+            return 0;
+        }
     }
     if (std.mem.eql(u8, command, "probe")) return loupe.probe.main(init.gpa, io, init.environ_map, args[2..], out, &stderr.interface);
     if (std.mem.eql(u8, command, "bench")) return loupe.bench.main(init.gpa, io, init.environ_map, args[2..], out, &stderr.interface);

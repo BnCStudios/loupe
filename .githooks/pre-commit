@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Checks what is staged, not what is in the working tree.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+ZIG="${ZIG:-zig}"
+
+fail() {
+    printf 'pre-commit: %s\n' "$1" >&2
+    exit 1
+}
+
+git diff --cached --check || fail "whitespace errors or conflict markers are staged"
+
+blocked=0
+while IFS= read -r -d '' path; do
+    case "${path##*/}" in
+        .env | .env.* | *.pem | *.key | *.p12 | *.pfx) ;;
+        *)
+            case "/$path" in
+                */.zig-cache/* | */zig-out/* | */zig-pkg/* | */target/*) ;;
+                *) continue ;;
+            esac
+            ;;
+    esac
+    printf 'pre-commit: must not be committed: %s\n' "$path" >&2
+    blocked=1
+done < <(git diff --cached --name-only --no-renames --diff-filter=d -z)
+[ "$blocked" -eq 0 ] || fail "unstage secrets and build output"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+git diff --cached --name-only --no-renames --diff-filter=d -z -- '*.zig' '*.zon' >"$tmp/list"
+if [ -s "$tmp/list" ]; then
+    command -v "$ZIG" >/dev/null 2>&1 || fail "zig is not on PATH"
+    mkdir "$tmp/staged"
+    git checkout-index -z --stdin --prefix="$tmp/staged/" <"$tmp/list"
+    "$ZIG" fmt --check "$tmp/staged" || fail "run zig fmt on the files above and stage them again"
+fi
+
+# Say why the code is right, or make it right.
+# The context is the whole file, because a line alone does not tell if it is in a comment or in a string.
+git -c core.quotePath=false diff --cached --unified=1000000 --no-color --no-ext-diff --no-renames --diff-filter=d -- . ':(exclude).githooks/*' >"$tmp/diff"
+LC_ALL=C awk '
+    function syntax(file) {
+        if (file ~ /\.(zig|zon)$/) return "zig"
+        if (file ~ /\.(js|mjs|cjs|jsx|ts|mts|cts|tsx|json)$/) return "js"
+        if (file ~ /\.(py|pyi|toml)$/) return "python"
+        if (file ~ /\.(yml|yaml|sh)$/ || file ~ /(^|\/)\.git[a-z]+$/) return "shell"
+        if (file ~ /\.(html|md|svg|xml)$/) return "html"
+        return "other"
+    }
+
+    # Returns the text of the comments in a line. "close_with" is what ends the comment or string that is open,
+    # and "code" is the code right before the rest of the line.
+    function comments(line,    text, mark, at) {
+        text = ""
+        code = ""
+        while (line != "") {
+            if (close_with == "*/" || close_with == "-->") {
+                at = index(line, close_with)
+                if (!at) return text " " line
+                text = text " " substr(line, 1, at - 1)
+                line = substr(line, at + length(close_with))
+                close_with = ""
+                code = " "
+            } else if (close_with != "") {
+                if (!match(line, /[\\"\047`]/)) break
+                line = substr(line, RSTART)
+                if (substr(line, 1, length(close_with)) == close_with) {
+                    line = substr(line, length(close_with) + 1)
+                    close_with = ""
+                    code = "\""
+                } else if (substr(line, 1, 1) == "\\" && !(kind == "shell" && close_with == "\047")) {
+                    line = substr(line, 3)
+                } else {
+                    line = substr(line, 2)
+                }
+            } else {
+                if (!match(line, /[\\"\047`\/#<]/)) break
+                if (RSTART > 1) code = substr(line, 1, RSTART - 1)
+                line = substr(line, RSTART)
+                mark = substr(line, 1, 1)
+                if (kind == "html") {
+                    if (substr(line, 1, 4) == "<!--") {
+                        close_with = "-->"
+                        line = substr(line, 5)
+                        continue
+                    }
+                } else if (mark == "#") {
+                    if (kind == "python" || ((kind == "shell" || kind == "other") && code ~ /(^|[ \t])$/)) return text " " line
+                } else if (mark == "/") {
+                    if (kind == "zig" || kind == "js" || (kind == "other" && code ~ /(^|[ \t])$/)) {
+                        if (substr(line, 2, 1) == "/") return text " " line
+                        if (kind != "zig" && substr(line, 2, 1) == "*") {
+                            close_with = "*/"
+                            line = substr(line, 3)
+                            continue
+                        }
+                    }
+                    # A regular expression can have quotes in it.
+                    if (kind == "js" && code ~ /(^|[=(,:;!&|?{}[>]|return)[ \t]*$/ && match(line, /^\/([^\/\\[]|\\.|\[([^]\\]|\\.)*\])+\//)) {
+                        line = substr(line, RLENGTH + 1)
+                        code = "/"
+                        continue
+                    }
+                } else if (mark == "\\") {
+                    if (kind == "zig") break
+                    line = substr(line, 2)
+                } else if (mark == "`") {
+                    if (kind == "js") close_with = mark
+                } else if (mark != "<" && (kind == "zig" || kind == "js" || kind == "python" || code !~ /[A-Za-z0-9]$/)) {
+                    close_with = mark
+                    if (kind == "python" && substr(line, 1, 3) == mark mark mark) close_with = mark mark mark
+                    line = substr(line, length(close_with) + 1)
+                    continue
+                }
+                code = mark
+                line = substr(line, 2)
+            }
+        }
+        # Only these strings go on in the next line.
+        if (close_with == "\"" || close_with == "\047") close_with = ""
+        return text
+    }
+
+    /^diff --git / { in_hunk = 0; next }
+    !in_hunk && /^\+\+\+ / {
+        file = substr($0, 5)
+        gsub(/^"|["\t]+$/, "", file)
+        sub(/^b\//, "", file)
+        kind = syntax(file)
+        next
+    }
+    /^@@ / && !in_hunk { in_hunk = 1; close_with = ""; next }
+    in_hunk && /^[+ ]/ {
+        text = tolower(comments(substr($0, 2)))
+        if (/^\+/ && text ~ /(^|[^a-z0-9_])(hack|workaround|release later|temporary fix)s?([^a-z0-9_]|$)/) {
+            print file ": " substr($0, 2)
+            found = 1
+        }
+    }
+    END { exit found }
+' "$tmp/diff" >&2 || fail "the comments above excuse a problem instead of solving it"

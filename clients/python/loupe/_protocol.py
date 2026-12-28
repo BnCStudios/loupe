@@ -30,7 +30,7 @@ UrlMatch = Union[str, Pattern[str], Callable[[str], bool]]
 
 
 class Error(Exception):
-    """`kind` is for programs: one of `docs/protocol.md`, or `Unsupported`, `InvalidArgument`, `LoupeNotFound`,
+    """`kind` is for programs: one of `loupe --pipe`, or `Unsupported`, `InvalidArgument`, `LoupeNotFound`,
     `DaemonExited`, `RouteUndecided` or `RouteHandled` from this client. `detail` and `message` are for people."""
 
     def __init__(self, message: str, kind: str = "", detail: str = "") -> None:

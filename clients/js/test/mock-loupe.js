@@ -1,4 +1,4 @@
-// Stands in for `loupe` in mock.test.js. It checks each message against docs/protocol.md, and answers without a browser.
+// Stands in for `loupe` in mock.test.js. It checks each message against the protocol of `loupe --pipe`, and answers without a browser.
 //
 //   node mock-loupe.js '{"log": "<file>", "steps": {"<method>": [<step>, ...]}, ...}' --pipe
 //
