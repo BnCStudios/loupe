@@ -379,13 +379,19 @@ fn parseAddress(text: []const u8) ?struct { u16, []const u8 } {
     return .{ std.fmt.parseInt(u16, port, 10) catch return null, address[slash..] };
 }
 
+/// Only for the user. Windows has such permissions from the directory above.
+const private_dir: Io.Dir.Permissions = if (Io.Dir.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir;
+
 fn makeProfile(gpa: Allocator, io: Io, parent: []const u8) ![]u8 {
     var token: [8]u8 = undefined;
     io.random(&token);
     const path = try std.fmt.allocPrint(gpa, "{s}/{x}", .{ parent, &token });
     defer gpa.free(path);
     const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, path);
+    try cwd.createDirPath(io, parent);
+    // The parent may be for everybody, such as `/tmp`, and the profile has cookies. When
+    // there is something of this name already, it is not ours.
+    try cwd.createDir(io, path, private_dir);
     errdefer wipe(io, path);
     const real = try cwd.realPathFileAlloc(io, path, gpa);
     defer gpa.free(real);
@@ -551,6 +557,21 @@ test "CHROME comes first, then PATH, and a wrong CHROME is an error" {
         try fixture.environ.put(env_name, name);
         try testing.expectError(error.BrowserNotFound, findExecutable(testing.allocator, testing.io, &fixture.environ));
         try testing.expectError(error.BrowserNotFound, Browser.launch(testing.allocator, testing.io, &fixture.environ, .{ .executable = name, .profile_parent = fixture.root }));
+    }
+}
+
+test "nobody else can read a profile" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const parent = try std.fs.path.join(testing.allocator, &.{ fixture.root, "all", "profiles" });
+    defer testing.allocator.free(parent);
+    // The second one finds the parent there.
+    for (0..2) |_| {
+        const profile = try makeProfile(testing.allocator, testing.io, parent);
+        defer testing.allocator.free(profile);
+        const stat = try Io.Dir.cwd().statFile(testing.io, profile, .{});
+        try testing.expectEqual(0o700, stat.permissions.toMode() & 0o777);
     }
 }
 

@@ -596,6 +596,8 @@ test "requests are answered, changed and stopped" {
     try stand.expectJson("fetch('/change').then((r) => [r.status, new URL(r.url).pathname])", "[405,\"/change\"]");
     try testing.expectEqual(1, stand.server.requestCount("/changed?x=1"));
     try stand.expectAsked(arena, &.{"/changed?x=1"});
+    // The browser took all of these, and nothing was sent that it had to refuse.
+    try testing.expectEqual(0, page.failedPosts());
     try stand.goTo(page, "/moved");
     try expect.expectUrl(page, "**/second.html", long);
     try testing.expectEqual(0, stand.server.requestCount("/moved"));

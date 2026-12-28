@@ -8,6 +8,7 @@ const locators = @import("locator.zig");
 const integer = @import("connection.zig").integer;
 const member = @import("connection.zig").member;
 const string = @import("connection.zig").string;
+const withoutSurrogates = @import("connection.zig").withoutSurrogates;
 
 /// Longest wait for a tab to close.
 const LEAVE_MS: u32 = 2_000;
@@ -354,17 +355,20 @@ const Tab = struct {
             return;
         }
         const text = string(member(params, "message")) orelse return;
-        const message = std.json.parseFromSlice(Value, page.gpa, text, .{ .parse_numbers = false }) catch |err| switch (err) {
+        var arena_state: std.heap.ArenaAllocator = .init(page.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const own = try withoutSurrogates(arena, text);
+        const message = std.json.parseFromSliceLeaky(Value, arena, own, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => return error.UnexpectedReply,
         };
-        defer message.deinit();
-        if (integer(member(message.value, "id")) == self.last_id) {
-            if (self.answer == null) self.answer = try page.gpa.dupe(u8, text);
+        if (integer(member(message, "id")) == self.last_id) {
+            if (self.answer == null) self.answer = try page.gpa.dupe(u8, own);
             return;
         }
-        if (!std.mem.eql(u8, string(member(message.value, "method")) orelse return, "Fetch.requestPaused")) return;
-        const id = string(member(member(message.value, "params"), "requestId")) orelse return error.UnexpectedReply;
+        if (!std.mem.eql(u8, string(member(message, "method")) orelse return, "Fetch.requestPaused")) return;
+        const id = string(member(member(message, "params"), "requestId")) orelse return error.UnexpectedReply;
         const answer = try std.json.Stringify.valueAlloc(page.gpa, .{ .id = 0, .method = "Fetch.fulfillRequest", .params = .{
             .requestId = id,
             .responseCode = 200,

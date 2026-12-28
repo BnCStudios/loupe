@@ -12,6 +12,13 @@ const milliseconds = websocket.milliseconds;
 
 pub const MAX_MESSAGE_BYTES = websocket.MAX_MESSAGE_BYTES;
 const READ_BYTES: usize = 64 * 1024;
+/// What a pipe has room for when the system says that it has any, `PIPE_BUF`. Windows
+/// goes on with a write of any size while we wait.
+const LEAST_ROOM: usize = switch (builtin.os.tag) {
+    .windows => std.math.maxInt(u32),
+    .linux => 4096,
+    else => 512,
+};
 
 pub const Client = struct {
     gpa: Allocator,
@@ -43,12 +50,35 @@ pub const Client = struct {
         std.debug.assert(self.consumed + self.searched <= self.incoming.items.len);
     }
 
-    /// Sends one message, which must not have a zero byte in it. JSON never has.
-    pub fn send(self: *Client, message: []const u8) !void {
+    /// Sends one message, which must not have a zero byte in it. JSON never has. When
+    /// the time is up in the middle of it, there is a little more for the rest, and then
+    /// the connection is closed, because the next message would be taken for the rest of
+    /// this one. When nothing was sent by then, the connection is still good.
+    pub fn send(self: *Client, message: []const u8, timeout: Io.Timeout) !void {
         if (self.is_closed) return error.ConnectionClosed;
         std.debug.assert(std.mem.findScalar(u8, message, 0) == null);
-        var writer = self.to.writerStreaming(self.io, &.{});
-        for ([_][]const u8{ message, "\x00" }) |bytes| writer.interface.writeAll(bytes) catch return writer.err orelse error.ConnectionClosed;
+        var deadline = timeout.toDeadline(self.io);
+        if (!websocket.isWholeAfter(error.Timeout)) deadline = websocket.withRest(self.io, deadline);
+        var sent: usize = 0;
+        while (sent <= message.len) {
+            // A browser that takes a little at a time always has room.
+            const is_late = sent > 0 and websocket.isOver(self.io, deadline);
+            const count = (if (is_late) error.Timeout else self.writeSome(message[sent..], deadline)) catch |err| {
+                if (sent > 0 or !websocket.isWholeAfter(err)) self.is_closed = true;
+                return err;
+            };
+            if (sent == 0) deadline = websocket.withRest(self.io, deadline);
+            sent += count;
+        }
+    }
+
+    /// Writes some of `rest` and of the zero byte after it, and waits for room.
+    fn writeSome(self: *Client, rest: []const u8, timeout: Io.Timeout) !usize {
+        const part = rest[0..@min(rest.len, LEAST_ROOM)];
+        const has_end = part.len == rest.len and part.len < LEAST_ROOM;
+        const data = [_][]const u8{ part, if (has_end) "\x00" else "" };
+        const result = try websocket.operateWithin(self.io, .{ .file_write_streaming = .{ .file = self.to, .data = &data } }, timeout);
+        return result.file_write_streaming;
     }
 
     /// The next message, which is valid until the next call. After `error.Timeout`
@@ -101,6 +131,15 @@ pub const Pair = struct {
 
     pub fn init(io: Io) !Pair {
         if (builtin.os.tag != .windows) return error.PipeUnsupported;
+        const from, const their_to = try connect(io, PIPE_ACCESS_INBOUND, GENERIC_WRITE);
+        errdefer for ([_]Io.File{ from, their_to }) |file| file.close(io);
+        const to, const their_from = try connect(io, PIPE_ACCESS_OUTBOUND, GENERIC_READ);
+        return .{ .from = from, .to = to, .theirs = .{ their_from, their_to } };
+    }
+
+    /// Our end of a pipe and that of the browser. Only a named pipe can be read and
+    /// written with a time limit.
+    fn connect(io: Io, ours: u32, their_access: u32) !struct { Io.File, Io.File } {
         const windows = std.os.windows;
         var token: [16]u8 = undefined;
         io.random(&token);
@@ -109,25 +148,12 @@ pub const Pair = struct {
         var wide: [64]u16 = undefined;
         wide[std.unicode.wtf8ToWtf16Le(&wide, name) catch unreachable] = 0;
         const path: [*:0]const u16 = @ptrCast(&wide);
-
-        // Only a named pipe can be read with a time limit.
-        const from = kernel32.CreateNamedPipeW(path, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, READ_BYTES, READ_BYTES, 0, null);
-        if (from == windows.INVALID_HANDLE_VALUE) return error.PipeUnsupported;
-        errdefer windows.CloseHandle(from);
-        const their_to = kernel32.CreateFileW(path, GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null);
-        if (their_to == windows.INVALID_HANDLE_VALUE) return error.PipeUnsupported;
-        errdefer windows.CloseHandle(their_to);
-        var their_from: windows.HANDLE = undefined;
-        var to: windows.HANDLE = undefined;
-        if (kernel32.CreatePipe(&their_from, &to, null, READ_BYTES) == .FALSE) return error.PipeUnsupported;
-        return .{
-            .from = .{ .handle = from, .flags = .{ .nonblocking = true } },
-            .to = .{ .handle = to, .flags = .{ .nonblocking = false } },
-            .theirs = .{
-                .{ .handle = their_from, .flags = .{ .nonblocking = false } },
-                .{ .handle = their_to, .flags = .{ .nonblocking = false } },
-            },
-        };
+        const own = kernel32.CreateNamedPipeW(path, ours | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, READ_BYTES, READ_BYTES, 0, null);
+        if (own == windows.INVALID_HANDLE_VALUE) return error.PipeUnsupported;
+        errdefer windows.CloseHandle(own);
+        const theirs = kernel32.CreateFileW(path, their_access, 0, null, OPEN_EXISTING, 0, null);
+        if (theirs == windows.INVALID_HANDLE_VALUE) return error.PipeUnsupported;
+        return .{ .{ .handle = own, .flags = .{ .nonblocking = true } }, .{ .handle = theirs, .flags = .{ .nonblocking = false } } };
     }
 
     /// Once the browser has them. Its end is only seen when nobody else has them.
@@ -151,9 +177,11 @@ pub const Pair = struct {
 };
 
 const PIPE_ACCESS_INBOUND: u32 = 1;
+const PIPE_ACCESS_OUTBOUND: u32 = 2;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x8_0000;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const OPEN_EXISTING: u32 = 3;
 
@@ -161,7 +189,6 @@ const kernel32 = struct {
     const windows = std.os.windows;
     extern "kernel32" fn CreateNamedPipeW(name: [*:0]const u16, open_mode: u32, pipe_mode: u32, max_instances: u32, out_bytes: u32, in_bytes: u32, default_timeout: u32, security: ?*windows.SECURITY_ATTRIBUTES) callconv(.winapi) windows.HANDLE;
     extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*windows.SECURITY_ATTRIBUTES, creation: u32, flags: u32, template: ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
-    extern "kernel32" fn CreatePipe(read: *windows.HANDLE, write: *windows.HANDLE, security: ?*windows.SECURITY_ATTRIBUTES, bytes: u32) callconv(.winapi) windows.BOOL;
 };
 
 const testing = std.testing;
@@ -234,7 +261,7 @@ test "messages arrive whole, however they are cut" {
     // What came before the end is still there.
     try testing.expectEqualStrings("last", try loop.client.receive(milliseconds(testing.io, 10_000)));
     for (0..2) |_| try testing.expectError(error.ConnectionClosed, loop.client.receive(milliseconds(testing.io, 10_000)));
-    try testing.expectError(error.ConnectionClosed, loop.client.send("late"));
+    try testing.expectError(error.ConnectionClosed, loop.client.send("late", milliseconds(testing.io, 10_000)));
 }
 
 test "a message larger than the pipe goes through" {
@@ -244,8 +271,56 @@ test "a message larger than the pipe goes through" {
     const text = try testing.allocator.alloc(u8, 1024 * 1024);
     defer testing.allocator.free(text);
     for (text, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
-    var task = try testing.io.concurrent(Client.send, .{ &loop.peer, text });
+    var task = try testing.io.concurrent(Client.send, .{ &loop.peer, text, .none });
     defer _ = task.cancel(testing.io) catch {};
     try testing.expectEqualStrings(text, try loop.client.receive(milliseconds(testing.io, 10_000)));
     try task.await(testing.io);
+
+    // The other way, where the time has a limit, and with sizes around that of one write.
+    for ([_]usize{ 0, 511, 512, 513, 4095, 4096, 4097, text.len }) |len| {
+        errdefer std.debug.print("{d} bytes\n", .{len});
+        var own = try testing.io.concurrent(Client.send, .{ &loop.client, text[0..len], milliseconds(testing.io, 10_000) });
+        defer _ = own.cancel(testing.io) catch {};
+        try testing.expectEqualStrings(text[0..len], try loop.hear());
+        try own.await(testing.io);
+    }
+}
+
+test "a browser that does not read ends a write in time, and nothing follows half a message" {
+    var loop: Loop = try .init();
+    defer loop.client.deinit();
+    defer loop.peer.deinit();
+    const text = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectError(error.Timeout, loop.client.send(text, milliseconds(testing.io, 100)));
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 5_000);
+    try testing.expectError(error.ConnectionClosed, loop.client.send("late", milliseconds(testing.io, 100)));
+}
+
+test "a message with hardly any time still arrives whole" {
+    var loop: Loop = try .init();
+    defer loop.client.deinit();
+    defer loop.peer.deinit();
+    const text: [100 * 1024]u8 = @splat('x');
+    var task = try testing.io.concurrent(Client.send, .{ &loop.client, &text, milliseconds(testing.io, 0) });
+    defer _ = task.cancel(testing.io) catch {};
+    try testing.expectEqualStrings(&text, try loop.hear());
+    try task.await(testing.io);
+}
+
+test "a full pipe leaves the connection as it is when nothing was sent" {
+    // Here nobody says how much was sent, and so the connection is closed.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var loop: Loop = try .init();
+    defer loop.client.deinit();
+    defer loop.peer.deinit();
+    const text: [LEAST_ROOM - 1]u8 = @splat('x');
+    var count: usize = 0;
+    while (loop.client.send(&text, milliseconds(testing.io, 50))) count += 1 else |err| try testing.expectEqual(error.Timeout, err);
+    try testing.expect(!loop.client.is_closed);
+    for (0..count) |_| try testing.expectEqualStrings(&text, try loop.hear());
+    try loop.client.send("more", milliseconds(testing.io, 10_000));
+    try testing.expectEqualStrings("more", try loop.hear());
 }
