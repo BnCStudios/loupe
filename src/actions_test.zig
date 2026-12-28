@@ -185,7 +185,7 @@ test "a click waits until a person could do it" {
         .{ "<button id=go disabled>go</button>", "setTimeout(() => $('go').disabled = false, 120)" },
         .{ "<button id=go hidden>go</button>", "setTimeout(() => $('go').hidden = false, 120)" },
         .{ "<fieldset disabled id=set><button id=go>go</button></fieldset>", "setTimeout(() => $('set').disabled = false, 120)" },
-        .{ "<div aria-disabled=true id=set><button id=go>go</button></div>", "setTimeout(() => $('set').ariaDisabled = 'false', 120)" },
+        .{ "<div aria-disabled=true id=set><button id=go>go</button></div>", "setTimeout(() => $('set').ariaDisabled = 'false', 120); $('go').onclick = () => { if ($('set').ariaDisabled === 'true') log.push('early') }" },
         .{ "<button id=go style='position:absolute;left:0;top:0'>go</button>", "const from = performance.now(); const step = () => { const t = Math.min((performance.now() - from) / 300, 1); $('go').style.left = t * 500 + 'px'; if (t < 1) requestAnimationFrame(step) }; step()" },
         .{ overlay, "setTimeout(() => $('overlay').remove(), 120)" },
         .{ "<div style='height:5000px'></div><button id=go>go</button><div style='height:5000px'></div>", "" },
@@ -579,9 +579,15 @@ test "requests of a page that left, and answers that the browser refuses" {
     try stand.goTo(page, "/");
     try page.post("Fetch.continueRequest", .{ .requestId = "gone" });
     try stand.expectJson("fetch('/api.json').then((r) => r.status)", "200");
-    // Well formed, but not something that can be fetched like this.
-    try router.route("**/odd", .{ .decision = .{ .@"continue" = .{ .url = "weird://host/" } } });
-    try stand.expectJson("Promise.race([fetch('/odd').then(() => 'came', () => 'failed'), new Promise((done) => setTimeout(done, 5000, 'waits'))])", "\"failed\"");
+    // These pass for well formed, and the browser refuses to go on with some of them.
+    for ([_]network.Decision{
+        .{ .@"continue" = .{ .url = "weird://host/" } },
+        .{ .@"continue" = .{ .url = "http://a b/" } },
+    }, 0..) |decision, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        try router.route("**/odd", .{ .decision = decision });
+        try stand.expectJson("Promise.race([fetch('/odd').then((r) => r.status, () => 'failed'), new Promise((done) => setTimeout(done, 5000, 'waits'))])", "\"failed\"");
+    }
 }
 
 test "cookies and storage move to another context" {
