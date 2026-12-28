@@ -1,4 +1,4 @@
-// The client with the real loupe and a browser. Needs LOUPE_BIN, see README.md.
+// The client with the real loupe and a browser. Needs --loupe-bin, see README.md.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -8,11 +8,14 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { chromium, expect } from "loupe-client";
 
-const skip = !process.env.LOUPE_BIN && "LOUPE_BIN is not set";
+const { values: flags } = parseArgs({ options: { "loupe-bin": { type: "string" }, "no-sandbox": { type: "boolean" } } });
+const loupePath = flags["loupe-bin"];
+const skip = !loupePath && "--loupe-bin is not given";
 // Without a GPU it only takes longer until Chromium has found out.
-const launchOptions = { args: ["--disable-gpu"], ...(process.env.LOUPE_NO_SANDBOX && { chromiumSandbox: false }) };
+const launchOptions = { loupePath, args: ["--disable-gpu"], ...(flags["no-sandbox"] && { chromiumSandbox: false }) };
 
 const INDEX = `<!doctype html><html lang="en"><head><title>Shop</title></head><body>
 <h1>Hello   <b>world</b></h1>
@@ -492,7 +495,7 @@ describe("with a browser", { concurrency: 3 }, () => {
       const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const own = probe.address().port; probe.close(() => resolve(own)); }); });
       const owner = await chromium.launch({ ...launchOptions, args: [...launchOptions.args, `--remote-debugging-port=${port}`], transport: process.platform === "win32" ? "websocket" : "pipe" });
       try {
-        const guest = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 20_000 });
+        const guest = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { loupePath, timeout: 20_000 });
         const [context] = guest.contexts();
         const page = await context.newPage();
         await page.goto(`${base}/`);

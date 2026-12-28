@@ -41,7 +41,7 @@ export class Connection {
 
   /** `program` is a path, or an array of a path and its first arguments. */
   constructor(program) {
-    this.#spawn([program ?? (process.env.LOUPE_BIN || "loupe")].flat());
+    this.#spawn([program ?? "loupe"].flat());
   }
 
   async initialize() {
@@ -66,7 +66,7 @@ export class Connection {
     this.#exited = new Promise((resolve) => {
       child.on("error", (error) => {
         if (child.pid !== undefined) return;
-        const hint = "Give its path as loupePath to launch(), in LOUPE_BIN, or have loupe in PATH.";
+        const hint = "Give its path as loupePath to launch(), or have loupe in PATH.";
         this.#fail(new LoupeError(`could not start loupe as "${program}": ${error.message}. ${hint}`, "DaemonNotFound", error.message));
         resolve();
       });

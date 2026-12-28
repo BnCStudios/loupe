@@ -129,7 +129,7 @@ class BrowserType:
         failure_screenshots: bool = False,
         **unsupported_options: Any,
     ) -> Browser:
-        """`loupe_path` is the program, or a sequence with its arguments. Without it, `LOUPE_BIN` and `PATH` are used.
+        """`loupe_path` is the program, or a sequence with its arguments. Without it, `loupe` from `PATH` is used.
         The sandbox of Chromium stays on unless `chromium_sandbox=False`. With `failure_screenshots`, errors of locators
         and expectations have a `screenshot`."""
         reject("launch", unsupported_options)

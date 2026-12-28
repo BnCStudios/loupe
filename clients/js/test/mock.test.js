@@ -140,12 +140,12 @@ describe("starting and ending", { concurrency: true, timeout: 60_000 }, () => {
   test("a program that is not there is named", async () => {
     await assert.rejects(chromium.launch({ loupePath: join(dir, "nothing") }), (error) => {
       assert.equal(error.kind, "DaemonNotFound");
-      assert.match(error.message, /nothing".*ENOENT.*LOUPE_BIN.*PATH/);
+      assert.match(error.message, /nothing".*ENOENT.*loupePath.*PATH/);
       return true;
     });
   });
 
-  test("LOUPE_BIN comes before PATH, and loupePath before both", async () => {
+  test("loupePath comes before PATH", async () => {
     const launch = (env, options) => {
       const source = `import { chromium } from "loupe-client"; await chromium.launch(${JSON.stringify(options)}).catch((error) => console.log(error.message))`;
       const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { ...process.env, ...env } });
@@ -155,12 +155,10 @@ describe("starting and ending", { concurrency: true, timeout: 60_000 }, () => {
         child.on("close", () => resolve(out));
       });
     };
-    const [fromEnv, fromPath, given] = await Promise.all([
-      launch({ LOUPE_BIN: join(dir, "from-env") }, {}),
-      launch({ LOUPE_BIN: "", PATH: [dir, dir].join(delimiter) }, {}),
-      launch({ LOUPE_BIN: join(dir, "from-env") }, { loupePath: join(dir, "given") }),
+    const [fromPath, given] = await Promise.all([
+      launch({ PATH: [dir, dir].join(delimiter) }, {}),
+      launch({}, { loupePath: join(dir, "given") }),
     ]);
-    assert.match(fromEnv, /from-env"/);
     assert.match(fromPath, /could not start loupe as "loupe"/);
     assert.match(given, /given"/);
   });

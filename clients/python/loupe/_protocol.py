@@ -124,9 +124,9 @@ def _depth(text: str) -> int:
 def to_command(loupe_path: Optional[Command]) -> List[str]:
     if loupe_path is not None and not isinstance(loupe_path, (str, os.PathLike)):
         return [os.fspath(part) for part in loupe_path]
-    path = loupe_path or os.environ.get("LOUPE_BIN") or shutil.which("loupe")
+    path = loupe_path or shutil.which("loupe")
     if not path:
-        raise Error("there is no loupe: pass loupe_path to launch(), set LOUPE_BIN, or put loupe into PATH", "LoupeNotFound")
+        raise Error("there is no loupe: pass loupe_path to launch(), or put loupe into PATH", "LoupeNotFound")
     return [os.fspath(path)]
 
 

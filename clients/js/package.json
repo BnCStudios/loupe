@@ -12,7 +12,7 @@
   "files": ["src", "index.d.ts"],
   "scripts": {
     "test": "node --test test/mock.test.js",
-    "test:parity": "node --test test/parity.test.js",
+    "test:parity": "node test/parity.test.js",
     "test:types": "npx -y -p typescript@5 tsc -p test"
   }
 }
