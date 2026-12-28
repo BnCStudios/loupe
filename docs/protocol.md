@@ -333,13 +333,15 @@ the decision is there. It sets other requests aside and answers them later in th
 waits until its own time is up. A client should run `route.decide` apart from its other calls.
 
 A `route.decide` that is wrong is answered with an error, and the request goes on waiting for a right one. When there is none
-within the `timeoutMs` of the route, 30000 unless given, the request is aborted, and the client is told:
+within the `timeoutMs` of the route, 30000 unless given, or before the time of the request that is worked on is up, such
+as `page.goto`, it is aborted, and the client is told:
 
     < {"jsonrpc":"2.0","method":"route.failed","params":{"page":"p1","request":"r1",
        "url":"http://127.0.0.1:8080/api/user","kind":"Timeout"}}
 
 `kind` is `Timeout`, `InputEnded` when stdin has ended, or `TooManyRequests` when more than `limits.deferredRequests` other
-requests came first. Nobody is asked about requests of a page that is being closed. They are aborted. The time that a decision takes counts for the request that is worked on, such as `page.goto`.
+requests came first. Nobody is asked about requests of a page that is being closed. They are aborted. The time that a decision takes counts for the request that is worked on. What the page asked for but
+the client was not told of by the end of that time waits for its turn.
 
 ## Anything else
 

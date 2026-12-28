@@ -36,6 +36,12 @@ pub fn isOver(io: Io, deadline: Io.Timeout) bool {
     return left.raw.nanoseconds <= 0;
 }
 
+/// The earlier one of a deadline and `count` milliseconds from now.
+pub fn atMost(io: Io, deadline: Io.Timeout, count: u32) Io.Timeout {
+    const left = deadline.toDurationFromNow(io) orelse return milliseconds(io, count);
+    return if (left.raw.toMilliseconds() < count) deadline else milliseconds(io, count);
+}
+
 /// `deadline`, or a later one if that is too soon for the rest of a message.
 pub fn withRest(io: Io, deadline: Io.Timeout) Io.Timeout {
     const left = deadline.toDurationFromNow(io) orelse return deadline;
@@ -140,27 +146,34 @@ pub const Client = struct {
     };
 
     /// The next message, which is valid until the next call. Answers pings. After
-    /// `error.Timeout` the connection is still good.
+    /// `error.Timeout` the connection is still good, unless half of an answer was sent.
     pub fn receive(self: *Client, timeout: Io.Timeout) !Message {
         defer self.assertInvariants();
+        const deadline = timeout.toDeadline(self.io);
+        // What is already here is read without looking at the time, once.
+        var has_read = false;
         while (true) {
             if (self.is_closed) return error.ConnectionClosed;
             const event = try self.nextEvent() orelse {
-                try self.fill(timeout);
+                if (has_read and isOver(self.io, deadline)) return error.Timeout;
+                try self.fill(deadline);
+                has_read = true;
                 continue;
             };
             switch (event) {
                 .text => |bytes| return .{ .bytes = bytes, .is_text = true },
                 .binary => |bytes| return .{ .bytes = bytes, .is_text = false },
-                .ping => |bytes| try self.send(.pong, bytes, milliseconds(self.io, REPLY_MS)),
+                .ping => |bytes| try self.send(.pong, bytes, atMost(self.io, deadline, REPLY_MS)),
                 .pong => {},
                 .close => |code| {
                     var payload: [2]u8 = undefined;
                     std.mem.writeInt(u16, &payload, code orelse 1000, .big);
-                    self.send(.close, &payload, milliseconds(self.io, GOODBYE_MS)) catch {};
+                    self.send(.close, &payload, atMost(self.io, deadline, GOODBYE_MS)) catch {};
                     self.is_closed = true;
                 },
             }
+            // There may be no end to these.
+            if (!self.is_closed and isOver(self.io, deadline)) return error.Timeout;
         }
     }
 
@@ -501,6 +514,26 @@ test "a peer that does not read ends a write in time, and nothing follows half a
     // It did not wait to say goodbye either.
     try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 5_000);
     is_reading.set(testing.io);
+}
+
+test "a peer that only sends pings ends a wait in time" {
+    // The answers to the long ones soon find no room any more.
+    for ([_][]const u8{ "\x89\x00", "\x89\x7d" ++ &@as([125]u8, @splat('x')) }) |ping| {
+        const script = try testing.allocator.alloc(u8, ping.len * (4 * 1024 * 1024 / ping.len));
+        defer testing.allocator.free(script);
+        for (script, 0..) |*byte, index| byte.* = ping[index % ping.len];
+        var is_reading: Io.Event = .unset;
+        var peer: Peer = try .init(script);
+        peer.reads = &is_reading;
+        defer peer.listener.deinit(testing.io);
+        var task = try testing.io.concurrent(Peer.run, .{&peer});
+        defer _ = task.cancel(testing.io) catch {};
+        var client: Client = try .connect(testing.allocator, testing.io, peer.port(), "/", milliseconds(testing.io, 10_000));
+        defer client.deinit();
+        const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+        try testing.expectError(error.Timeout, client.receive(milliseconds(testing.io, 500)));
+        try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 3_000);
+    }
 }
 
 test "reading in a task gives the same bytes and the same timeout" {

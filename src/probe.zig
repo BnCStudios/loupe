@@ -276,7 +276,10 @@ fn runWith(arena: Allocator, io: Io, peer: anytype, options: Options) !Report {
             continue;
         };
         const reply: Reply = try peer.call(arena, if (check.is_for_page) known.get(.session) else null, check.method, text, milliseconds(io, options.timeout_ms));
-        if (closes) |id| id.* = null;
+        // Otherwise it is tried once more in the end.
+        if (closes) |id| if (reply == .result) {
+            id.* = null;
+        };
         if (reply == .result) if (check.saves) |variable| switch (variable) {
             // First of all, because everything else can fail.
             .context => context = connections.string(follow(reply.result, check.path.?)),
@@ -547,6 +550,15 @@ test "a probe that is ended leaves nothing open" {
         try testing.expectEqualDeep(@as(?[]const u8, if (case[1]) "of Target.createBrowserContext" else null), fake.removed.get(.context));
         try testing.expectEqualDeep(@as(?[]const u8, if (case[2]) "of Target.createTarget" else null), fake.removed.get(.target));
     }
+}
+
+test "what the browser did not close is closed in the end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var fake: Fake = .{ .answers = &.{ .{ "Target.closeTarget", .late }, .{ "Target.disposeBrowserContext", .{ .refused = .{ .text = "no" } } } } };
+    _ = try runWith(arena_state.allocator(), testing.io, &fake, .{});
+    try testing.expectEqualStrings("of Target.createTarget", fake.removed.get(.target).?);
+    try testing.expectEqualStrings("of Target.createBrowserContext", fake.removed.get(.context).?);
 }
 
 test "a method that is missing is told apart from one that goes wrong" {

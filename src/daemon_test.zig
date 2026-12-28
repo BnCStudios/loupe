@@ -441,6 +441,18 @@ test "the client decides about requests while a page loads, and other pages wait
     try testing.expectEqualStrings("stopped", string(member(try session.receiveResult(asking), "value")).?);
     try testing.expectEqualStrings("decided", string(member(try session.ask("page.title", .{ .page = "p1" }), "title")).?);
 
+    // Nor does the client get more time than it gave to the request itself.
+    _ = try session.ask("page.unroute", .{ .page = "p1", .pattern = "**/api/*" });
+    _ = try session.ask("page.route", .{ .page = "p1", .pattern = "**/api/*", .callback = true, .timeoutMs = 20_000 });
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    const brief = try session.send("page.goto", .{ .page = "p1", .url = try session.url("/asking.html"), .timeoutMs = 1_000 });
+    _ = try session.receiveRequest("p1", "/api/script.js");
+    try testing.expectEqualStrings("Timeout", string(member(member(try session.receive(), "params"), "kind")).?);
+    const late = try session.receive();
+    try testing.expectEqual(brief, @as(u32, @intCast(member(late, "id").?.integer)));
+    try testing.expectEqualStrings("Timeout", string(member(member(member(late, "error"), "data"), "kind")).?);
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 10_000);
+
     // At the end of the input nobody can decide any more, and it does not wait.
     _ = try session.send("page.evaluate", .{ .page = "p2", .expression = "fetch('/api/end').then(() => 'answered', () => 'stopped')" });
     _ = try session.receiveRequest("p2", "/api/end");

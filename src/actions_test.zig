@@ -540,6 +540,23 @@ test "text goes into its field and nowhere else" {
     try page.locator("#a").fill("new", long);
     try stand.expectJson("[$('a').textContent, $('b').textContent]", "[\"NEW\",\"two\"]");
 
+    // The page takes the selection away, but the text is not added to the old one.
+    const collapse = "document.addEventListener('selectionchange', () => { if (window.count++ < limit) getSelection().collapse($('c'), 1) }); window.count = 0; const limit = ";
+    for ([_][]const u8{ "new", "" }) |text| {
+        try stand.show("<div id=c contenteditable>old</div>", collapse ++ "1");
+        try page.locator("#c").fill(text, long);
+        const value = try page.locator("#c").textContent(testing.allocator, long);
+        defer testing.allocator.free(value);
+        try testing.expectEqualStrings(text, value);
+        try stand.show("<div id=c contenteditable>old</div>", collapse ++ "Infinity");
+        try testing.expectError(error.ElementNotReady, page.locator("#c").fill(text, short));
+        try stand.expectJson("$('c').textContent", "\"old\"");
+    }
+    // In an empty one it can only be like that.
+    try stand.show("<div id=c contenteditable style='height: 20px'></div>", "");
+    try page.locator("#c").fill("new", long);
+    try stand.expectJson("$('c').textContent", "\"new\"");
+
     // The focus leaves between a key that is held and the one that counts.
     try stand.show("<input id=a> <input id=b>", "$('a').addEventListener('keydown', () => $('b').focus(), { once: true })");
     try page.locator("#a").press("Shift+E", long);
