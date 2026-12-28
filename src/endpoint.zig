@@ -166,9 +166,9 @@ test "addresses are taken apart" {
     }
     for ([_][]const u8{ "https://a:1", "wss://a:1/b", "WSS://a" }) |address| try testing.expectError(error.TlsUnsupported, parse(address));
     for ([_][]const u8{
-        "",              "9222",              "localhost:9222", "ftp://a:1",         "http://",         "http://:9222", "http://a:",       "http://a:0",        "http://a:65536",
-        "http://a:+1",   "http://a:1/json",   "http://a:1?x",   "http://u@a:1",      "http://a:1:2",    "ws://a:1",     "ws://a:1/",       "ws://a:1/b#c",      "http://a b:1",
-        "http://[::1:1", "http://[::1]9222",  "http://[a]:1",   "http://a:1\r\nX: y",
+        "",              "9222",             "localhost:9222", "ftp://a:1",          "http://",      "http://:9222", "http://a:", "http://a:0",   "http://a:65536",
+        "http://a:+1",   "http://a:1/json",  "http://a:1?x",   "http://u@a:1",       "http://a:1:2", "ws://a:1",     "ws://a:1/", "ws://a:1/b#c", "http://a b:1",
+        "http://[::1:1", "http://[::1]9222", "http://[a]:1",   "http://a:1\r\nX: y",
     }) |address| {
         errdefer std.debug.print("{s}\n", .{address});
         try testing.expectError(error.InvalidEndpoint, parse(address));

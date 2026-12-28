@@ -30,13 +30,17 @@ const Stand = struct {
         var environ = try testing.environ.createMap(testing.allocator);
         defer environ.deinit();
         var stderr = Io.File.stderr().writerStreaming(testing.io, &.{});
-        return .{ .server = server, .url = url, .browser = try .launch(testing.allocator, testing.io, &environ, .{
-            // The only pages are the ones above.
-            .has_no_sandbox = true,
-            .profile_parent = ".zig-cache/loupe-lifecycle",
-            .log = &stderr.interface,
-            .transport = transport,
-        }) };
+        return .{
+            .server = server,
+            .url = url,
+            .browser = try .launch(testing.allocator, testing.io, &environ, .{
+                // The only pages are the ones above.
+                .has_no_sandbox = true,
+                .profile_parent = ".zig-cache/loupe-lifecycle",
+                .log = &stderr.interface,
+                .transport = transport,
+            }),
+        };
     }
 
     fn deinit(self: *Stand) void {
@@ -55,6 +59,11 @@ const Stand = struct {
         return std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{s}", .{text[0..end]});
     }
 };
+
+fn goTo(page: *loupe.Page, url: []const u8) !void {
+    errdefer std.debug.print("{s}: {s}\n", .{ url, page.problem() });
+    try page.navigate(url);
+}
 
 fn expectJson(page: *loupe.Page, expression: []const u8, json: []const u8) !void {
     errdefer std.debug.print("{s}: {s}\n", .{ expression, page.problem() });
@@ -96,8 +105,8 @@ test "pages of one browser take turns" {
         defer one.deinit();
         var two = try stand.browser.openPage();
         defer two.deinit();
-        try one.navigate(stand.url);
-        try two.navigate(stand.url);
+        try goTo(&one, stand.url);
+        try goTo(&two, stand.url);
         for ([_]*loupe.Page{ &one, &two, &two, &one }) |page| try page.clickSelector("#go");
         try expectJson(&one, "clicks", "2");
         try expectJson(&two, "clicks", "2");
@@ -142,7 +151,7 @@ test "an observer answers requests in the middle of other calls" {
         var gate: Gate = .{};
         try page.addObserver(.{ .context = &gate, .onEvent = Gate.onEvent });
         _ = try page.call(arena_state.allocator(), "Fetch.enable", struct {}{});
-        try page.navigate(stand.url);
+        try goTo(&page, stand.url);
         try testing.expect(gate.passed >= 2);
         try testing.expectEqual(0, page.failedPosts());
 
@@ -151,7 +160,7 @@ test "an observer answers requests in the middle of other calls" {
         defer other.deinit();
         try expectJson(&page, "void fetch('app.js').then(() => window.has_fetched = true)", "null");
         const before = gate.passed;
-        try other.navigate(stand.url);
+        try goTo(&other, stand.url);
         try testing.expectEqual(before, gate.passed);
         try page.waitForFunction("window.has_fetched", 10_000);
         try testing.expect(gate.passed > before);
@@ -189,14 +198,14 @@ test "contexts are gone with what they belong to" {
             var context = try browser.newContext();
             defer context.deinit();
             var one = try context.newPage();
-            try one.navigate(stand.url);
+            try goTo(&one, stand.url);
             try expectJson(&one, "localStorage.mark = 'shared'", "\"shared\"");
             one.deinit();
             // The context is still there for the next one.
             try testing.expectEqual(contexts + 1, try contextCount(browser));
             var two = try context.newPage();
             defer two.deinit();
-            try two.navigate(stand.url);
+            try goTo(&two, stand.url);
             try expectJson(&two, "localStorage.mark", "\"shared\"");
         }
         try testing.expectEqual(contexts, try contextCount(browser));
@@ -247,7 +256,7 @@ test "a browser that already runs is used and left as it was" {
         break :own try context.newPage();
     };
     defer own.deinit();
-    try own.navigate(stand.url);
+    try goTo(&own, stand.url);
     try expectJson(&own, "document.cookie = 'mark=mine'", "\"mark=mine\"");
     const contexts = try contextCount(&stand.browser);
     const tabs = try tabCount(&stand.browser);
@@ -270,13 +279,13 @@ test "a browser that already runs is used and left as it was" {
             defer browser.deinit();
             var page = try browser.openPage();
             defer page.deinit();
-            try page.navigate(stand.url);
+            try goTo(&page, stand.url);
             try expectJson(&page, "document.cookie", "\"\"");
             var context = try browser.defaultContext();
             defer context.deinit();
             var shared = try context.newPage();
             defer shared.deinit();
-            try shared.navigate(stand.url);
+            try goTo(&shared, stand.url);
             try expectJson(&shared, "document.cookie", "\"mark=mine\"");
             try testing.expectEqual(contexts + 1, try contextCount(&stand.browser));
         }
