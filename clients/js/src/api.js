@@ -62,7 +62,7 @@ export const chromium = {
   name: () => "chromium",
 
   async launch(options) {
-    const names = ["executablePath", "args", "timeout", "chromiumSandbox", "transport", "loupePath"];
+    const names = ["executablePath", "args", "timeout", "chromiumSandbox", "transport", "loupePath", "failureScreenshots"];
     const own = toOptions("chromium.launch", options, names, { headless: true });
     const params = {
       executable: own.executablePath,
@@ -71,13 +71,16 @@ export const chromium = {
       hasNoSandbox: own.chromiumSandbox === false ? true : undefined,
       timeoutMs: toTimeoutMs(own.timeout),
     };
-    return start(own.loupePath, "browser.launch", params);
+    return start(own.loupePath, "browser.launch", params, async (browser) => {
+      browser._takesPictures = own.failureScreenshots;
+    });
   },
 
   async connectOverCDP(endpoint, options) {
-    const own = toOptions("chromium.connectOverCDP", options, ["timeout", "loupePath"]);
+    const own = toOptions("chromium.connectOverCDP", options, ["timeout", "loupePath", "failureScreenshots"]);
     const params = { endpoint: toText("chromium.connectOverCDP", "endpoint", endpoint), timeoutMs: toTimeoutMs(own.timeout) };
     return start(own.loupePath, "browser.connectOverCDP", params, async (browser) => {
+      browser._takesPictures = own.failureScreenshots;
       const { context } = await browser._connection.call("browser.defaultContext", { browser: browser._handle });
       new BrowserContext(browser, context, { viewport: null });
     });
@@ -85,7 +88,7 @@ export const chromium = {
 };
 refuse(chromium, "chromium", "connect launchPersistentContext launchServer executablePath");
 
-async function start(program, method, params, prepare = async () => {}) {
+async function start(program, method, params, prepare) {
   const connection = new Connection(program);
   const giveUp = () => connection.abandon(new TimeoutError(`${method}: Timeout ${params.timeoutMs}ms exceeded: loupe does not answer`));
   const timer = setTimeout(giveUp, Math.min(params.timeoutMs + LAUNCH_GRACE_MS, MAX_TIMER_MS));
@@ -108,6 +111,8 @@ class Browser {
   _contexts = new Set();
   /** Open pages by their handles. */
   _pages = new Map();
+  /** Whether errors of locators and expectations get a `screenshot`. */
+  _takesPictures = false;
   /** Errors of route handlers whose context has been closed. */
   #errors = [];
   #isClosed = false;
@@ -398,6 +403,24 @@ export class Page {
     else this.#errors.push(error);
   }
 
+  /**
+   * What `answer` comes to. An error gets a picture first, if the launch asked for that. It is the error that counts,
+   * so nobody hears of a picture that cannot be had.
+   */
+  async _withPicture(answer, locator) {
+    try {
+      return await answer;
+    } catch (error) {
+      if (this.#browser._takesPictures && error instanceof LoupeError) {
+        try {
+          const { data } = await this.#send("page.failureScreenshot", { reason: error.detail || error.message, locator });
+          error.screenshot = Buffer.from(data, "base64");
+        } catch {}
+      }
+      throw error;
+    }
+  }
+
   async goto(url, options) {
     const { waitUntil, timeout } = toOptions("page.goto", options, ["waitUntil", "timeout"]);
     toChoice("page.goto", "waitUntil", waitUntil, LOAD_STATES);
@@ -615,49 +638,58 @@ export class Locator {
     return this.#page._call(method, { locator: this.#target, ...params, timeoutMs: this.#page._toTimeoutMs(timeout) });
   }
 
+  /** As `_call`, for what a person asked for, whose errors may get a picture. */
+  async _act(method, options, params) {
+    return this._withPicture(this._call(method, options, params));
+  }
+
+  _withPicture(answer) {
+    return this.#page._withPicture(answer, this.#target);
+  }
+
   async click(options) {
-    await this._call("locator.click", options);
+    await this._act("locator.click", options);
   }
 
   async check(options) {
-    await this._call("locator.check", options);
+    await this._act("locator.check", options);
   }
 
   async uncheck(options) {
-    await this._call("locator.uncheck", options);
+    await this._act("locator.uncheck", options);
   }
 
   async fill(value, options) {
-    await this._call("locator.fill", options, { value: toText("locator.fill", "value", value) });
+    await this._act("locator.fill", options, { value: toText("locator.fill", "value", value) });
   }
 
   async press(key, options) {
-    await this._call("locator.press", options, { key: toText("locator.press", "key", key) });
+    await this._act("locator.press", options, { key: toText("locator.press", "key", key) });
   }
 
   async selectOption(values, options) {
-    await this._call("locator.selectOption", options, { values: toOptionNames("locator.selectOption", values) });
+    await this._act("locator.selectOption", options, { values: toOptionNames("locator.selectOption", values) });
   }
 
   async waitFor(options) {
     const { state, timeout } = toOptions("locator.waitFor", options, ["state", "timeout"]);
-    await this._call("locator.waitFor", { timeout }, { state: toChoice("locator.waitFor", "state", state, STATES) });
+    await this._act("locator.waitFor", { timeout }, { state: toChoice("locator.waitFor", "state", state, STATES) });
   }
 
   async textContent(options) {
-    return (await this._call("locator.textContent", options)).text;
+    return (await this._act("locator.textContent", options)).text;
   }
 
   async inputValue(options) {
-    return (await this._call("locator.inputValue", options)).value;
+    return (await this._act("locator.inputValue", options)).value;
   }
 
   async isVisible(options) {
-    return (await this._call("locator.isVisible", options)).visible;
+    return (await this._act("locator.isVisible", options)).visible;
   }
 
   async count() {
-    return (await this._call("locator.count")).count;
+    return (await this._act("locator.count")).count;
   }
 
   toString() {

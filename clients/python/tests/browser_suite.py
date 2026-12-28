@@ -78,6 +78,18 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(set(self.profiles.iterdir()) - before, set())
         self.assertEqual(self.running(marker), [])
 
+    async def test_an_error_comes_with_a_picture(self):
+        async with async_playwright() as p:
+            browser = await self.launch(p, failure_screenshots=True)
+            page = await browser.new_page(base_url=self.base, viewport={"width": 600, "height": 500})
+            await page.goto("/")
+            plain = await page.screenshot()
+            with self.assertRaises(TimeoutError) as caught:
+                await page.locator("#none").click(timeout=200)
+            # The same size, and not the same picture.
+            self.assertEqual(caught.exception.screenshot[:24], plain[:24])
+            self.assertNotEqual(caught.exception.screenshot, plain)
+
     async def test_a_browser_that_does_not_exist(self):
         async with async_playwright() as p:
             with self.assertRaisesRegex(Error, "BrowserNotFound") as caught:

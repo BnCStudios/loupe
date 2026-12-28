@@ -287,6 +287,12 @@ pub const Locator = struct {
         return failure;
     }
 
+    /// Where the elements are, for `failure.zig`. Does not wait.
+    pub fn findBoxes(self: Locator, arena: Allocator) !Reply {
+        // Each call only gets the limit of the page.
+        return self.look(arena, .init(self.page, .{}), .{ .op = .boxes });
+    }
+
     fn act(self: Locator, action: Action, options: WaitOptions) !void {
         var arena_state: std.heap.ArenaAllocator = .init(self.page.gpa);
         defer arena_state.deinit();
@@ -473,7 +479,7 @@ const Point = struct { x: f64, y: f64 };
 
 /// What `locator.js` is asked. Null members are left out.
 pub const Request = struct {
-    op: enum { count, look, ready, start, finish, guard, url },
+    op: enum { count, look, boxes, ready, start, finish, guard, url },
     selector: ?WireSelector = null,
     /// Null takes the only match, and -1 the last one.
     index: ?i64 = null,
@@ -526,6 +532,9 @@ pub const Reply = struct {
     checked: ?bool = null,
     x: f64 = 0,
     y: f64 = 0,
+    /// Left, top, width and height of elements in the view, and the width of that.
+    boxes: []const [4]f64 = &.{},
+    width: f64 = 0,
     is_frame: bool = false,
     state: Outcome = .gone,
     is_filled: bool = false,

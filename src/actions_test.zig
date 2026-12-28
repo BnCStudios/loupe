@@ -566,6 +566,106 @@ test "text goes into its field and nowhere else" {
     try stand.expectJson("[$('a').value, $('b').value]", "[\"\",\"other\"]");
 }
 
+/// Whether a color is red like the frame, white like the letters, or that of the element.
+fn nameOf(picture: *const loupe.png.Picture, x: usize, y: usize) enum { red, white, green, other } {
+    const color = picture.at(x, y);
+    if (std.mem.eql(u8, &color, &.{ 0xd0, 0, 0x3c })) return .red;
+    if (std.mem.eql(u8, &color, &.{ 0xff, 0xff, 0xff })) return .white;
+    // Browsers may round colors a little on the way.
+    return if (color[0] < 8 and color[1] > 247 and color[2] < 8) .green else .other;
+}
+
+fn takeFailure(page: *loupe.Page, options: loupe.failure.Options) !loupe.png.Picture {
+    const bytes = try loupe.failure.screenshot(page, options);
+    defer testing.allocator.free(bytes);
+    return (try loupe.png.Picture.read(testing.allocator, bytes)).?;
+}
+
+test "a picture of a failure shows what was meant, and leaves the page alone" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    // Larger than the ones in the library, for machines that are busy.
+    const limit = 30_000;
+    for ([_]f64{ 1, 2, 1.5 }) |ratio| {
+        errdefer std.debug.print("{d} device pixels\n", .{ratio});
+        try page.setViewport(400, 300, ratio);
+        try stand.show("<style>i { position: fixed; background: #0f0; width: 80px; height: 40px }</style><i id=a class=x style='left: 100px; top: 120px'></i>" ++
+            "<i class=x style='left: 360px; top: 280px'></i><i id=far style='left: 900px; top: 0'></i>", "window.changes = 0;" ++
+            "new MutationObserver((list) => { changes += list.length }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true })");
+        const at = struct {
+            fn at(own_ratio: f64, value: f64) usize {
+                return @round(value * own_ratio);
+            }
+        }.at;
+        const line: usize = @max(2, at(ratio, 2));
+
+        try testing.expectError(error.ElementNotClickable, page.locator("#far").click(.{ .timeout_ms = 100 }));
+        const problem = try testing.allocator.dupe(u8, page.problem());
+        defer testing.allocator.free(problem);
+        const limit_before = page.timeout_ms;
+        for ([_]struct { loupe.locator.Locator, bool, bool }{
+            .{ page.locator("#a"), true, false },
+            .{ page.locator(".x"), true, true },
+            .{ page.locator(".x").last(), false, true },
+            .{ page.locator("#far"), false, false },
+            .{ page.locator("#none"), false, false },
+            .{ page.locator("a["), false, false },
+        }) |case| {
+            errdefer std.debug.print("{f}\n", .{case[0]});
+            var picture = try takeFailure(page, .{ .locator = case[0], .timeout_ms = limit });
+            defer picture.deinit(testing.allocator);
+            try testing.expectEqual(at(ratio, 400), picture.width);
+            try testing.expectEqual(at(ratio, 300), picture.height);
+            // On all sides of the element, right next to it.
+            const left, const top, const right, const bottom = .{ at(ratio, 100), at(ratio, 120), at(ratio, 180), at(ratio, 160) };
+            for ([_][2]usize{ .{ left - 1, top + 5 }, .{ left - line, bottom + line - 1 }, .{ right, top + 5 }, .{ left + 5, bottom }, .{ right - 5, bottom + line - 1 } }) |place| {
+                try testing.expectEqual(case[1], nameOf(&picture, place[0], place[1]) == .red);
+            }
+            for ([_][2]usize{ .{ left, top }, .{ right - 1, bottom - 1 } }) |place| try testing.expectEqual(.green, nameOf(&picture, place[0], place[1]));
+            // The other one ends with the picture, and so does its frame.
+            try testing.expectEqual(case[2], nameOf(&picture, at(ratio, 360) - 1, at(ratio, 290)) == .red);
+            try testing.expectEqual(case[2], nameOf(&picture, picture.width - 1, picture.height - 5) == .red);
+            // Without a frame, the label is in the corner.
+            try testing.expectEqual(!case[1] and !case[2], nameOf(&picture, 0, 0) == .red);
+            // The label has letters, and stands on the first frame.
+            const foot = if (case[1]) top - line else if (case[2]) at(ratio, 280) - line else at(ratio, 20);
+            var letters: usize = 0;
+            for (foot - at(ratio, 18)..foot) |y| for (0..picture.width) |x| {
+                if (nameOf(&picture, x, y) == .white and x > 0 and nameOf(&picture, x - 1, y) == .red) letters += 1;
+            };
+            try testing.expect(letters > 20);
+            try testing.expectEqualStrings(problem, page.problem());
+            try testing.expectEqual(limit_before, page.timeout_ms);
+        }
+        try stand.expectJson("changes", "0");
+    }
+
+    // The smallest view that there is, with a reason that has no room.
+    try page.setViewport(1, 1, 1);
+    var picture = try takeFailure(page, .{ .locator = page.locator("body"), .reason = &@as([9000]u8, @splat('x')), .timeout_ms = limit });
+    try testing.expectEqual(.red, nameOf(&picture, 0, 0));
+    picture.deinit(testing.allocator);
+    try page.setViewport(400, 300, 1);
+
+    // A page that does not answer, and one that is not there any more.
+    try stand.show("", "setTimeout(() => { const end = performance.now() + 4000; while (performance.now() < end); }, 0)");
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    try page.setProblem("why");
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    if (loupe.failure.screenshot(page, .{ .locator = page.locator("#a"), .timeout_ms = 400 })) |bytes| testing.allocator.free(bytes) else |err| try testing.expectEqual(error.Timeout, err);
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 3_000);
+    try testing.expectEqualStrings("why", page.problem());
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.PageCrashed, page.call(arena_state.allocator(), "Page.crash", struct {}{}));
+    try page.setProblem("why");
+    try testing.expectError(error.PageCrashed, loupe.failure.screenshot(page, .{ .locator = page.locator("#a") }));
+    try testing.expectEqualStrings("why", page.problem());
+}
+
 test "keys, checkboxes and options" {
     var stand: Stand = undefined;
     try stand.init();

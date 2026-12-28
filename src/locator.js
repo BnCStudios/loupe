@@ -675,6 +675,15 @@
     return { ...answer, holds: request.is_part ? own.includes(expected) : own === expected, text: shorten(own, 200) };
   };
 
+  /// More of them would only cover the page.
+  const MAX_BOXES = 20;
+  const boxes = () => {
+    const all = whyInvalid(request.selector) ? [] : findAll(request.selector);
+    const meant = request.index == null ? all.slice(0, MAX_BOXES) : [all.at(request.index)].filter(Boolean);
+    const found = meant.map((element) => element.getBoundingClientRect()).map(({ left, top, width, height }) => [left, top, width, height]);
+    return { status: "ok", count: all.length, boxes: found, width: innerWidth };
+  };
+
   if (node) {
     if (!node.isConnected) return { status: "stale", reason: "it was removed from the page" };
     if (node.ownerDocument !== document) return { status: "stale", reason: "it belongs to another document" };
@@ -687,6 +696,8 @@
     }
     case "look":
       return look();
+    case "boxes":
+      return boxes();
     case "ready":
       return ready();
     case "start":

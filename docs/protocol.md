@@ -216,6 +216,7 @@ All of these take `page`, and `timeoutMs?` if not said otherwise.
 | `page.goto` | `url`, `waitUntil?`: `load` or `domcontentloaded` | `null` |
 | `page.evaluate` | `expression`, or `function` and `arg?` | `{value}` |
 | `page.screenshot` | | `{format: "png", data}` in Base64 |
+| `page.failureScreenshot` | `reason`, `locator?` | the same, see [below](#pictures-of-failures) |
 | `page.setViewport` | `width`, `height`, `deviceScaleFactor?` | `null` |
 | `page.url`, `page.title`, `page.content` | | `{url}`, `{title}`, `{content}` |
 | `page.waitForSelector` | `selector`, `state?`: `attached`, `detached`, `visible` or `hidden` | `null` |
@@ -287,6 +288,24 @@ They try again until they hold, or fail with `ExpectationFailed`. What waiting c
 | `expect.text` | `locator`, `expected`: `{"exact": ...}` or `{"contains": ...}` |
 | `expect.value` | `locator`, `expected`: a string |
 | `expect.url` | `url`: whole or a glob |
+
+## Pictures of failures
+
+After an action or an expectation has failed, a client may ask for a picture that shows it. loupe never takes one by itself.
+
+    > {"jsonrpc":"2.0","id":12,"method":"page.failureScreenshot","params":{"page":"p1","locator":{"css":"#save"},
+       "reason":"click locator(\"#save\"): it is disabled"}}
+    < {"jsonrpc":"2.0","id":12,"result":{"format":"png","data":"iVBORw0..."}}
+
+It shows what the page shows now, with a red frame around each element that matches the `locator`, or around the one that it
+picks, and a label with the `reason` at the first of them. At most 20 get a frame, and only the part of an element that is in the
+view. Without `locator`, or when there is nothing to frame, the label is in the top left corner. It has at most three
+lines, ends in `...` when the reason is longer, and has `?` for letters other than those of ASCII. Nothing is put into the page
+for that. A picture of more than 40 million pixels comes without frames and label.
+
+It waits for no element. `timeoutMs` is 5000 unless given, and is for all that the browser is asked. The drawing comes after
+that, and takes a part of a second for a picture of usual size. When it fails, such as with `PageCrashed` or `Timeout`, this says nothing about the
+failure before, which is the one to report. `EventsLost` and `RouteFailed` are told by the next request as well.
 
 ## Routing
 

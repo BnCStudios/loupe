@@ -11,6 +11,7 @@ const Value = std.json.Value;
 const browsers = @import("browser.zig");
 const connection = @import("connection.zig");
 const expect = @import("expect.zig");
+const failures = @import("failure.zig");
 const locators = @import("locator.zig");
 const network = @import("network.zig");
 const pages = @import("page.zig");
@@ -1035,6 +1036,27 @@ const methods = struct {
     pub fn @"page.screenshot"(d: *Daemon, arena: Allocator, p: OnPage) !struct { format: []const u8, data: []const u8 } {
         const page = try d.use(p.page, p.timeoutMs);
         const png = try page.screenshotPng();
+        defer page.gpa.free(png);
+        return .{ .format = "png", .data = try encodeBase64(arena, png) };
+    }
+
+    pub fn @"page.failureScreenshot"(d: *Daemon, arena: Allocator, p: struct { page: []const u8, reason: []const u8, locator: ?LocatorParams = null, timeoutMs: u32 = failures.TIMEOUT_MS }) !struct { format: []const u8, data: []const u8 } {
+        const entry = d.pages.find(p.page) catch null;
+        // Whoever has just got one error should not miss another one.
+        const unheard = if (entry) |own| own.unheard else null;
+        if (entry) |own| own.unheard = null;
+        defer if (entry) |own| if (unheard) |err| {
+            own.unheard = err;
+        };
+        const page = try d.use(p.page, p.timeoutMs);
+        const locator = if (p.locator) |own| try d.toLocator(page, own) else null;
+        const png = failures.screenshot(page, .{ .locator = locator, .reason = p.reason, .timeout_ms = p.timeoutMs }) catch |err| {
+            switch (err) {
+                error.EventsLost, error.RouteFailed => |e| entry.?.unheard = e,
+                else => {},
+            }
+            return err;
+        };
         defer page.gpa.free(png);
         return .{ .format = "png", .data = try encodeBase64(arena, png) };
     }

@@ -44,6 +44,19 @@ name or for a route. Nothing is ignored.
 Errors are a `LoupeError` with the `kind` and the `detail` of the [protocol](../../docs/protocol.md#errors). `TimeoutError` is for everything
 that waited in vain, and `ExpectationError` for `expect`.
 
+With `failureScreenshots: true` for `launch` or `connectOverCDP`, an error of a locator, of its shortcuts on a page or of
+`expect` has a `screenshot`: a PNG file as a `Buffer`, with a frame around the elements that were meant and a label with
+the reason. That takes up to about five seconds more. When there can be no picture, as after a crash, the error is just without it.
+
+```js
+const browser = await chromium.launch({ failureScreenshots: true });
+// ...
+await page.click("#save").catch((error) => {
+  if (error.screenshot) writeFileSync("failure.png", error.screenshot);
+  throw error;
+});
+```
+
 ## What is different from Playwright
 
 - The sandbox of Chromium stays on. `chromiumSandbox: false` turns it off, which is needed as root and in some containers.

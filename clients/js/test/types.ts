@@ -7,7 +7,7 @@ const same = <A, B>(_: Same<A, B>): void => {};
 
 export async function everything(): Promise<void> {
   const browser: Browser = await chromium.launch({ executablePath: "chrome", args: ["--lang=de"], timeout: 1, chromiumSandbox: false, headless: true, transport: "pipe" });
-  await chromium.launch({ loupePath: ["node", "mock.js"] });
+  await chromium.launch({ loupePath: ["node", "mock.js"], failureScreenshots: true });
   // @ts-expect-error
   await chromium.launch({ headless: false });
   await chromium.connectOverCDP("http://127.0.0.1:9222", { timeout: 5 });

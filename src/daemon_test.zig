@@ -317,6 +317,18 @@ test "locators find, act and say what is wrong" {
     _ = try session.ask("locator.click", .{ .page = "p1", .locator = save });
     _ = try session.ask("expect.text", .{ .page = "p1", .locator = .{ .testId = "out" }, .expected = .{ .contains = "false blue" } });
 
+    // Both of them get a frame, and nothing is asked of anyone before.
+    const shot = string(member(try session.ask("page.failureScreenshot", .{ .page = "p1", .locator = item, .reason = "two of them", .timeoutMs = 30_000 }), "data")).?;
+    const bytes = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(shot));
+    try std.base64.standard.Decoder.decode(bytes, shot);
+    const picture = (try loupe.png.Picture.read(arena, bytes)).?;
+    var count: usize = 0;
+    for (0..picture.width) |x| for (0..picture.height) |y| {
+        if (std.mem.eql(u8, &picture.at(x, y), &.{ 0xd0, 0, 0x3c })) count += 1;
+    };
+    try testing.expect(count > 1000);
+    _ = try session.expectKind("InvalidParams", "page.failureScreenshot", .{ .page = "p1" });
+
     try testing.expectEqual(2, member(try session.ask("locator.count", .{ .page = "p1", .locator = item }), "count").?.integer);
     for ([_]Pick{ .{ .first = true }, .{ .last = true }, .{ .nth = 1 } }, [_][]const u8{ "one", "two", "two" }) |pick, text| {
         const found = try session.ask("locator.textContent", .{ .page = "p1", .locator = .{ .css = "li", .first = pick.first, .last = pick.last, .nth = pick.nth } });

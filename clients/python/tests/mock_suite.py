@@ -15,7 +15,7 @@ from unittest import mock
 
 from both import run
 
-from loupe.async_api import Error, TimeoutError, async_playwright, expect
+from loupe.async_api import Error, ExpectationError, TimeoutError, async_playwright, expect
 
 MOCK = Path(__file__).resolve().parent / "mock_loupe.py"
 NONE = 2**32 - 1
@@ -428,6 +428,52 @@ class ErrorTest(MockTest):
             await expect(page.locator("a")).to_have_text("x")
         with self.assertRaisesRegex(Error, "strict mode violation"):
             await expect(page.locator("a")).to_have_text("x")
+
+    async def test_a_picture_of_a_failure(self):
+        fails = {"error": ["ElementNotFound", "nothing matches"]}
+        steps = {
+            "locator_click": [fails], "locator_waitFor": [fails], "locator_textContent": [fails] * 50, "page_evaluate": [fails],
+            "expect_visible": [{"error": ["ExpectationFailed", "it is not visible"]}, {"error": ["AmbiguousLocator", "two"]}], "expect_url": [{"error": ["ExpectationFailed", "it is at b"]}],
+        }  # fmt: skip
+        self.seen = 0
+        for is_on in (True, False):
+            async with async_playwright() as p:
+                options = {"failure_screenshots": True} if is_on else {}
+                browser = await p.chromium.launch(loupe_path=self.command(**steps), **options)
+                page = await browser.new_page(no_viewport=True)
+                css = {"css": "a"}
+                for call, kind, reason, locator in (
+                    (lambda: page.locator("a").click(), TimeoutError, "nothing matches", css),
+                    (lambda: page.wait_for_selector("a"), TimeoutError, "nothing matches", {**css, "first": True}),
+                    (lambda: expect(page.locator("a")).to_be_visible(), ExpectationError, "it is not visible", css),
+                    (lambda: expect(page.locator("a")).to_be_visible(), Error, "two", css),
+                    (lambda: expect(page.locator("a")).not_to_have_text("x", timeout=150), ExpectationError, "not to have text", css),
+                    (lambda: expect(page).to_have_url("a"), ExpectationError, "it is at b", None),
+                ):
+                    self.sent()
+                    with self.assertRaises(kind) as caught:
+                        await call()
+                    self.assertEqual(caught.exception.screenshot, b"\x89PNG" if is_on else None)
+                    # Not one for each time that it was tried.
+                    asked = [params for method, params in self.sent() if method == "page.failureScreenshot"]
+                    self.assertEqual(len(asked), 1 if is_on else 0)
+                    for params in asked:
+                        self.assertEqual((params["page"], params.get("locator")), ("p1", locator))
+                        self.assertIn(reason, params["reason"])
+                with self.assertRaises(Error) as caught:
+                    await page.evaluate("1")
+                self.assertIsNone(caught.exception.screenshot)
+
+    async def test_a_picture_that_cannot_be_had_hides_no_error(self):
+        steps = {"locator_click": [{"error": ["WrongElement", "why"]}] * 2, "page_failureScreenshot": [{"error": ["PageCrashed", ""]}, {"exit": 3}]}
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(loupe_path=self.command(**steps), failure_screenshots=True)
+            page = await browser.new_page(no_viewport=True)
+            for _ in range(2):
+                with self.assertRaisesRegex(Error, "why") as caught:
+                    await page.locator("a").click()
+                self.assertEqual((caught.exception.kind, caught.exception.screenshot), ("WrongElement", None))
+            self.assertEqual(browser._connection.process.wait(10), 3)
 
     async def test_an_error_without_an_id_is_about_the_oldest_request(self):
         page = await self.start(page_title=[{"null_id": ["ParseError", "nested too deep"]}])

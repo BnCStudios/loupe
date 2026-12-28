@@ -36,7 +36,7 @@ without closing it.
 
 | | |
 |---|---|
-| `p.chromium` | `launch(executable_path, args, headless, chromium_sandbox, timeout, loupe_path)`, `connect_over_cdp(endpoint_url, timeout, loupe_path)` |
+| `p.chromium` | `launch(executable_path, args, headless, chromium_sandbox, timeout, loupe_path, failure_screenshots)`, `connect_over_cdp(endpoint_url, timeout, loupe_path, failure_screenshots)` |
 | `Browser` | `new_context(storage_state, viewport, no_viewport, base_url)`, `new_page(...)`, `contexts`, `close` |
 | `BrowserContext` | `new_page`, `pages`, `browser`, `cookies`, `add_cookies`, `clear_cookies`, `storage_state(path)`, `set_default_timeout`, `close` |
 | `Page` | `goto`, `url`, `title`, `content`, `evaluate`, `wait_for_function`, `wait_for_selector`, `wait_for_url`, `screenshot(path, timeout)`, `set_viewport_size`, `route`, `unroute`, `context`, `set_default_timeout`, `is_closed`, `close` |
@@ -58,7 +58,21 @@ Nothing is ignored.
 
 `Error` has `message`, `kind` and `detail`. The kinds are those of [`docs/protocol.md`](../../docs/protocol.md), and a few
 of the client, which its docstring lists. `TimeoutError` is an `Error` for what did not happen in time. An expectation that
-fails is an `AssertionError`. When several elements match, the message has "strict mode violation" and lists them.
+fails is an `ExpectationError`, which is an `AssertionError`. When several elements match, the message has "strict mode
+violation" and lists them.
+
+With `failure_screenshots=True` for `launch` or `connect_over_cdp`, an error of a locator, of its shortcuts on a page or of
+`expect` has a `screenshot`: the bytes of a PNG file, with a frame around the elements that were meant and a label with the
+reason. That takes up to about five seconds more. When there can be no picture, as after a crash, it is None.
+
+```python
+try:
+    page.click("#save")
+except Error as error:
+    if error.screenshot:
+        Path("failure.png").write_bytes(error.screenshot)
+    raise
+```
 
 ## Differences from Playwright
 

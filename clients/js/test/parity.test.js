@@ -83,6 +83,23 @@ function group(name, define) {
 }
 
 describe("with a browser", { concurrency: 3 }, () => {
+  test("an error comes with a picture", { skip, timeout: 60_000 }, async () => {
+    const browser = await chromium.launch({ ...launchOptions, failureScreenshots: true });
+    try {
+      const page = await browser.newPage({ baseURL: base, viewport: { width: 600, height: 500 } });
+      await page.goto("/");
+      const plain = await page.screenshot();
+      const error = await page.locator("#late").click({ timeout: 200 }).catch((own) => own);
+      assert.equal(error.kind, "ElementNotClickable");
+      // The same size, and not the same picture.
+      assert.deepEqual(error.screenshot.subarray(0, 24), plain.subarray(0, 24));
+      assert.notDeepEqual(error.screenshot, plain);
+      await assert.rejects(page.evaluate("missing"), (own) => own.screenshot === undefined);
+    } finally {
+      await browser.close();
+    }
+  });
+
   group("pages", (check) => {
     check("goto, url, title and content", async (page) => {
       assert.equal(page.url(), `${base}/`);

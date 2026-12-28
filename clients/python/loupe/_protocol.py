@@ -38,10 +38,18 @@ class Error(Exception):
         self.message = message
         self.kind = kind
         self.detail = detail or message
+        #: A PNG file, if the launch asked for `failure_screenshots` and one could be taken.
+        self.screenshot: Optional[bytes] = None
 
 
 class TimeoutError(Error):
     """Something did not happen in time."""
+
+
+class ExpectationError(AssertionError):
+    """An expectation that fails, with a `screenshot` as an `Error` has it."""
+
+    screenshot: Optional[bytes] = None
 
 
 _TIMEOUTS = ("Timeout", "ElementNotFound", "ElementNotClickable", "ElementNotReady")

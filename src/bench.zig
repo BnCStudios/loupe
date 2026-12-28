@@ -12,6 +12,7 @@ const browsers = @import("browser.zig");
 const Browser = browsers.Browser;
 const connection = @import("connection.zig");
 const Page = @import("page.zig").Page;
+const Picture = @import("png.zig").Picture;
 const probe = @import("probe.zig");
 const process_tree = @import("process_tree.zig");
 const static_server = @import("static_server.zig");
@@ -253,105 +254,21 @@ fn runScreenshot(attempt: *Attempt) !void {
     const png = try attempt.page.screenshotPng();
     attempt.stop();
     defer attempt.gpa.free(png);
-    const picture = try readPng(attempt.gpa, png, 800, 600) orelse {
-        attempt.detail = "the picture is not a complete PNG file";
-        return error.WrongValue;
-    };
-    if (picture.width != 800 or picture.height != 600) {
-        attempt.detail = try std.fmt.allocPrint(attempt.arena, "the picture has {d} x {d} pixels instead of 800 x 600", .{ picture.width, picture.height });
+    attempt.detail = "the picture is not a complete PNG file";
+    const size = Picture.readSize(png) orelse return error.WrongValue;
+    if (size.width != 800 or size.height != 600) {
+        attempt.detail = try std.fmt.allocPrint(attempt.arena, "the picture has {d} x {d} pixels instead of 800 x 600", .{ size.width, size.height });
         return error.WrongValue;
     }
+    // All of it, so that a browser gets no time for one that it did not finish.
+    var picture = try Picture.read(attempt.gpa, png) orelse return error.WrongValue;
+    defer picture.deinit(attempt.gpa);
+    const pixel = picture.pixels[0..3];
     // Browsers may round colors a little on the way.
-    for (picture.pixel, [3]u8{ 0x0a, 0x6c, 0xf0 }) |found, expected| if (@max(found, expected) - @min(found, expected) > 4) {
-        attempt.detail = try std.fmt.allocPrint(attempt.arena, "the first pixel is {x} instead of 0a6cf0", .{&picture.pixel});
+    for (pixel, [3]u8{ 0x0a, 0x6c, 0xf0 }) |found, expected| if (@max(found, expected) - @min(found, expected) > 4) {
+        attempt.detail = try std.fmt.allocPrint(attempt.arena, "the first pixel is {x} instead of 0a6cf0", .{pixel});
         return error.WrongValue;
     };
-}
-
-const Picture = struct {
-    width: u32,
-    height: u32,
-    /// The first one, which is not read when the size is another one than wanted.
-    pixel: [3]u8 = @splat(0),
-};
-
-/// Reads all of a picture with 8 bits for each color, so that a browser gets no time
-/// for one that it did not finish. Null for a file with anything wrong in it. No more
-/// is unpacked than a picture of the wanted size has, whatever the file says.
-fn readPng(gpa: Allocator, png: []const u8, width: u32, height: u32) Allocator.Error!?Picture {
-    const signature = "\x89PNG\r\n\x1a\n";
-    if (!std.mem.startsWith(u8, png, signature)) return null;
-    var rest = png[signature.len..];
-    const header = nextChunk(&rest) orelse return null;
-    if (!std.mem.eql(u8, &header.kind, "IHDR") or header.data.len != 13) return null;
-    // One value for each of red, green and blue, and maybe one more for alpha.
-    const channels: usize = switch (header.data[9]) {
-        2 => 3,
-        6 => 4,
-        else => return null,
-    };
-    // The only ways to pack and to filter that there are, and not interlaced.
-    if (header.data[8] != 8 or !std.mem.eql(u8, header.data[10..13], &.{ 0, 0, 0 })) return null;
-    var picture: Picture = .{ .width = std.mem.readInt(u32, header.data[0..4], .big), .height = std.mem.readInt(u32, header.data[4..8], .big) };
-
-    // The data may be cut into chunks anywhere, but with nothing else in between.
-    var packed_rows: std.ArrayList(u8) = .empty;
-    defer packed_rows.deinit(gpa);
-    var place: enum { before, within, after } = .before;
-    while (true) {
-        const chunk = nextChunk(&rest) orelse return null;
-        if (std.mem.eql(u8, &chunk.kind, "IDAT")) {
-            if (place == .after) return null;
-            place = .within;
-            try packed_rows.appendSlice(gpa, chunk.data);
-            continue;
-        }
-        if (place == .within) place = .after;
-        if (std.mem.eql(u8, &chunk.kind, "IEND")) {
-            if (place != .after or chunk.data.len > 0 or rest.len > 0) return null;
-            break;
-        }
-        // A small first letter says that a picture can be read without knowing the chunk.
-        const is_palette = std.mem.eql(u8, &chunk.kind, "PLTE") and place == .before;
-        if (std.ascii.isUpper(chunk.kind[0]) and !is_palette) return null;
-    }
-    if (picture.width != width or picture.height != height) return picture;
-
-    // What comes after the rows is their checksum.
-    if (packed_rows.items.len < 6 or std.mem.readInt(u16, packed_rows.items[0..2], .big) % 31 != 0) return null;
-    const row = try gpa.alloc(u8, 1 + channels * width);
-    defer gpa.free(row);
-    var input: Io.Reader = .fixed(packed_rows.items);
-    var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var inflate: std.compress.flate.Decompress = .init(&input, .zlib, &window);
-    var sum: std.hash.Adler32 = .{};
-    for (0..height) |index| {
-        inflate.reader.readSliceAll(row) catch return null;
-        // The first byte says how the row is filtered, in one of five ways. None of them
-        // changes the first pixel.
-        if (row[0] > 4) return null;
-        if (index == 0) picture.pixel = row[1..4].*;
-        sum.update(row);
-    }
-    if (inflate.reader.takeByte()) |_| return null else |err| if (err != error.EndOfStream) return null;
-    if (input.bufferedLen() > 0 or sum.adler != std.mem.readInt(u32, packed_rows.items[packed_rows.items.len - 4 ..][0..4], .big)) return null;
-    return picture;
-}
-
-const Chunk = struct { kind: [4]u8, data: []const u8 };
-
-/// Takes a chunk off `rest`, or gives null if it is not whole.
-fn nextChunk(rest: *[]const u8) ?Chunk {
-    const text = rest.*;
-    if (text.len < 12) return null;
-    const len = std.mem.readInt(u32, text[0..4], .big);
-    if (len > text.len - 12) return null;
-    // The checksum is about the name and the data.
-    if (std.hash.Crc32.hash(text[4..][0 .. 4 + len]) != std.mem.readInt(u32, text[8 + len ..][0..4], .big)) return null;
-    const kind = text[4..8].*;
-    for (kind) |letter| if (!std.ascii.isAlphabetic(letter)) return null;
-    rest.* = text[12 + len ..];
-    return .{ .kind = kind, .data = text[8..][0..len] };
 }
 
 /// Where a browser comes from.
@@ -1016,105 +933,6 @@ test "browsers are named in three ways" {
         &.{ "--browser", "a=/b", "--transport", "tcp" },
         &.{ "--browser", "a=/b", "--fast" },
     }) |args| try testing.expectEqual(null, try parseArgs(arena, args, &problem));
-}
-
-/// Writes pictures, right ones and others. Their data is stored without compression.
-const Painter = struct {
-    arena: Allocator,
-
-    fn chunk(self: Painter, kind: *const [4]u8, data: []const u8) ![]const u8 {
-        var len: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len, @intCast(data.len), .big);
-        const named = try std.mem.concat(self.arena, u8, &.{ kind, data });
-        var sum: [4]u8 = undefined;
-        std.mem.writeInt(u32, &sum, std.hash.Crc32.hash(named), .big);
-        return std.mem.concat(self.arena, u8, &.{ &len, named, &sum });
-    }
-
-    fn head(self: Painter, width: u32, height: u32, rest: [5]u8) ![]const u8 {
-        var data: [13]u8 = undefined;
-        std.mem.writeInt(u32, data[0..4], width, .big);
-        std.mem.writeInt(u32, data[4..8], height, .big);
-        data[8..].* = rest;
-        return self.chunk("IHDR", &data);
-    }
-
-    /// `pixels` in one block, with their checksum.
-    fn pack(self: Painter, pixels: []const u8) ![]const u8 {
-        var sizes: [4]u8 = undefined;
-        std.mem.writeInt(u16, sizes[0..2], @intCast(pixels.len), .little);
-        std.mem.writeInt(u16, sizes[2..4], ~@as(u16, @intCast(pixels.len)), .little);
-        var sum: [4]u8 = undefined;
-        std.mem.writeInt(u32, &sum, std.hash.Adler32.hash(pixels), .big);
-        return std.mem.concat(self.arena, u8, &.{ "\x78\x01\x01", &sizes, pixels, &sum });
-    }
-
-    fn file(self: Painter, chunks: []const []const u8) ![]const u8 {
-        return std.mem.concat(self.arena, u8, &.{ "\x89PNG\r\n\x1a\n", try std.mem.concat(self.arena, u8, chunks) });
-    }
-};
-
-test "a picture is only read when all of it is there" {
-    const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const painter: Painter = .{ .arena = arena };
-    const plain = [5]u8{ 8, 2, 0, 0, 0 };
-    const head = try painter.head(1, 2, plain);
-    const pixels = "\x02\x0a\x6c\xf0" ++ "\x04\x01\x02\x03";
-    const data = try painter.pack(pixels);
-    const all = try painter.chunk("IDAT", data);
-    const end = try painter.chunk("IEND", "");
-    const text = try painter.chunk("tEXt", "ab");
-    const expected: Picture = .{ .width = 1, .height = 2, .pixel = "\x0a\x6c\xf0".* };
-
-    const good = try painter.file(&.{ head, text, try painter.chunk("PLTE", "abc"), all, text, end });
-    try testing.expectEqualDeep(expected, (try readPng(gpa, good, 1, 2)).?);
-    const cut = try painter.file(&.{ head, try painter.chunk("IDAT", data[0..1]), try painter.chunk("IDAT", ""), try painter.chunk("IDAT", data[1..9]), try painter.chunk("IDAT", data[9..]), end });
-    try testing.expectEqualDeep(expected, (try readPng(gpa, cut, 1, 2)).?);
-    const clear = try painter.file(&.{ try painter.head(1, 1, .{ 8, 6, 0, 0, 0 }), try painter.chunk("IDAT", try painter.pack("\x00\x0a\x6c\xf0\xff")), end });
-    try testing.expectEqualDeep(Picture{ .width = 1, .height = 1, .pixel = expected.pixel }, (try readPng(gpa, clear, 1, 1)).?);
-    // Nothing is unpacked for another size, however large the file says that it is.
-    const large = try painter.file(&.{ try painter.head(std.math.maxInt(u32), std.math.maxInt(u32), plain), all, end });
-    try testing.expectEqual(std.math.maxInt(u32), (try readPng(gpa, large, 1, 2)).?.width);
-
-    // Every byte counts, and so does every one that is missing.
-    for (0..good.len) |len| {
-        errdefer std.debug.print("the first {d} bytes\n", .{len});
-        try testing.expectEqual(null, try readPng(gpa, good[0..len], 1, 2));
-        const changed = try arena.dupe(u8, good);
-        changed[len] ^= 1;
-        try testing.expectEqual(null, try readPng(gpa, changed, 1, 2));
-    }
-    const wrong_sum = try arena.dupe(u8, data);
-    wrong_sum[wrong_sum.len - 1] ^= 1;
-    for ([_][]const []const u8{
-        &.{ head, all, end, text },
-        &.{ head, all },
-        &.{ head, end },
-        &.{ all, head, end },
-        &.{ head, head, all, end },
-        &.{ head, try painter.chunk("IDAT", data[0..9]), text, try painter.chunk("IDAT", data[9..]), end },
-        &.{ head, all, try painter.chunk("PLTE", "abc"), end },
-        &.{ head, try painter.chunk("ABCD", ""), all, end },
-        &.{ head, all, try painter.chunk("IEND", "a") },
-        &.{ try painter.head(1, 2, .{ 16, 2, 0, 0, 0 }), all, end },
-        &.{ try painter.head(1, 2, .{ 8, 3, 0, 0, 0 }), all, end },
-        &.{ try painter.head(1, 2, .{ 8, 2, 0, 0, 1 }), all, end },
-        // Too few rows, too many, half of one, and a filter that there is not.
-        &.{ head, try painter.chunk("IDAT", try painter.pack(pixels[0..4])), end },
-        &.{ head, try painter.chunk("IDAT", try painter.pack(pixels ++ pixels[0..4])), end },
-        &.{ head, try painter.chunk("IDAT", try painter.pack(pixels[0..6])), end },
-        &.{ head, try painter.chunk("IDAT", try painter.pack("\x02abc\x05abc")), end },
-        &.{ head, try painter.chunk("IDAT", data[0..1]), end },
-        &.{ head, try painter.chunk("IDAT", data[0 .. data.len - 1]), end },
-        &.{ head, try painter.chunk("IDAT", wrong_sum), end },
-        &.{ head, all, try painter.chunk("IDAT", "more"), end },
-    }, 0..) |chunks, index| {
-        errdefer std.debug.print("number {d}\n", .{index});
-        try testing.expectEqual(null, try readPng(gpa, try painter.file(chunks), 1, 2));
-    }
 }
 
 test "the table says what was not measured" {

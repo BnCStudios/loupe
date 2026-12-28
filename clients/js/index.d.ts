@@ -20,10 +20,13 @@ export interface LaunchOptions extends TimeoutOptions {
   transport?: "websocket" | "pipe";
   /** The loupe program, or an array of a program and its first arguments. Otherwise `LOUPE_BIN`, or `loupe` in `PATH`. */
   loupePath?: string | readonly string[];
+  /** Whether errors of locators and of `expect` get a `screenshot`. */
+  failureScreenshots?: boolean;
 }
 
 export interface ConnectOptions extends TimeoutOptions {
   loupePath?: string | readonly string[];
+  failureScreenshots?: boolean;
 }
 
 export interface ViewportSize {
@@ -232,6 +235,8 @@ export class LoupeError extends Error {
   readonly kind: string;
   /** The words of loupe. They may change. */
   readonly detail: string;
+  /** A PNG file with a frame around the elements that were meant and the reason, after `failureScreenshots`. Not there if it could not be taken. */
+  readonly screenshot?: Bytes;
 }
 export class TimeoutError extends LoupeError {}
 export class ExpectationError extends LoupeError {}
