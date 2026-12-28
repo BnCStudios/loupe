@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -22,16 +23,46 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
     async def start(self, **steps):
         from loupe.async_api import async_playwright
 
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log = os.path.join(folder.name, "log")
         playwright = await async_playwright().start()
         self.addAsyncCleanup(playwright.stop)
         script = json.dumps({name.replace("_", ".", 1): own for name, own in steps.items()})
-        self.browser = await playwright.chromium.launch(loupe_path=[sys.executable, MOCK, os.devnull, script])
+        self.browser = await playwright.chromium.launch(loupe_path=[sys.executable, MOCK, self.log, script])
         return await self.browser.new_page()
 
     async def test_many_calls_at_once(self):
         page = await self.start(page_title=[{"result": {"title": str(n)}} for n in range(300)])
         titles = await asyncio.gather(*(page.title() for _ in range(300)))
         self.assertEqual(titles, [str(n) for n in range(300)])
+
+    async def test_a_decision_does_not_wait_behind_many_requests(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+
+        async def handler(route):
+            await asyncio.sleep(0.5)  # Until all the others have been asked for.
+            await route.fulfill(body="x")
+
+        await page.route("**", handler)
+        results = await asyncio.gather(page.goto("http://x.test/"), *(page.title() for _ in range(150)))
+        self.assertEqual(results, [None] + ["the title"] * 150)
+        with open(self.log, encoding="utf-8") as file:
+            methods = [json.loads(line)["method"] for line in file]
+        before = methods[methods.index("page.goto") : methods.index("route.decide")]
+        self.assertEqual(len(before), 64)
+        self.assertEqual(methods.count("page.title"), 150)
+
+    async def test_what_is_held_back_fails_when_the_browser_is_closed(self):
+        page = await self.start(page_title=[{"sleep": 2}])
+        calls = asyncio.gather(*(page.title() for _ in range(150)), return_exceptions=True)
+        await asyncio.sleep(0.1)
+        await asyncio.wait_for(self.browser.close(), 10)
+        results = await asyncio.wait_for(calls, 1)
+        self.assertEqual(results[:32], ["the title"] * 32)
+        self.assertEqual([getattr(own, "kind", own) for own in results[32:]], ["ConnectionClosed"] * 118)
+        self.assertRegex(str(results[-1]), "page.title: the browser has been closed")
+        self.assertEqual(self.browser._connection.process.poll(), 0)
 
     async def test_a_call_that_is_canceled_harms_no_other(self):
         page = await self.start(page_title=[{"sleep": 0.5, "result": {"title": "late"}}, {}])

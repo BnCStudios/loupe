@@ -67,12 +67,14 @@ fails is an `AssertionError`. When several elements match, the message has "stri
   `wait_for_selector` returns a locator for the first match, or None for `hidden` and `detached`.
 - `page.url` is where the page was when the last call returned. A page that moves by itself is noticed by the next call,
   so use `wait_for_url` and not a loop around `page.url`.
-- `wait_for_url` does not wait until the page is loaded, and `click` does not wait for a page that it opens.
+- `click` does not wait for a page that it opens. `wait_for_url` does, until it is loaded.
 - `evaluate` gives what JSON has. `undefined`, `NaN` and the infinities become None. There are no handles.
   `arg` only goes with a function.
 - Locators do not go into each other, and a locator that is one element already has no `nth`.
-- The browser of `connect_over_cdp` has one context, without the pages that were open before.
-- `storage_state` has the `localStorage` of the origins that pages of the context show at that moment.
+- The browser of `connect_over_cdp` has one context, without the pages that were open before. Its new pages keep the
+  size of the window.
+- `storage_state` has the `localStorage` of the origins where a call left a page of the context, and of those that the
+  context was made with. An origin that a page only passed through is not in it.
 - A request of `fetch` has the `resource_type` `xhr`, as Chromium says so.
 - Use one `sync_playwright` from one thread. Route handlers run in it while some call waits.
 
@@ -97,5 +99,5 @@ run in both flavours. In `clients/python`:
     python -m unittest discover -s tests -p "test_mock.py"
     LOUPE_BIN=../../zig-out/bin/loupe python -m unittest discover -s tests -p "test_browser.py"
 
-On Windows the program is `loupe.exe`. `CHROME` names the Chromium. Set `LOUPE_NO_SANDBOX=1` where its sandbox cannot work. Without `LOUPE_BIN` the second ones are
-skipped.
+On Windows the program is `loupe.exe`. `CHROME` names the Chromium. Set `LOUPE_NO_SANDBOX=1` where its sandbox cannot
+work. Without `LOUPE_BIN` the second ones are skipped.

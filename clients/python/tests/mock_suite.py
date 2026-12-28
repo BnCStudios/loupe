@@ -102,6 +102,8 @@ class ProtocolTest(MockTest):
             browser = await p.chromium.connect_over_cdp("http://127.0.0.1:9222", timeout=0, loupe_path=self.command())
             self.assertEqual(len(browser.contexts), 1)
             await browser.contexts[0].clear_cookies()
+            await browser.contexts[0].new_page()  # Of the size that its user likes.
+        self.assertEqual([own["method"] for own in self.requests()[4:6]], ["context.newPage", "browser.close"])
         self.assertEqual(
             [own["params"] for own in self.requests()[1:4]],
             [{"endpoint": "http://127.0.0.1:9222", "timeoutMs": NONE}, {"browser": "b1"}, {"context": "c0"}],
@@ -143,9 +145,19 @@ class ProtocolTest(MockTest):
         await self.check(context.add_cookies([{**cookie, "sameSite": None}]), "context.addCookies", cookies=[cookie])
         await self.check(context.clear_cookies(), "context.clearCookies")
         path = self.folder / "new" / "state.json"
-        state = await self.check(context.storage_state(path=path), "context.storageState")
+        state = await self.check(context.storage_state(path=path), "context.storageState", origins=[])
         self.assertEqual(state, {"cookies": [{"name": "a", "value": "b"}], "origins": [{"origin": "http://x.test", "localStorage": []}]})
         self.assertEqual(json.loads(path.read_text("utf-8")), state)
+
+    async def test_storage_of_all_origins_that_were_seen(self):
+        await self.start()
+        async with await self.browser.new_context(storage_state={"origins": [{"origin": "http://old.test"}]}) as context:
+            page = await context.new_page()
+            for url in ("http://x.test/a", "https://y.test:8443?b", "http://x.test/c", "about:blank"):
+                await page.goto(url)
+            await page.close()
+            self.sent()
+            await self.check(context.storage_state(), "context.storageState", origins=["http://old.test", "http://x.test", "https://y.test:8443"])
 
     async def test_pages(self):
         page = await self.start()
@@ -163,7 +175,6 @@ class ProtocolTest(MockTest):
         self.assertEqual(await self.check(page.screenshot(path=path, timeout=9), "page.screenshot", timeoutMs=9), b"\x89PNG")
         self.assertEqual(path.read_bytes(), b"\x89PNG")
         await self.check(page.set_viewport_size({"width": 1, "height": 2}), "page.setViewport", width=1, height=2)
-        await self.check(page.wait_for_url("**/a", timeout=5), "page.waitForURL", url="**/a", timeoutMs=5)
         first = {"css": "li", "first": True}
         self.assertEqual(repr(await self.check(page.wait_for_selector("li"), "locator.waitFor", locator=first, state="visible")), "<Locator locator('li').first>")
         self.assertIsNone(await self.check(page.wait_for_selector("li", state="hidden", timeout=5), "locator.waitFor", locator=first, state="hidden", timeoutMs=5))
@@ -173,6 +184,21 @@ class ProtocolTest(MockTest):
         self.assertEqual(self.sent(), [])
         with self.assertRaisesRegex(Error, "closed"):
             await page.title()
+
+    async def test_waiting_for_an_address_and_its_page(self):
+        page = await self.start(page_waitForURL=[{"sleep": 0.2}] * 2, page_waitForFunction=[{}] * 3 + [{"error": ["Timeout", ""]}])
+        for url, options, ready in (
+            ("**/a", {}, "document.readyState === 'complete'"),
+            ("**/a", {"wait_until": "domcontentloaded"}, "document.readyState !== 'loading'"),
+            (re.compile("blank"), {"wait_until": "load"}, "document.readyState === 'complete'"),
+        ):
+            await page.wait_for_url(url, timeout=5000, **options)
+            *first, (method, params) = self.sent()
+            self.assertEqual(first, [("page.waitForURL", {"page": "p1", "url": url, "timeoutMs": 5000})] if isinstance(url, str) else [])
+            self.assertEqual((method, params["expression"]), ("page.waitForFunction", ready))
+            self.assertTrue(0 < params["timeoutMs"] <= (4801 if first else 5000), params)
+        with self.assertRaisesRegex(TimeoutError, "page.wait_for_url: about:blank was not loaded in time"):
+            await page.wait_for_url("**/a")
 
     async def test_limits(self):
         page = await self.start()
@@ -302,7 +328,8 @@ class ProtocolTest(MockTest):
             lambda: page.screenshot(full_page=True),
             lambda: page.screenshot(clip={}),
             lambda: page.wait_for_function("x", polling=5),
-            lambda: page.wait_for_url("x", wait_until="load"),
+            lambda: page.wait_for_url("x", wait_until="networkidle"),
+            lambda: page.wait_for_url("x", wait_until="commit"),
             lambda: page.route(re.compile("x"), print),
             lambda: page.route(lambda url: True, print),
             lambda: page.route("x", print, times=1),
@@ -664,6 +691,6 @@ class RouteTest(MockTest):
         await page.route("**/e", print)
         await expect(page).not_to_have_url("/zzz")
         self.assertEqual(
-            [params.get("url") or params["pattern"] for _, params in self.sent()],
+            [params.get("url") or params["pattern"] for _, params in self.sent("page.waitForFunction")],
             ["http://x.test/app/a?b", "http://x.test/c", "http://x.test/app/d/*", "http://x.test/api/**", "**/e"],
         )

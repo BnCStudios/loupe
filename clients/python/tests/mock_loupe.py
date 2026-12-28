@@ -273,6 +273,7 @@ def ask(page, own, failed):
     name = "r%d" % state["routes"]
     known = {"page": page, "request": name, "pattern": "**", "url": "http://x.test/", "method": "GET", "resourceType": "Fetch", "headers": [], "postData": None, "postDataBase64": None}
     send({"method": "route.request", "params": {**known, **own}})
+    known.update(own)
     timer = threading.Timer(5, lambda: os._exit(99))  # A client that waits for itself should not do so forever.
     timer.daemon = True
     timer.start()
@@ -280,6 +281,8 @@ def ask(page, own, failed):
         request = read()
         if request["method"] != "route.decide":
             deferred.append(request)
+            if len(deferred) > 256:
+                failed = "TooManyRequests"
         elif request["params"]["request"] != name:
             fail(request["id"], -32000, "UnknownRouteRequest", request["params"]["request"])
         else:
@@ -287,7 +290,7 @@ def ask(page, own, failed):
             send({"id": request["id"], "result": None})
             return
     timer.cancel()
-    send({"method": "route.failed", "params": {"page": page, "request": name, "url": {**known, **own}["url"], "kind": failed}})
+    send({"method": "route.failed", "params": {"page": page, "request": name, "url": known["url"], "kind": failed}})
 
 
 def answer(request):

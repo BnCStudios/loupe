@@ -92,6 +92,7 @@ class BrowserTest(unittest.TestCase):
         other = await self.playwright.chromium.connect_over_cdp(f"ws://127.0.0.1:{port}{path}", timeout=5000)
         self.assertEqual(len(other.contexts), 1)
         its = await other.contexts[0].new_page()
+        self.assertNotEqual(await its.evaluate("[innerWidth, innerHeight]"), [1280, 720])
         await its.goto(self.base)
         self.assertEqual(await its.title(), "Fixture")
         await other.close()
@@ -125,6 +126,20 @@ class BrowserTest(unittest.TestCase):
         with self.assertRaises(Error) as caught:
             await page.goto("http://127.0.0.1:1/")
         self.assertEqual(caught.exception.kind, "PageUnreachable")
+
+    async def test_waiting_for_an_address_and_its_page(self):
+        page = await self.start()
+        for url in ("/slow", re.compile("/slow$")):
+            await page.goto("/")
+            await page.evaluate("() => { setTimeout(() => { location.href = '/slow' }, 50) }")
+            await page.wait_for_url(url)
+            self.assertEqual((page.url, await page.evaluate("document.readyState")), (self.base + "/slow", "complete"))
+        await page.goto("/")
+        await page.evaluate("() => { setTimeout(() => { location.href = '/endless' }, 50) }")
+        await page.wait_for_url("/endless", wait_until="domcontentloaded")
+        self.assertEqual(await page.evaluate("document.readyState"), "interactive")
+        with self.assertRaisesRegex(TimeoutError, "/endless was not loaded in time"):
+            await page.wait_for_url("/endless", timeout=300)
 
     async def test_scripts(self):
         page = await self.start()
@@ -389,6 +404,11 @@ class BrowserTest(unittest.TestCase):
                 await its.goto(self.base)
                 self.assertEqual(await its.evaluate("[document.cookie, localStorage.getItem('k')]"), ["a=1", "\u00fc"])
                 self.assertEqual({own["name"]: own for own in await other.cookies()}, cookies)
+        # Also of origins that no page shows any more, or none has shown yet.
+        await page.goto("about:blank")
+        self.assertEqual((await context.storage_state())["origins"], state["origins"])
+        async with await self.browser.new_context(storage_state=state) as other:
+            self.assertEqual((await other.storage_state())["origins"], state["origins"])
         await context.clear_cookies()
         self.assertEqual(await context.cookies(), [])
         with self.assertRaises(Error) as caught:

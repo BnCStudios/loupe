@@ -13,14 +13,17 @@ import queue
 import subprocess
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Set, Tuple
 
 from . import _protocol as protocol
 from ._protocol import Error
 
 _TAIL_BYTES = 4096
+#: Fewer than the daemon reads ahead or sets aside, so that the decision about a route never waits behind other requests.
+_MAX_IN_FLIGHT = 64
 
 #: The route whose handler runs. It has `connection` and `is_decided`.
 handled_route: "ContextVar[Any]" = ContextVar("loupe_handled_route", default=None)
@@ -34,6 +37,9 @@ class Connection:
         self._on_route = on_route
         self._last_id = 0
         self._waiting: Dict[int, Tuple[str, Any, Optional[Callable[[Any, Optional[Error]], None]]]] = {}
+        #: Requests that have not been sent yet, because too many others wait for their answer.
+        self._held: Deque[Tuple[int, bytes]] = deque()
+        self._in_flight = 0
         self.routes: Dict[Tuple[str, str], List[Callable[..., Any]]] = {}
         #: By page: what went wrong outside of any request, until a call tells it.
         self.failures: List[Tuple[str, BaseException]] = []
@@ -122,9 +128,8 @@ class Connection:
 
     def send(self, method: str, params: Mapping[str, Any], on_reply: Optional[Callable[[Any, Optional[Error]], None]] = None) -> Any:
         """Gives something for `wait`, whose result is `(result, error)`."""
-        route = handled_route.get()
-        if route is not None and route.connection is self and not route.is_decided and method != "route.decide":
-            protocol.raise_undecided()
+        if method != "route.decide":
+            self._check_decided()
         if self.is_closing:
             raise Error(f"{method}: the browser has been closed", "ConnectionClosed")
         if self.error is not None:
@@ -133,11 +138,35 @@ class Connection:
         data = protocol.encode(self._last_id, method, params)
         reply = self._new_reply()
         self._waiting[self._last_id] = (method, reply, on_reply)
-        self._outbox.put(data)
+        if method == "route.decide":
+            self._outbox.put(data)
+        else:
+            self._held.append((self._last_id, data))
+            self._flush()
         return reply
 
-    def end(self) -> None:
-        """Nothing is sent any more. What was sent before is still done, for at most ten seconds."""
+    def _check_decided(self) -> None:
+        route = handled_route.get()
+        if route is not None and route.connection is self and not route.is_decided:
+            protocol.raise_undecided()
+
+    def _flush(self) -> None:
+        while self._held and self._in_flight < _MAX_IN_FLIGHT:
+            self._in_flight += 1
+            self._outbox.put(self._held.popleft()[1])
+
+    def end(self, browser: str) -> None:
+        """Closes the browser and ends the daemon. What was sent before is still done, for at most ten seconds."""
+        if not self.is_closing and self.error is None:
+            self._check_decided()
+            held, self._held = self._held, deque()
+            for id, _ in held:
+                method = self._waiting[id][0]
+                self._answer(id, None, Error(f"{method}: the browser has been closed before this was sent", "ConnectionClosed"))
+            self._in_flight = 0  # There is room for the last two.
+            if browser:
+                self.send("browser.close", {"browser": browser})
+            self.send("shutdown", {})
         self.is_closing = True
         self._outbox.put(None)
 
@@ -146,6 +175,7 @@ class Connection:
             tail = self._tail.decode("utf-8", "replace").strip()
             text = self._nonsense or f"the loupe daemon has ended, with exit code {self.process.returncode}"
             self.error = Error(text + (f". Its last words:\n{tail}" if tail else ""), "DaemonExited")
+            self._held.clear()
             for id in list(self._waiting):
                 self._answer(id, None, self.error)
             self.gone.set_result(True)
@@ -159,7 +189,11 @@ class Connection:
             # Without an id, it is about the oldest one: they are answered in order.
             if id is None:
                 id = next(own for own, (method, _, _) in self._waiting.items() if method != "route.decide")
-            self._answer(id, message.get("result"), protocol.to_error(self._waiting[id][0], error) if error else None)
+            method = self._waiting[id][0]
+            self._answer(id, message.get("result"), protocol.to_error(method, error) if error else None)
+            if method != "route.decide":
+                self._in_flight -= 1
+                self._flush()
         except (ValueError, KeyError, TypeError, StopIteration):
             self._nonsense = self._nonsense or f"{self.process.args!r} does not speak the protocol of loupe: {line[:200]!r}"
             self.process.kill()

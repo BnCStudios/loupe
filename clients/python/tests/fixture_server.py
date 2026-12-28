@@ -43,6 +43,11 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(INDEX)
         elif path == "/other":
             self.answer("<!DOCTYPE html><title>Other</title>")
+        elif path in ("/slow", "/endless"):
+            self.answer(f"<!DOCTYPE html><title>Slow</title><img src={'/late' if path == '/slow' else '/never'}>")
+        elif path == "/late":
+            self.server.stopped.wait(0.5)
+            self.answer("not here", status=404)
         elif path == "/csp":
             self.answer("<!DOCTYPE html><title>CSP</title>", {"Content-Security-Policy": "default-src 'self'"})
         elif path == "/echo":

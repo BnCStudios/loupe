@@ -136,7 +136,7 @@ class BrowserType:
         except BaseException:
             browser.close()
             raise
-        browser._contexts.append(BrowserContext(browser, context["context"], _VIEWPORT, None))
+        browser._contexts.append(BrowserContext(browser, context["context"], None, None))
         return browser
 
     def _open(self, method: str, params: Dict[str, Any], loupe_path: Optional[Command]) -> Browser:
@@ -184,10 +184,12 @@ class Browser(_Closeable):
         if viewport is not None and no_viewport:
             raise protocol.invalid("new_context: takes only one of viewport and no_viewport")
         params: Dict[str, Any] = {"browser": self._handle}
+        origins: List[str] = []
         if storage_state is not None:
             params["storageState"] = protocol.to_storage_state(storage_state)
+            origins = [own["origin"] for own in params["storageState"]["origins"]]
         result = _call(self._connection, "browser.newContext", params)
-        context = BrowserContext(self, result["context"], None if no_viewport else viewport or _VIEWPORT, base_url)
+        context = BrowserContext(self, result["context"], None if no_viewport else viewport or _VIEWPORT, base_url, origins)
         self._contexts.append(context)
         return context
 
@@ -211,11 +213,7 @@ class Browser(_Closeable):
     def close(self) -> None:
         """Closes the browser, or lets go of one that already ran, and waits until its daemon has ended."""
         connection = self._connection
-        if not connection.is_closing and connection.error is None:
-            if self._handle:
-                connection.send("browser.close", {"browser": self._handle})
-            connection.send("shutdown", {})
-        connection.end()
+        connection.end(self._handle)
         if not connection.wait(connection.gone, timeout=30):
             connection.process.terminate()
             if not connection.wait(connection.gone, timeout=5):
@@ -228,12 +226,16 @@ class Browser(_Closeable):
 
 
 class BrowserContext(_Closeable):
-    def __init__(self, browser: Browser, handle: str, viewport: Optional[Mapping[str, int]], base_url: Optional[str]) -> None:
+    def __init__(
+        self, browser: Browser, handle: str, viewport: Optional[Mapping[str, int]], base_url: Optional[str], origins: Sequence[str] = ()
+    ) -> None:
         self._browser = browser
         self._connection = browser._connection
         self._handle = handle
         self._viewport = viewport
         self._base_url = base_url
+        #: Where its pages were seen, and those of its storage state, in the order of a dict.
+        self._origins = dict.fromkeys(origins)
         self._timeout: float = protocol.DEFAULT_MS
         self._pages: List[Page] = []
         self._closed = False
@@ -268,9 +270,9 @@ class BrowserContext(_Closeable):
         self._call("context.clearCookies")
 
     def storage_state(self, *, path: Optional[StrPath] = None, **unsupported_options: Any) -> Dict[str, Any]:
-        """Cookies, and the `localStorage` of the origins that open pages show."""
+        """Cookies, and the `localStorage` of the origins that pages were seen at, or that the context was made with."""
         reject("storage_state", unsupported_options)
-        state = self._call("context.storageState")
+        state = self._call("context.storageState", origins=list(self._origins))
         state["cookies"] = protocol.to_cookies(state["cookies"])
         if path is not None:
             _write(path, json.dumps(state, indent=2).encode("utf-8"))
@@ -432,6 +434,9 @@ class Page(_Closeable):
     def _on_url(self, result: Any, error: Optional[Error]) -> None:
         if error is None:
             self._url = result["url"]
+            origin = re.match(r"https?://[^/?#]+", self._url)
+            if origin:
+                self._context._origins[origin[0]] = None
         elif error.kind in protocol.LOST:
             self._connection.failures.append((self._handle, error))
 
@@ -495,16 +500,26 @@ class Page(_Closeable):
         locator.wait_for(state=state, timeout=timeout, **unsupported_options)
         return None if state in ("hidden", "detached") else locator
 
-    def wait_for_url(self, url: UrlMatch, *, timeout: Optional[float] = None, **unsupported_options: Any) -> None:
-        """`url` is an address or a glob, a pattern or a function. Does not wait until the page is loaded."""
+    def wait_for_url(
+        self, url: UrlMatch, *, timeout: Optional[float] = None, wait_until: Optional[str] = None, **unsupported_options: Any
+    ) -> None:
+        """`url` is an address or a glob, a pattern or a function. Then waits for `load`, or for `domcontentloaded`."""
         reject("wait_for_url", unsupported_options)
+        if wait_until not in (None, "load", "domcontentloaded"):
+            raise unsupported(f"wait_for_url: wait_until={wait_until!r}")
+        limit = to_ms(timeout, self._context._timeout if self._timeout is None else self._timeout)
+        until = time.monotonic() + limit / 1000
         if isinstance(url, str):
-            self._request("page.waitForURL", {"url": protocol.resolve(self._context._base_url, url)}, timeout)
-            return
-        limit = self._context._timeout if self._timeout is None else self._timeout
-        problem = _poll(self, self._read_url, lambda own: protocol.url_matches(url, own), to_ms(timeout, limit))
-        if problem is not None:
-            raise TimeoutError(f"page.wait_for_url: expected the page to be at {_show(url)}, but {problem}", "Timeout")
+            self._request("page.waitForURL", {"url": protocol.resolve(self._context._base_url, url)}, limit)
+        else:
+            problem = _poll(self, self._read_url, lambda own: protocol.url_matches(url, own), limit)
+            if problem is not None:
+                raise TimeoutError(f"page.wait_for_url: expected the page to be at {_show(url)}, but {problem}", "Timeout")
+        ready = "document.readyState !== 'loading'" if wait_until == "domcontentloaded" else "document.readyState === 'complete'"
+        try:
+            self._request("page.waitForFunction", {"expression": ready}, max(1, (until - time.monotonic()) * 1000))
+        except TimeoutError as error:
+            raise TimeoutError(f"page.wait_for_url: {self._url} was not loaded in time", "Timeout") from error
 
     def _read_url(self, timeout: float) -> str:
         return (self._request("page.url", {}, timeout))["url"]
