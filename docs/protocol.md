@@ -41,7 +41,15 @@ daemon reads up to `limits.queuedRequests` ahead, and after that the client wait
 A request cannot be cancelled. Give it a `timeoutMs`.
 
 Between requests the daemon looks after all pages, so that timers, routes and dialogs go on. While one request
-is worked on, only its page is looked after. A page that waits for a route of another page has to wait until then.
+is worked on, only its page is looked after:
+
+- A `page.goto` on one page does not wait for the routed requests of another one. These wait instead, and are answered
+  when the `page.goto` is done, whether their route has a decision or asks the client.
+- So a request on one page must not need something from another page that is routed or shows a dialog. It would wait
+  until its own time is up.
+- When the client has been asked about a request before the `page.goto` was read, its decision comes first. That is the one case
+  in which one page holds up another, and `timeoutMs` of the route limits it.
+- What the other pages have to say is kept meanwhile, but not without limit, see `EventsLost`.
 
 ## Start and end
 
@@ -92,14 +100,24 @@ unless given. Methods of a page or locator take a `timeoutMs` for this one reque
 |---|---|
 | `Timeout` | took longer than `timeoutMs` |
 | `AmbiguousLocator` | more than one element matches, and the locator does not pick one |
-| `ElementNotFound`, `ElementNotClickable` | |
+| `ElementNotFound` | nothing matched until the time was up |
+| `ElementNotClickable` | it was there, but was hidden, disabled, covered or moving until the time was up |
+| `ElementNotReady` | the same for `locator.fill`, `locator.press` and `locator.selectOption` |
+| `OptionNotFound` | the `<select>` has no such option |
+| `StateNotReached` | `locator.check` or `locator.uncheck` clicked, and it did not help |
+| `WrongElement` | the element cannot do this, such as text into a button. At once. |
+| `InvalidSelector`, `InvalidKey`, `InvalidValue` | a selector or role, a key, or a value for this element that cannot be. At once. |
 | `ExpectationFailed` | from `expect.*`, with what was expected and what was there last |
 | `ScriptFailed` | the script threw, `detail` has the exception |
 | `PageUnreachable` | the address could not be loaded |
 | `PageCrashed`, `PageClosed` | close the page and open another one |
-| `EventsLost` | too much happened in the page while others were used. The request may have been done or not. |
+| `EventsLost` | see below |
+| `RouteFailed` | see below |
+| `InvalidCookie`, `InvalidOrigin` | a cookie needs a `url`, or a `domain` and a `path`, and an origin is like `https://example.com` |
+| `PatternTooLong` | a pattern of `page.route` has more than 4096 bytes |
 | `BrowserRefused` | `detail` has the words of the browser |
-| `BrowserNotFound`, `BrowserExited` | from `browser.launch`, with the last words of the browser |
+| `BrowserNotFound` | from `browser.launch`: there is no such program, or none was found |
+| `BrowserExited` | from `browser.launch`, with the last words of the browser |
 | `PipeUnsupported` | the system has no pipes for `"transport": "pipe"` |
 | `InvalidEndpoint`, `TlsUnsupported`, `EndpointRefused` | from `browser.connectOverCDP` |
 | `ConnectionClosed` | the browser has gone |
@@ -113,6 +131,19 @@ unless given. Methods of a page or locator take a `timeoutMs` for this one reque
 | `Other` | `detail` starts with the name of the error in Zig |
 
 Clients should expect kinds that are not in this list.
+
+`EventsLost` and `RouteFailed` are about the page and not about the request that gets them:
+
+- **`EventsLost`**: while other pages were used, this one had more to say than is kept (4096 events or 16 MiB), and something
+  was dropped that it cannot do without: a routed request, a dialog, or that it has loaded. A routed request that was
+  dropped is never answered. So load the page again, and trust nothing that waits in it.
+- **`RouteFailed`**: a route could not give an answer, for example because there was no memory left. Its request was aborted, and
+  `detail` has the address and the reason. Other routes go on. A client that does not decide in time does not
+  cause this error, but `route.failed`.
+
+Each is told once, to the next request for the page or to the one that is worked on. The next one finds the page
+as it is. In the first case nothing was done for the request, in the second it may have been done or not. So look at the
+page before trying again something that must not happen twice. `page.close` never fails with them.
 
 ## Browsers
 
@@ -214,7 +245,12 @@ It has exactly one of these:
 `exact` compares the whole text with its case, instead of a part of it without. At most one of `"first": true`,
 `"last": true` and `"nth": 0` picks one of several matches. Without it, several matches are `AmbiguousLocator`.
 
-All of these take `page`, `locator` and `timeoutMs?`.
+All of these take `page`, `locator` and `timeoutMs?`. The actions wait until the element is there, visible, enabled, at rest
+and not covered. `detail` of an error starts with the locator and has the last reason, and for `AmbiguousLocator` the elements:
+
+    > {"jsonrpc":"2.0","id":10,"method":"locator.click","params":{"page":"p1","locator":{"css":"li"}}}
+    < {"jsonrpc":"2.0","id":10,"error":{"code":-32000,"message":"AmbiguousLocator: ...","data":{"kind":"AmbiguousLocator",
+       "detail":"locator(\"li\") matches 2 elements: <li> \"one\", <li> \"two\""}}}
 
 | Method | More parameters | Result |
 |---|---|---|
@@ -230,7 +266,7 @@ All of these take `page`, `locator` and `timeoutMs?`.
 
 ## Expectations
 
-They try again until they hold, or fail with `ExpectationFailed`.
+They try again until they hold, or fail with `ExpectationFailed`. What waiting cannot help, such as `AmbiguousLocator`, fails at once.
 
     > {"jsonrpc":"2.0","id":11,"method":"expect.text","params":{"page":"p1","locator":{"css":"#total"},
        "expected":{"contains":"42"},"timeoutMs":2000}}
@@ -252,7 +288,7 @@ anything, and `{a,b}` is one of these. The latest route that matches wins.
 |---|---|---|
 | `page.route` | `page`, `pattern`, and either `decision` or `"callback": true` with `timeoutMs?` | `null` |
 | `page.unroute` | `page`, `pattern` as it was given | `{removed}` |
-| `page.requests` | `page` | `{requests: [{url, method, resourceType, outcome}]}` |
+| `page.requests` | `page` | `{requests: [{url, method, resourceType, outcome}], dropped}` |
 | `route.decide` | `request`, `decision` | `null` |
 
 A decision is one of these. All fields are optional.
@@ -263,7 +299,11 @@ A decision is one of these. All fields are optional.
 
 `bodyBase64` and `postDataBase64` stand in for bodies that are not text. The reasons to abort are those of
 `Network.ErrorReason` in the DevTools protocol. `outcome` is `continued`, `fulfilled` or `aborted`. Requests are recorded from
-the first `page.route` or `page.requests` of the page, so call one of them before the page is loaded.
+the first `page.route` or `page.requests` of the page, so call one of them before the page is loaded. `dropped` counts
+requests after the first 16384. Requests of workers, WebSockets and frames that the browser keeps in another process are not seen.
+
+`status` is from 200 to 599. `url` in `continue` is a whole address, and `headers` there replaces all headers. When it has one that only the
+browser may set, such as `Host` or `Content-Length`, the browser refuses, and the request fails.
 
 With `"callback": true` the client is asked for each request:
 
@@ -288,7 +328,7 @@ within the `timeoutMs` of the route, 30000 unless given, the request is aborted,
        "url":"http://127.0.0.1:8080/api/user","kind":"Timeout"}}
 
 `kind` is `Timeout`, `InputEnded` when stdin has ended, or `TooManyRequests` when more than `limits.deferredRequests` other
-requests came first. The time that a decision takes counts for the request that is worked on, such as `page.goto`.
+requests came first. Nobody is asked about requests of a page that is being closed. They are aborted. The time that a decision takes counts for the request that is worked on, such as `page.goto`.
 
 ## Anything else
 

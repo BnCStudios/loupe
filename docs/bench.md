@@ -23,6 +23,47 @@ A comma that belongs to an argument is written as `\,`, as in `--window-size=800
 All browsers stay open for the whole run. What an idle one does in the background slows down the others and counts as
 its own CPU time.
 
+## Four browsers
+
+`browser2dot0`, Chrome 158, `blood-browser` and Lightpanda in one run. Linux is the best place for it, because only there
+all three numbers about the processes are known. Build with optimizations, since the time of the client is part of every number:
+
+    zig build -Doptimize=ReleaseFast
+    LOUPE=zig-out/bin/loupe
+    CHROME158=/path/to/chrome-158/chrome
+    B2=/path/to/browser2dot0
+    BLOOD=/path/to/blood-browser
+    LIGHTPANDA=/path/to/lightpanda
+
+First see what each of them can do. This also shows whether it takes the arguments of Chromium, which the first form needs:
+
+    $LOUPE probe --executable $CHROME158
+    $LOUPE probe --executable $B2
+    $LOUPE probe --executable $BLOOD
+    $LIGHTPANDA serve --host 127.0.0.1 --port 9222 &
+    $LOUPE probe --connect http://127.0.0.1:9222; kill $!
+
+Then, if both forks start like Chromium:
+
+    $LOUPE bench \
+        --browser chrome158=$CHROME158 \
+        --browser browser2dot0=$B2 \
+        --browser blood=$BLOOD \
+        --browser "lightpanda=$LIGHTPANDA,serve,--host,127.0.0.1,--port,{port}" \
+        --warmups 3 --samples 40 --seed 1 --json four.json
+
+One that does not is started by its own command line, with `{port}` where its port goes, or by hand:
+
+        --browser "browser2dot0=$B2,<its arguments>,{port}"
+        --browser browser2dot0=http://127.0.0.1:9333 --pid browser2dot0=<its process>
+
+- 40 samples are a multiple of 8, so every browser has every place equally often, and p95 is reliable.
+- `--no-sandbox` is for all browsers of the first form or for none. Without the sandbox they start fewer processes and are not
+  the browsers that people use, so only take it where the sandbox cannot work.
+- `--scenario navigate --samples 2` is a quick look at whether all four start.
+- Run it a second time with another `--seed`. A difference that does not come back is noise.
+- Lightpanda draws nothing, so expect no `ok` for `screenshot`. Compare the memory of browsers by `pss`, not by `rss`.
+
 ## Scenarios
 
 | | Timed | Checked |
@@ -47,7 +88,8 @@ in `navigate`. The server is part of loupe, listens on this machine, and forbids
 | `failed` | it did not start, crashed, took too long, or broke in another way |
 
 A browser that is not `ok` in a scenario is not tried again there and gets no numbers in it, only the reason. Ratios are
-only given for scenarios that both browsers pass. `form` needs the locators of loupe, so what is missing there may be missing for them.
+only given for scenarios that both browsers pass. `form` uses the locators of loupe, which need more of the protocol than the
+page itself: isolated worlds, bindings and real input events. `detail` says what was missing.
 
 ## Order
 
