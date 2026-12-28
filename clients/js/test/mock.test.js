@@ -538,10 +538,11 @@ describe("errors", { concurrency: true, timeout: 60_000 }, () => {
   }
 
   test("other kinds keep their names, also new ones", async (t) => {
-    const { page } = await mockPage(t, { "locator.click": [failure("AmbiguousLocator", 'locator("li") matches 2 elements'), failure("WrongElement", "x"), failure("BrandNew"), { error: { code: -32602, kind: "InvalidParams", detail: "params.x" } }] });
+    const { page } = await mockPage(t, { "locator.click": [failure("AmbiguousLocator", 'locator("li") matches 2 elements'), failure("WrongElement", "x"), failure("PressInterrupted", "y"), failure("BrandNew"), { error: { code: -32602, kind: "InvalidParams", detail: "params.x" } }] });
     const click = () => page.locator("li").click();
     await assert.rejects(click(), { name: "LoupeError", kind: "AmbiguousLocator", message: 'locator.click: strict mode violation: locator("li") matches 2 elements' });
     await assert.rejects(click(), { name: "LoupeError", kind: "WrongElement", message: "locator.click: WrongElement: x" });
+    await assert.rejects(click(), { name: "LoupeError", kind: "PressInterrupted", message: "locator.click: PressInterrupted: y" });
     await assert.rejects(click(), { name: "LoupeError", kind: "BrandNew", message: "locator.click: BrandNew" });
     await assert.rejects(click(), { name: "LoupeError", kind: "InvalidParams" });
   });
@@ -768,6 +769,92 @@ describe("routes", { concurrency: true, timeout: 60_000 }, () => {
     for (const expected of [{ code: "ENOENT" }, { kind: "InvalidParams" }, { kind: "Unsupported" }]) await assert.rejects(page.goto("http://a/"), expected);
     assert.deepEqual(decisions(sent).map(({ decision }) => decision.abort ?? decision.fulfill), ["Failed", { status: 9999 }, "Failed", "Failed"]);
     await page.title();
+  });
+
+  const REFUSED = { fulfill: { status: 9999 } };
+  /** What the handler does fails with what is `expected`, once, and then these are its decisions. */
+  const failing = (name, handler, expected, wanted) =>
+    test(name, async (t) => {
+      const { page, sent } = await mockPage(t, asks({}));
+      await page.route("**/api", handler);
+      const act = async () => {
+        await page.goto("http://a/");
+        await page.title(); // An error after the decision can come too late for goto().
+      };
+      await assert.rejects(act, expected);
+      assert.deepEqual(decisions(sent).map(({ decision }) => decision), wanted);
+      await page.title();
+    });
+
+  failing("a second decision does not hide that the first was refused", (route) => {
+    route.fulfill({ status: 9999 });
+    route.continue();
+  }, { kind: "InvalidParams" }, [REFUSED, { abort: "Failed" }]);
+
+  failing("a handler that throws while its decision is refused", (route) => {
+    route.fulfill({ status: 9999 });
+    throw new RangeError("oops");
+  }, { name: "RangeError", message: "oops" }, [REFUSED, { abort: "Failed" }]);
+
+  failing("a handler that throws after a good decision", (route) => {
+    route.fulfill();
+    throw new RangeError("oops");
+  }, { name: "RangeError", message: "oops" }, [{ fulfill: {} }]);
+
+  failing("a second decision that a handler waits for is an error of it", async (route) => {
+    await route.fulfill();
+    await route.continue();
+  }, { kind: "RouteHandled" }, [{ fulfill: {} }]);
+
+  failing("a second decision says why there was no first one", async (route) => {
+    route.fulfill({ status: 9999 });
+    await route.continue();
+  }, (error) => error.kind === "RouteHandled" && error.cause.kind === "InvalidParams", [REFUSED, { abort: "Failed" }]);
+
+  test("another decision can follow a refused one, although the handler waits for neither", async (t) => {
+    const { page, sent } = await mockPage(t, asks({}));
+    await page.route("**/api", (route) => void route.fulfill({ status: 9999 }).catch(() => route.continue()));
+    await page.goto("http://a/");
+    await page.title();
+    assert.deepEqual(decisions(sent).map(({ decision }) => decision), [REFUSED, { continue: {} }]);
+  });
+
+  test("a decision that is refused while the page is being closed", async (t) => {
+    const { page, sent } = await mockPage(t, asks({}));
+    let closed;
+    await page.route("**/api", (route) => {
+      route.fulfill({ status: 9999 }).catch(() => {});
+      closed = page.close();
+      return new Promise(() => {});
+    });
+    await page.goto("http://a/");
+    await closed;
+    assert.deepEqual(decisions(sent).map(({ decision }) => decision), [REFUSED, { abort: "Aborted" }]);
+  });
+
+  test("what a handler throws is told, although everything was closed before it decided", async (t) => {
+    for (const end of ["page", "daemon"]) {
+      const browser = await chromium.launch({ loupePath: [process.execPath, MOCK, JSON.stringify({ steps: asks({}, {}) })] });
+      t.after(() => browser.close().catch(() => {}));
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      let fail;
+      const isAsked = new Promise((resolve) => {
+        page.route("**/api", async (route) => {
+          await new Promise((own) => resolve((fail = own)));
+          await route.fulfill().catch((error) => assert.equal(error.kind, "UnknownRouteRequest"));
+          throw new RangeError("oops");
+        });
+      });
+      const loaded = page.goto("http://a/").catch((error) => error);
+      await isAsked;
+      if (end === "page") await page.close();
+      else browser._connection.abandon(new LoupeError("gone", "DaemonExited"));
+      await loaded;
+      fail();
+      await new Promise((resolve) => setImmediate(resolve));
+      await assert.rejects(end === "page" ? context.close() : browser.close(), { name: "RangeError", message: "oops" }, end);
+    }
   });
 
   test("a decision that is refused leaves the route open for another one", async (t) => {

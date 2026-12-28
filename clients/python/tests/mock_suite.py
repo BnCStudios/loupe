@@ -406,7 +406,7 @@ class ProtocolTest(MockTest):
 
 class ErrorTest(MockTest):
     async def test_errors_keep_kind_and_detail(self):
-        kinds = ("Timeout", "ElementNotFound", "ElementNotClickable", "ElementNotReady", "PageUnreachable", "Unheard")
+        kinds = ("Timeout", "ElementNotFound", "ElementNotClickable", "ElementNotReady", "PageUnreachable", "PressInterrupted", "Unheard")
         page = await self.start(page_title=[{"error": [kind, "the reason"]} for kind in kinds])
         for kind in kinds:
             with self.assertRaises(Error) as caught:
@@ -743,6 +743,21 @@ class RouteTest(MockTest):
             await page.goto("http://x.test/")
             await page.title()
         self.assertEqual(self.decisions(), [{"continue": {}}])
+
+    async def test_a_page_that_could_not_be_closed_goes_on(self):
+        page = await self.start(page_close=[{"error": ["Timeout", "busy"]}], context_close=[{"error": ["Timeout", "busy"]}], page_goto=[{"routes": [{}]}] * 2)
+        await page.route("**", lambda route: route.fulfill())
+        for own in (page, page.context):
+            with self.assertRaisesRegex(TimeoutError, "busy"):
+                await own.close()
+            self.assertFalse(page.is_closed())
+            await page.goto("http://x.test/")
+        self.assertEqual(self.decisions(), [{"fulfill": {}}] * 2)
+        for own in (page, page.context):
+            await own.close()
+            await own.close()
+        self.assertEqual((page.is_closed(), self.browser.contexts), (True, []))
+        self.assertEqual([method for method, _ in self.sent() if method.endswith(".close")], ["page.close", "context.close"] * 2)
 
     async def test_a_decision_that_is_wrong_can_be_made_again(self):
         page = await self.start(page_goto=[{"routes": [{}]}])

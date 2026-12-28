@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Pattern, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Pattern, Sequence, Tuple, Union
 from urllib.parse import urljoin
 
 VERSION = "0.1.0"
@@ -108,12 +108,15 @@ def encode(id: int, method: str, params: Mapping[str, Any], limits: Mapping[str,
 
 def _depth(text: str) -> int:
     """How deep a JSON text is nested."""
+    # Without its escapes, a string needs no group that repeats, for which `re` would keep a hundred bytes each time.
+    text = text.replace("\\\\", "").replace('\\"', "")
     depth = deepest = 0
-    for part in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[{]|[\]}]', text):
-        if part[0] in "[{":
+    for part in re.finditer(r'"[^"]*"|[\[{]|[\]}]', text):
+        char = text[part.start()]
+        if char in "[{":
             depth += 1
             deepest = max(deepest, depth)
-        elif part[0] in "]}":
+        elif char in "]}":
             depth -= 1
     return deepest
 
@@ -127,9 +130,42 @@ def to_command(loupe_path: Optional[Command]) -> List[str]:
     return [os.fspath(path)]
 
 
+# Strings in selectors and scripts
+
+
+def _string_end(text: str, start: int) -> int:
+    """Where the string ends whose quote is at `start`, or -1. For a group that repeats, `re` would keep a hundred bytes each time."""
+    end = start
+    while True:
+        end = text.find(text[start], end + 1)
+        if end == -1:
+            return -1
+        escapes = end
+        while text[escapes - 1] == "\\":
+            escapes -= 1
+        if (end - escapes) % 2 == 0:
+            return end + 1
+
+
+def _find(pattern: Pattern[str], text: str) -> Iterator[Tuple[int, int]]:
+    """Where the matches start and end. A quote stands for its whole string, and for nothing without an end."""
+    at = 0
+    while True:
+        part = pattern.search(text, at)
+        if part is None:
+            return
+        start, at = part.span()
+        if text[start] in "\"'`":
+            end = _string_end(text, start)
+            if end == -1:
+                continue
+            at = end
+        yield start, at
+
+
 # Locators
 
-_QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.S)
+_QUOTE = re.compile("[\"']")
 _ENGINE = re.compile(r"([\w:-]+)\s*=")
 _NOT_CSS = re.compile(r":(?:has-text|text|text-is|text-matches|visible|nth-match|light|near|above|below|left-of|right-of)(?![\w-])")
 
@@ -137,7 +173,9 @@ _NOT_CSS = re.compile(r":(?:has-text|text|text-is|text-matches|visible|nth-match
 def to_locator(selector: str) -> Dict[str, Any]:
     """A selector is CSS, unless it starts with `text=`, `data-testid=` or a quote."""
     text = to_text("selector", selector).strip()
-    bare = _QUOTED.sub("''", text)
+    strings = list(_find(_QUOTE, text))
+    ends = [0, *(end for _, end in strings)]
+    bare = "''".join(text[end:start] for end, (start, _) in zip(ends, [*strings, (len(text), 0)]))
     if ">>" in bare:
         raise unsupported(f"the chain of selectors {selector!r}")
     engine = _ENGINE.match(text)
@@ -148,10 +186,10 @@ def to_locator(selector: str) -> Dict[str, Any]:
     body = text[engine.end() :].strip() if engine else text
     if engine and engine[1] == "data-testid":
         return {"testId": body}
-    if (engine and engine[1] == "text") or _QUOTED.match(text):
+    if (engine and engine[1] == "text") or (strings and strings[0][0] == 0):
         if re.fullmatch(r"/.*/[a-z]*", body, re.S):
             raise unsupported(f"the regular expression in {selector!r}")
-        if _QUOTED.fullmatch(body):
+        if body[:1] in ("'", '"') and _string_end(body, 0) == len(body):
             return {"text": re.sub(r"\\(.)", r"\1", body[1:-1], flags=re.S), "exact": True}
         return {"text": body}
     pseudo = _NOT_CSS.search(bare)
@@ -189,13 +227,16 @@ def is_function(source: str) -> bool:
     return rest.startswith("=>") or (rest == "" and is_function(text[1 : end - 1]))
 
 
+_MARK = re.compile(r"[\"'`()]|/\*.*?\*/|//[^\n]*", re.S)
+
+
 def _closing(text: str) -> int:
     """Where the bracket that `text` starts with is closed again."""
     depth = 0
-    for part in re.finditer(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|/\*.*?\*/|//[^\n]*|[()]", text, re.S):
-        depth += {"(": 1, ")": -1}.get(part[0], 0)
+    for start, end in _find(_MARK, text):
+        depth += {"(": 1, ")": -1}.get(text[start], 0)
         if depth == 0:
-            return part.end()
+            return end
     return len(text)
 
 
