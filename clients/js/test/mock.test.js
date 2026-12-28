@@ -683,9 +683,10 @@ describe("routes", { concurrency: true, timeout: 60_000 }, () => {
     assert.equal(page.isClosed(), true);
   });
 
-  test("what a handler throws later is told by whatever is closed next, or is a warning", async () => {
+  test("what a handler throws later is told by whatever is closed next, or is a warning", async (t) => {
     const steps = { "page.goto": [{ routes: ["a", "b", "c"].map((name) => ({ pattern: "**", url: `http://${name}/` })) }] };
     const browser = await chromium.launch({ loupePath: [process.execPath, MOCK, JSON.stringify({ steps })] });
+    t.after(() => browser.close().catch(() => {}));
     const context = await browser.newContext();
     const page = await context.newPage();
     const fail = {};

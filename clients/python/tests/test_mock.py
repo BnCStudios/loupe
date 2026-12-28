@@ -70,6 +70,12 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(page.title(), 0.1)
         self.assertEqual(await page.title(), "the title")
 
+    async def until(self, holds):
+        end = time.monotonic() + 10
+        while not holds():
+            self.assertLess(time.monotonic(), end)
+            await asyncio.sleep(0.02)
+
     def methods(self):
         with open(self.log, encoding="utf-8") as file:
             return [json.loads(line).get("method") for line in file]
@@ -79,8 +85,7 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
         for make, close in ((self.browser.new_context, "context.close"), (page.context.new_page, "page.close")):
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(make(), 0.1)
-            while close not in self.methods():  # Nobody else asks for anything meanwhile.
-                await asyncio.sleep(0.02)
+            await self.until(lambda: close in self.methods())  # Nobody else asks for anything meanwhile.
         self.assertEqual((self.browser.contexts, page.context.pages), ([page.context], [page]))
 
     async def test_a_page_that_comes_while_its_context_is_closed(self):
@@ -93,6 +98,7 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
     async def test_closing_a_page_decides_for_its_routes(self):
         for close in ("page", "context"):
             page = await self.start(page_goto=[{"routes": [{}, {}]}])
+            page = await page.context.new_page()  # One that does not take its context with it.
             asked, forever = asyncio.Event(), asyncio.Event()
             errors = []
 
@@ -116,8 +122,7 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
                 decisions = [own["params"]["decision"] for own in map(json.loads, file) if own.get("method") == "route.decide"]
             self.assertEqual(decisions, [{"abort": "Aborted"}] * 2)
             forever.set()
-            while not errors:
-                await asyncio.sleep(0)
+            await self.until(lambda: errors)
             self.assertEqual(errors, ["UnknownRouteRequest"])
             await self.browser.close()  # Nothing is left to tell.
 
