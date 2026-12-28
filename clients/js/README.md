@@ -18,7 +18,7 @@ await browser.close();
 ```
 
 Each `launch()` starts a loupe of its own, and `browser.close()` ends it. It takes `loupePath` from the options, or else `LOUPE_BIN`, or
-else `loupe` from `PATH`. When your program ends without `close()`, loupe and the browser end as well.
+else `loupe` from `PATH`. A loupe that does not answer is ended five seconds after the `timeout` of the launch. When your program ends without `close()`, loupe and the browser end as well.
 
 ## What there is
 
@@ -53,6 +53,8 @@ that waited in vain, and `ExpectationError` for `expect`.
 - `evaluate` has the default time limit too, and `timeout: 0` is about 50 days. Requests to one browser are answered one after the other, so one that waits holds up the others.
 - **A route handler has to decide before it calls the browser.** loupe does nothing else until then, so such a call fails at once. `page.url()` works.
   A handler has 30 seconds, and may also keep the route and decide later. An error of a handler aborts the request, and is thrown by the call on the page that is waiting or comes next, or by `close()`.
+  That is so for a decision that is refused too, such as `route.fulfill({ path })` without that file, even if the handler does not wait for it.
+  Once the page is closed, `context.close()` or `browser.close()` throws it, and after that it is a warning of the process.
 - `route.fulfill` adds no CORS headers. An answer for another origin needs its own.
 - `request.resourceType()` can be `xhr` for `fetch()`, because Chromium does not tell them apart there.
 - `selectOption({ label })` and `selectOption({ value })` both find an option by either.

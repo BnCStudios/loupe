@@ -165,7 +165,7 @@ on_page = fields(page=text, timeoutMs_=MS)
 on_locator = fields(page=text, locator=locator, timeoutMs_=MS)
 
 METHODS = {
-    "initialize": (fields(protocolVersion=whole(1, 2**32 - 1), client_=fields(name=text, version_=text)), {"protocolVersion": 1, "version": "0.1.0"}),
+    "initialize": (fields(protocolVersion=whole(1, 2**32 - 1), client_=fields(name=text, version_=text)), {"protocolVersion": 1, "version": "0.1.0", "limits": {"lineBytes": 4194304, "depth": 128}}),
     "shutdown": (fields(), None),
     "browser.launch": (
         fields(executable_=text, args_=every(text), transport_=one_of("websocket", "pipe"), hasNoSandbox_=boolean, profileParent_=text, timeoutMs_=MS),

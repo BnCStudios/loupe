@@ -27,6 +27,8 @@ _Self = TypeVar("_Self", bound="_Closeable")
 _EXPECT_MS = 5_000
 #: How long a call may take longer to find out where the page is.
 _URL_MS = 5_000
+#: How much longer than its own time limit a launch may take. A daemon that works says before that why it failed.
+_LAUNCH_GRACE_S = 5
 _VIEWPORT = {"width": 1280, "height": 720}
 
 
@@ -61,6 +63,20 @@ def _call(connection: SyncConnection, method: str, params: Mapping[str, Any], pa
     result, error = connection.wait(connection.send(method, params))
     connection.check(page, error)
     return result
+
+
+def _make(connection: SyncConnection, method: str, params: Mapping[str, Any], close: str, name: str) -> Any:
+    """The handle of something new, called `name`. If nobody waits for it any more, it is closed again with `close`.
+    What went wrong elsewhere is left to the next call, so that the handle is not lost."""
+    reply = connection.send(method, params)
+    try:
+        result, error = connection.wait(reply)
+    except BaseException:
+        connection.discard(reply, close, name)
+        raise
+    if error is not None:
+        connection.check("", error)
+    return result[name]
 
 
 # Starting
@@ -130,33 +146,34 @@ class BrowserType:
         """Uses a browser that already runs, and leaves it running. `contexts[0]` is the one of its user."""
         reject("connect_over_cdp", unsupported_options)
         params = {"endpoint": endpoint_url, "timeoutMs": to_ms(timeout, protocol.DEFAULT_MS)}
-        browser = self._open("browser.connectOverCDP", params, loupe_path)
-        try:
-            context = _call(browser._connection, "browser.defaultContext", {"browser": browser._handle})
-        except BaseException:
-            browser.close()
-            raise
-        browser._contexts.append(BrowserContext(browser, context["context"], None, None))
-        return browser
+        return self._open("browser.connectOverCDP", params, loupe_path)
 
     def _open(self, method: str, params: Dict[str, Any], loupe_path: Optional[Command]) -> Browser:
+        until = time.monotonic() + params["timeoutMs"] / 1000 + _LAUNCH_GRACE_S
         connection = SyncConnection(protocol.to_command(loupe_path), _answer_route)
         browser = Browser(connection, self._browsers)
         self._browsers.append(browser)
+        patience = 30.0
+
+        def ask(method: str, params: Mapping[str, Any]) -> Any:
+            nonlocal patience
+            answer = connection.wait(connection.send(method, params), max(0, until - time.monotonic()))
+            if answer is None:
+                patience = 2
+                raise TimeoutError(f"{method}: loupe does not answer", "Timeout")
+            connection.check(None, answer[1])
+            return answer[0]
+
         try:
             client = {"name": "loupe-client-python", "version": protocol.VERSION}
-            hello = connection.send("initialize", {"protocolVersion": protocol.PROTOCOL_VERSION, "client": client})
-            opened = connection.send(method, params)
-            answer = connection.wait(hello, timeout=30)
-            if answer is None:
-                raise Error("loupe does not answer", "DaemonExited")
-            connection.check(None, answer[1])
-            result, error = connection.wait(opened)
-            connection.check(None, error)
+            ask("initialize", {"protocolVersion": protocol.PROTOCOL_VERSION, "client": client})
+            browser._handle = (ask(method, params))["browser"]
+            if method == "browser.connectOverCDP":
+                context = (ask("browser.defaultContext", {"browser": browser._handle}))["context"]
+                browser._contexts.append(BrowserContext(browser, context, None, None))
         except BaseException:
-            browser.close()
+            browser._end(patience)
             raise
-        browser._handle = result["browser"]
         return browser
 
 
@@ -166,6 +183,11 @@ class Browser(_Closeable):
         self._browsers = browsers
         self._handle = ""
         self._contexts: List[BrowserContext] = []
+        connection.on_end = self._forget_all
+
+    def _forget_all(self) -> None:
+        for context in self.contexts:
+            context._forget()
 
     @property
     def contexts(self) -> List[BrowserContext]:
@@ -188,8 +210,8 @@ class Browser(_Closeable):
         if storage_state is not None:
             params["storageState"] = protocol.to_storage_state(storage_state)
             origins = [own["origin"] for own in params["storageState"]["origins"]]
-        result = _call(self._connection, "browser.newContext", params)
-        context = BrowserContext(self, result["context"], None if no_viewport else viewport or _VIEWPORT, base_url, origins)
+        handle = _make(self._connection, "browser.newContext", params, "context.close", "context")
+        context = BrowserContext(self, handle, None if no_viewport else viewport or _VIEWPORT, base_url, origins)
         self._contexts.append(context)
         return context
 
@@ -206,22 +228,31 @@ class Browser(_Closeable):
         context = self.new_context(
             storage_state=storage_state, viewport=viewport, no_viewport=no_viewport, base_url=base_url, **unsupported_options
         )
-        page = context.new_page()
+        try:
+            page = context.new_page()
+        except BaseException:
+            context._forget()
+            self._connection.post("context.close", {"context": context._handle})
+            raise
         page._owns_context = True
         return page
 
     def close(self) -> None:
         """Closes the browser, or lets go of one that already ran, and waits until its daemon has ended."""
+        self._end(30)
+
+    def _end(self, patience: float) -> None:
+        """`patience` is how many seconds the daemon has before it is told to end by force."""
         connection = self._connection
         connection.end(self._handle)
-        if not connection.wait(connection.gone, timeout=30):
+        if not connection.wait(connection.gone, timeout=patience):
             connection.process.terminate()
             if not connection.wait(connection.gone, timeout=5):
                 connection.process.kill()
                 connection.wait(connection.gone, timeout=5)
         if self in self._browsers:
             self._browsers.remove(self)
-        self._contexts.clear()
+        self._forget_all()
         connection.check(None)
 
 
@@ -239,6 +270,8 @@ class BrowserContext(_Closeable):
         self._timeout: float = protocol.DEFAULT_MS
         self._pages: List[Page] = []
         self._closed = False
+        #: The answer to `close`, once it was asked for.
+        self._closing: Any = None
 
     @property
     def browser(self) -> Browser:
@@ -252,10 +285,18 @@ class BrowserContext(_Closeable):
         self._timeout = to_ms(timeout, 0)
 
     def new_page(self) -> Page:
-        page = Page(self, (self._call("context.newPage"))["page"])
+        handle = _make(self._connection, "context.newPage", {"context": self._handle}, "page.close", "page")
+        if self._closed or self._closing is not None:  # The page goes with it.
+            raise Error("context.newPage: the context has been closed", "PageClosed")
+        page = Page(self, handle)
         self._pages.append(page)
         if self._viewport is not None:
-            page.set_viewport_size(self._viewport)
+            try:
+                page.set_viewport_size(self._viewport)
+            except BaseException:
+                page._forget()
+                self._connection.post("page.close", {"page": handle})
+                raise
         return page
 
     def cookies(self, **unsupported_options: Any) -> List[Dict[str, Any]]:
@@ -281,15 +322,27 @@ class BrowserContext(_Closeable):
     def close(self) -> None:
         if self._closed or self._connection.is_closing:
             return
-        self._call("context.close")
+        connection = self._connection
+        pages = [page._handle for page in self._pages]
+        if self._closing is None:
+            self._closing = connection.send("context.close", {"context": self._handle})
+            for page in pages:
+                connection.let_go(page)
+        _, error = connection.wait(self._closing)
+        if error is None:
+            self._forget()
+        else:
+            self._closing = None
+        connection.check("", error)
+        for page in pages:
+            connection.check(page)
+
+    def _forget(self) -> None:
         self._closed = True
         if self in self._browser._contexts:
             self._browser._contexts.remove(self)
-        pages = self.pages
-        for page in pages:
+        for page in self.pages:
             page._forget()
-        for page in pages:
-            self._connection.check(page._handle)
 
     def _call(self, method: str, **params: Any) -> Any:
         return _call(self._connection, method, {"context": self._handle, **params})
@@ -309,6 +362,7 @@ class Route:
     def __init__(self, connection: SyncConnection, params: Mapping[str, Any]) -> None:
         self.connection = connection
         self.is_decided = False
+        self._is_lost = False
         self.request = Request(params)
         self._handle = params["request"]
 
@@ -341,7 +395,15 @@ class Route:
     def abort(self, error_code: Optional[str] = None) -> None:
         self._decide(protocol.to_abort(error_code))
 
+    def drop(self) -> None:
+        """The page is being closed, and no decision is waited for any more."""
+        if not self.is_decided:
+            self.connection.post("route.decide", {"request": self._handle, "decision": protocol.to_abort("aborted")})
+            self.is_decided = self._is_lost = True
+
     def _decide(self, decision: Dict[str, Any]) -> None:
+        if self._is_lost:
+            raise Error("the page of the route has been closed", "UnknownRouteRequest")
         if self.is_decided:
             raise Error("Route is already handled!", "RouteHandled")
         reply = self.connection.send("route.decide", {"request": self._handle, "decision": decision})
@@ -355,15 +417,19 @@ class Route:
 def _answer_route(connection: SyncConnection, params: Mapping[str, Any]) -> None:
     """Runs the latest handler of a route."""
     route = Route(connection, params)
+    connection.asked[params["page"]] = route
     handlers = connection.routes.get((params["page"], params["pattern"]))
     token = handled_route.set(route)
     try:
+        if params["page"] in connection.closing:
+            route.abort("aborted")
+            return
         if not handlers:
             route.continue_()  # It was removed a moment ago.
             return
         handler = handlers[-1]
         connection.settle(handler(route, route.request) if protocol.wants_request(handler) else handler(route))
-        if not route.is_decided:
+        if not route.is_decided and not connection.is_closing:
             raise Error(f"the route handler returned without fulfill, continue_ or abort for {route.request.url}", "RouteUndecided")
     except BaseException as error:
         if not route.is_decided and not connection.is_closing:
@@ -374,8 +440,11 @@ def _answer_route(connection: SyncConnection, params: Mapping[str, Any]) -> None
         if not isinstance(error, Exception):
             raise
         # The daemon has already told when it did not wait any longer.
-        if not connection.is_closing and getattr(error, "kind", "") != "UnknownRouteRequest":
-            connection.failures.append((params["page"], error))
+        if getattr(error, "kind", "") in protocol.GONE:
+            return
+        if connection.gone.done():
+            raise  # No call is left to tell it, but asyncio logs it.
+        connection.failures.append((params["page"], error))
     finally:
         handled_route.reset(token)
 
@@ -392,6 +461,8 @@ class Page(_Closeable):
         self._timeout: Optional[float] = None
         self._owns_context = False
         self._closed = False
+        #: The answer to `close`, once it was asked for.
+        self._closing: Any = None
 
     @property
     def context(self) -> BrowserContext:
@@ -427,6 +498,9 @@ class Page(_Closeable):
         return result
 
     def _check_open(self, method: str) -> None:
+        lost = self._connection.error
+        if lost is not None and not self._connection.is_closing:
+            raise Error(f"{method}: {lost.message}", lost.kind)
         if self.is_closed():
             raise Error(f"{method}: the page, context or browser has been closed", "PageClosed")
         self._connection.check(self._handle)
@@ -603,10 +677,13 @@ class Page(_Closeable):
         handlers.append(handler)  # Before the answer, as requests may come right after it.
         params = {"page": self._handle, "pattern": pattern, "callback": True, "timeoutMs": protocol.DEFAULT_MS}
         try:
-            _call(self._connection, "page.route", params, self._handle)
+            _, error = self._connection.wait(self._connection.send("page.route", params))
         except BaseException:
             handlers.remove(handler)
             raise
+        if error is not None:
+            handlers.remove(handler)
+        self._connection.check(self._handle, error)
 
     def unroute(self, url: str, handler: Optional[Callable[..., Any]] = None) -> None:
         pattern = self._to_pattern(url)
@@ -616,8 +693,10 @@ class Page(_Closeable):
             return
         if handler is not None and len(handlers) > 1:
             raise unsupported("unroute: one of several handlers for the same address")
-        _call(self._connection, "page.unroute", {"page": self._handle, "pattern": pattern}, self._handle)
-        self._connection.routes.pop((self._handle, pattern), None)
+        _, error = self._connection.wait(self._connection.send("page.unroute", {"page": self._handle, "pattern": pattern}))
+        if error is None:
+            self._connection.routes.pop((self._handle, pattern), None)
+        self._connection.check(self._handle, error)
 
     def _to_pattern(self, url: str) -> str:
         if callable(url):
@@ -631,17 +710,23 @@ class Page(_Closeable):
         if self._owns_context:
             self._context.close()
             return
-        limit = to_ms(self._timeout, self._context._timeout)
-        result, error = self._connection.wait(self._connection.send("page.close", {"page": self._handle, "timeoutMs": limit}))
+        connection = self._connection
+        if self._closing is None:
+            limit = to_ms(self._timeout, self._context._timeout)
+            self._closing = connection.send("page.close", {"page": self._handle, "timeoutMs": limit})
+            connection.let_go(self._handle)
+        _, error = connection.wait(self._closing)
         if error is None:
             self._forget()
-        self._connection.check(self._handle, error)
+        else:
+            self._closing = None
+        connection.check(self._handle, error)
 
     def _forget(self) -> None:
         self._closed = True
-        self._context._pages.remove(self)
-        for key in [key for key in self._connection.routes if key[0] == self._handle]:
-            del self._connection.routes[key]
+        if self in self._context._pages:
+            self._context._pages.remove(self)
+        self._connection.forget(self._handle)
 
 
 def _shown(**options: Any) -> str:

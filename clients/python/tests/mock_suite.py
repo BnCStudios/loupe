@@ -4,11 +4,14 @@ import asyncio  # noqa: F401
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from both import run
 
@@ -220,6 +223,7 @@ class ProtocolTest(MockTest):
             (page.locator("css=a[href='>>']"), {"css": "a[href='>>']"}, """locator("css=a[href='>>']")"""),
             (page.locator("text=Sign in"), {"text": "Sign in"}, "locator('text=Sign in')"),
             (page.locator("text='Sign \\'in'"), {"text": "Sign 'in", "exact": True}, None),
+            (page.locator("data-testid= a "), {"testId": "a"}, "locator('data-testid= a ')"),
             (page.locator('"Sign in"'), {"text": "Sign in", "exact": True}, None),
             (page.get_by_role("button"), {"role": "button"}, "get_by_role('button')"),
             (page.get_by_role("button", name="Save", exact=True).first, {"role": "button", "name": "Save", "exact": True, "first": True}, "get_by_role('button', name='Save', exact=True).first"),
@@ -373,6 +377,32 @@ class ProtocolTest(MockTest):
         self.assertEqual(self.sent(), [])
         self.assertEqual(await page.title(), "the title")
 
+    async def test_what_the_daemon_could_not_read(self):
+        page = await self.start()
+        deep = []
+        for _ in range(130):
+            deep = [deep]
+        for value, message in (("\u00fc" * 2_100_000, "longer than 4194304 bytes"), (deep, "nested deeper than 128")):
+            with self.assertRaisesRegex(Error, "page.evaluate: .*" + message) as caught:
+                await page.evaluate("(x) => x", value)
+            self.assertEqual(caught.exception.kind, "InvalidArgument")
+        await page.evaluate("(x) => x", ['[' * 200, '\\"' + '{' * 200])
+        self.assertEqual([method for method, _ in self.sent()], ["page.evaluate"])
+
+    async def test_what_cannot_be_finished_is_closed_again(self):
+        await self.start(page_setViewport=[{}] + [{"error": ["Timeout", "too slow"]}] * 2)
+        with self.assertRaisesRegex(TimeoutError, "too slow"):
+            await self.context.new_page()
+        self.assertEqual(self.context.pages, [self.page])
+        with self.assertRaisesRegex(TimeoutError, "too slow"):
+            await self.browser.new_page()
+        self.assertEqual(self.browser.contexts, [self.context])
+        await self.context.cookies()
+        self.assertEqual(
+            [method for method, _ in self.sent("page.setViewport", "context.cookies")],
+            ["context.newPage", "page.close", "browser.newContext", "context.newPage", "page.close", "context.close"],
+        )
+
 
 class ErrorTest(MockTest):
     async def test_errors_keep_kind_and_detail(self):
@@ -455,8 +485,20 @@ class ErrorTest(MockTest):
         self.assertEqual(caught.exception.kind, "DaemonExited")
         with self.assertRaisesRegex(Error, "out of luck"):
             await page.title()
+        self.assertEqual((page.is_closed(), self.context.pages, self.browser.contexts), (True, [], []))
+        with self.assertRaisesRegex(Error, "out of luck"):
+            await self.context.new_page()
+        await self.context.close()
         await self.browser.close()
-        self.assertTrue(page.is_closed())
+
+    async def test_no_thread_outlives_the_daemon(self):
+        page = await self.start(page_title=[{"exit": 3}])
+        with self.assertRaises(Error):
+            await page.title()
+        until = time.monotonic() + 5
+        while any(own.name == "loupe" for own in threading.enumerate()) and time.monotonic() < until:
+            await asyncio.sleep(0.01)
+        self.assertEqual([own for own in threading.enumerate() if own.name == "loupe"], [])
 
     async def test_programs_that_are_not_loupe(self):
         async with async_playwright() as p:
@@ -480,6 +522,30 @@ class ErrorTest(MockTest):
                     os.environ.pop(name, None)
                     if value is not None:
                         os.environ[name] = value
+
+    async def test_a_daemon_that_does_not_answer_is_ended(self):
+        silent = [sys.executable, "-c", "import time; time.sleep(60)"]
+        started, real = [], subprocess.Popen
+
+        def popen(*args, **options):
+            started.append(real(*args, **options))
+            return started[-1]
+
+        with mock.patch.object(subprocess, "Popen", popen):
+            async with async_playwright() as p:
+                for command, method in ((silent, "initialize"), (self.command(browser_launch=[{"sleep": 60}]), "browser.launch")):
+                    begin = time.monotonic()
+                    with self.assertRaisesRegex(TimeoutError, method + ": loupe does not answer"):
+                        await p.chromium.launch(loupe_path=command, timeout=100)
+                    self.assertLess(time.monotonic() - begin, 20)
+                self.assertEqual(p._browsers, [])
+        self.assertEqual([own.poll() is None for own in started], [False, False])
+
+    async def test_ctrl_c_is_not_for_the_daemon_on_windows(self):
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            await self.start()
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        self.assertEqual(popen.call_args[1]["creationflags"], flags)
 
     async def test_a_browser_that_does_not_start_leaves_no_daemon(self):
         async with async_playwright() as p:
@@ -647,6 +713,14 @@ class RouteTest(MockTest):
         await page.goto("http://x.test/")
         self.assertEqual(errors, ["InvalidParams", "InvalidArgument", "InvalidArgument", "Unsupported"])
         self.assertEqual(self.decisions(), [{"fulfill": {"status": 99}}, {"fulfill": {"status": 200}}])
+
+    async def test_an_answer_that_is_too_large(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+        await page.route("**", lambda route: route.fulfill(body=b"x" * 4_000_000))
+        with self.assertRaisesRegex(Error, "route.decide: the request is longer than 4194304 bytes"):
+            await page.goto("http://x.test/")
+        self.assertEqual(self.decisions(), [{"abort": "Failed"}])
+        await page.title()
 
     async def test_a_decision_that_comes_too_late(self):
         page = await self.start(page_goto=[{"routes": [{}], "failed": "Timeout"}])

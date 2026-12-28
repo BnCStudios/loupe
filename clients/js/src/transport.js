@@ -11,6 +11,8 @@ const STDERR_CHARS = 4096;
 const EXIT_MS = 15_000;
 /** For the last words of a daemon that has exited. A browser it left behind can hold its stderr open. */
 const LAST_WORDS_MS = 500;
+/** How long a daemon that does not answer has for each step of its end: once its input has ended, and after SIGTERM. */
+const STEP_MS = 2_000;
 
 /** Says which route is undecided in the code that runs now: `{connection, isDecided}`. */
 export const deciding = new AsyncLocalStorage();
@@ -34,20 +36,18 @@ export class Connection {
   #limits = { lineBytes: Infinity, depth: Infinity };
   /** Gets the notifications, as `(method, params)`. */
   onNotification = () => {};
+  /** Called once, when nothing can be sent any more. */
+  onEnd = () => {};
 
   /** `program` is a path, or an array of a path and its first arguments. */
-  static async start(program) {
-    const connection = new Connection();
-    connection.#spawn([program ?? (process.env.LOUPE_BIN || "loupe")].flat());
-    try {
-      const hello = await connection.call("initialize", { protocolVersion: PROTOCOL_VERSION, client: CLIENT });
-      if (hello.protocolVersion !== PROTOCOL_VERSION) throw new LoupeError(`loupe ${hello.version} speaks version ${hello.protocolVersion} of the protocol`, "UnsupportedProtocol");
-      connection.#limits = hello.limits;
-    } catch (error) {
-      connection.#child.kill();
-      throw error;
-    }
-    return connection;
+  constructor(program) {
+    this.#spawn([program ?? (process.env.LOUPE_BIN || "loupe")].flat());
+  }
+
+  async initialize() {
+    const hello = await this.call("initialize", { protocolVersion: PROTOCOL_VERSION, client: CLIENT });
+    if (hello.protocolVersion !== PROTOCOL_VERSION) throw new LoupeError(`loupe ${hello.version} speaks version ${hello.protocolVersion} of the protocol`, "UnsupportedProtocol");
+    this.#limits = hello.limits;
   }
 
   #spawn([program, ...args]) {
@@ -89,6 +89,12 @@ export class Connection {
     return this.#failure !== null || this.#isEnding;
   }
 
+  /** Why a call fails without being sent. */
+  closedError() {
+    const { message, kind, detail } = this.#failure ?? closedError();
+    return new LoupeError(message, kind, detail);
+  }
+
   /** Refuses what a route handler asks for before it has decided. */
   assertDecided(method) {
     const route = deciding.getStore();
@@ -103,7 +109,7 @@ export class Connection {
    */
   async call(method, params, { isUrgent = false } = {}) {
     if (!isUrgent) this.assertDecided(method);
-    if (this.#failure || this.#isEnding) throw this.#failure ?? closedError();
+    if (this.isClosed) throw this.closedError();
     const id = ++this.#lastId;
     const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
     const problem = this.#problemOf(line);
@@ -181,13 +187,23 @@ export class Connection {
     this.#child.kill();
   }
 
+  /** Fails all calls, and has a daemon that does not answer end. It may still be able to take its browser with it. */
+  abandon(error) {
+    this.#fail(error);
+    this.#child.stdin.end();
+    const timers = [undefined, "SIGKILL"].map((signal, index) => setTimeout(() => this.#child.kill(signal), (index + 1) * STEP_MS));
+    this.#exited.then(() => timers.forEach(clearTimeout));
+  }
+
   #fail(error) {
-    this.#failure ??= error;
+    if (this.#failure) return;
+    this.#failure = error;
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     this.#waiting = [];
     // Each gets an error of its own, because each has a stack of its own.
-    for (const { fail } of pending) fail(new LoupeError(this.#failure.message, this.#failure.kind, this.#failure.detail));
+    for (const { fail } of pending) fail(new error.constructor(error.message, error.kind, error.detail));
+    this.onEnd();
   }
 
   /** Closes the browser, ends the daemon and waits until it is gone. */

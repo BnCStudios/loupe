@@ -19,10 +19,26 @@ const PASSING = new Set(["BrowserRefused", "Timeout", "ElementNotFound"]);
 const GONE = new Set(["Closed", "DaemonExited"]);
 const STATES = ["attached", "detached", "visible", "hidden"];
 const LOAD_STATES = ["load", "domcontentloaded"];
+/** How much longer than its own time limit a launch may take. A daemon that works says before that why it failed. */
+const LAUNCH_GRACE_MS = 5_000;
+/** The longest time of a timer in Node, about 24 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 async function save(path, data) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, data);
+}
+
+/** Throws the first of these errors of route handlers, which no call has told, and warns of the others. */
+function tellLate(errors) {
+  const [first, ...others] = errors.splice(0).filter((error) => !TOLD_ONCE.has(error?.kind));
+  others.forEach(warn);
+  if (first !== undefined) throw first;
+}
+
+/** For errors of route handlers that no call is left to throw. */
+function warn(error) {
+  process.emitWarning(`a route handler failed, and no call was left to throw this: ${error?.stack ?? error}`, "LoupeWarning");
 }
 
 /** Tries until `test` holds for what `read(remainingMs)` gives, or the time is up, and at least once. */
@@ -55,32 +71,36 @@ export const chromium = {
       hasNoSandbox: own.chromiumSandbox === false ? true : undefined,
       timeoutMs: toTimeoutMs(own.timeout),
     };
-    return start(own.loupePath, (connection) => connection.call("browser.launch", params));
+    return start(own.loupePath, "browser.launch", params);
   },
 
   async connectOverCDP(endpoint, options) {
     const own = toOptions("chromium.connectOverCDP", options, ["timeout", "loupePath"]);
     const params = { endpoint: toText("chromium.connectOverCDP", "endpoint", endpoint), timeoutMs: toTimeoutMs(own.timeout) };
-    const browser = await start(own.loupePath, (connection) => connection.call("browser.connectOverCDP", params));
-    try {
+    return start(own.loupePath, "browser.connectOverCDP", params, async (browser) => {
       const { context } = await browser._connection.call("browser.defaultContext", { browser: browser._handle });
       new BrowserContext(browser, context, { viewport: null });
-      return browser;
-    } catch (error) {
-      await browser.close();
-      throw error;
-    }
+    });
   },
 };
 refuse(chromium, "chromium", "connect launchPersistentContext launchServer executablePath");
 
-async function start(program, open) {
-  const connection = await Connection.start(program);
+async function start(program, method, params, prepare = async () => {}) {
+  const connection = new Connection(program);
+  const giveUp = () => connection.abandon(new TimeoutError(`${method}: Timeout ${params.timeoutMs}ms exceeded: loupe does not answer`));
+  const timer = setTimeout(giveUp, Math.min(params.timeoutMs + LAUNCH_GRACE_MS, MAX_TIMER_MS));
+  let handle;
   try {
-    return new Browser(connection, (await open(connection)).browser);
+    await connection.initialize();
+    handle = (await connection.call(method, params)).browser;
+    const browser = new Browser(connection, handle);
+    await prepare(browser);
+    return browser;
   } catch (error) {
-    await connection.close();
+    await connection.close(handle);
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -88,6 +108,9 @@ class Browser {
   _contexts = new Set();
   /** Open pages by their handles. */
   _pages = new Map();
+  /** Errors of route handlers whose context has been closed. */
+  #errors = [];
+  #isClosed = false;
   #closing;
 
   constructor(connection, handle) {
@@ -98,6 +121,16 @@ class Browser {
       if (method === "route.request") Route._ask(connection, page, params);
       else if (method === "route.failed") page?._route?._giveUp(params);
     };
+    connection.onEnd = () => this.#forgetAll();
+  }
+
+  #forgetAll() {
+    for (const context of this.contexts()) context._forget();
+  }
+
+  _addError(error) {
+    if (this.#isClosed) warn(error);
+    else this.#errors.push(error);
   }
 
   contexts() {
@@ -124,6 +157,7 @@ class Browser {
       return page;
     } catch (error) {
       await context.close().catch(() => {});
+      context._forget();
       throw error;
     }
   }
@@ -136,10 +170,9 @@ class Browser {
 
   async #close() {
     await this._connection.close(this._handle);
-    const pages = [...this._pages.values()];
-    for (const page of pages) page._forget();
-    this._contexts.clear();
-    Page._tellLate(pages);
+    this.#forgetAll();
+    this.#isClosed = true;
+    tellLate(this.#errors);
   }
 }
 refuse(Browser.prototype, "browser", "on once off version browserType newBrowserCDPSession startTracing stopTracing");
@@ -158,6 +191,8 @@ class BrowserContext {
   #timeout;
   /** Whose storage `storageState` reads: all that a page of this context was at. */
   #origins;
+  /** Errors of route handlers whose page has been closed. */
+  #errors = [];
   #closing;
 
   constructor(browser, handle, { viewport, baseURL, origins }) {
@@ -188,18 +223,37 @@ class BrowserContext {
 
   /** @returns {Promise<any>} */
   #call(method, params) {
-    if (!this.#browser._contexts.has(this)) return Promise.reject(closedError());
+    if (this.#isClosed) return Promise.reject(this.#browser._connection.closedError());
     return this.#browser._connection.call(method, { context: this.#handle, ...params });
+  }
+
+  get #isClosed() {
+    return !this.#browser._contexts.has(this);
+  }
+
+  _addError(error) {
+    if (this.#isClosed) this.#browser._addError(error);
+    else this.#errors.push(error);
+  }
+
+  /** Its pages go with it, and its errors to the browser. */
+  _forget() {
+    for (const page of this.pages()) page._forget();
+    this.#browser._contexts.delete(this);
+    for (const error of this.#errors.splice(0)) this.#browser._addError(error);
   }
 
   async newPage() {
     const { page: handle } = await this.#call("context.newPage");
+    // The page goes with its context.
+    if (this.#isClosed || this.#closing) throw this.#browser._connection.closedError();
     const page = new Page(this, handle);
     if (this.#viewport) {
       try {
         await page.setViewportSize(this.#viewport);
       } catch (error) {
         await page.close().catch(() => {});
+        page._forget();
         throw error;
       }
     }
@@ -235,23 +289,23 @@ class BrowserContext {
 
   async close(options) {
     toOptions("context.close", options, []);
-    if (!this.#browser._contexts.has(this)) return this.#closing;
+    if (this.#isClosed) return this.#closing;
     this.#browser._connection.assertDecided("context.close");
     return (this.#closing ??= this.#close());
   }
 
   async #close() {
-    const pages = this.pages();
     const sent = this.#call("context.close");
-    for (const page of pages) page._letGo();
+    for (const page of this.pages()) page._letGo();
     try {
       await sent;
     } catch (error) {
       if (!this.#browser._connection.isClosed) throw error;
     }
-    for (const page of pages) page._forget();
-    this.#browser._contexts.delete(this);
-    Page._tellLate(pages);
+    for (const page of this.pages()) page._forget();
+    const errors = this.#errors.splice(0);
+    this._forget();
+    tellLate(errors);
   }
 }
 refuse(BrowserContext.prototype, "context", "on once off route unroute unrouteAll addInitScript exposeFunction exposeBinding grantPermissions clearPermissions " +
@@ -317,7 +371,7 @@ export class Page {
    * @returns {Promise<any>}
    */
   async _call(method, params, { isMoving = true } = {}) {
-    if (this.isClosed() || this.#isClosing) throw closedError();
+    if (this.isClosed() || this.#isClosing) throw this.#browser._connection.closedError();
     if (this.#errors.length > 0) throw this.#errors.shift();
     const refresh = () => this.#send("page.url", { timeoutMs: Math.min(params.timeoutMs, MAX_REFRESH_MS) });
     const [answer, place] = await Promise.allSettled([this.#send(method, params), isMoving ? refresh() : { url: null }]);
@@ -338,9 +392,9 @@ export class Page {
     this.#context._visited(url);
   }
 
-  /** Keeps an error for the next call, or raises it as an unhandled rejection if there is none to come. */
+  /** Keeps an error for the next call, or for whatever is closed next if this page has been. */
   _addError(error) {
-    if (this.isClosed()) Promise.reject(error);
+    if (this.isClosed()) this.#context._addError(error);
     else this.#errors.push(error);
   }
 
@@ -479,8 +533,9 @@ export class Page {
     } catch (error) {
       if (!this.#browser._connection.isClosed) throw error;
     }
+    const errors = this.#errors.splice(0);
     this._forget();
-    Page._tellLate([this]);
+    tellLate(errors);
   }
 
   get _isClosing() {
@@ -493,14 +548,13 @@ export class Page {
     this._route?._drop();
   }
 
+  /** Its errors go to its context. */
   _forget() {
+    this._letGo();
+    this._handlers = [];
     this.#context._pages.delete(this);
     this.#browser._pages.delete(this.#handle);
-  }
-
-  /** Throws the first error of a route handler that no call has told. */
-  static _tellLate(pages) {
-    for (const page of pages) for (const error of page.#errors.splice(0)) if (!TOLD_ONCE.has(error.kind)) throw error;
+    for (const error of this.#errors.splice(0)) this.#context._addError(error);
   }
 }
 refuse(Page.prototype, "page", "$ $$ $eval $$eval on once off addInitScript addScriptTag addStyleTag bringToFront dblclick dispatchEvent dragAndDrop emulateMedia " +
@@ -668,7 +722,9 @@ class Route {
   #handle;
   /** Why it is too late for a decision. */
   #lost = null;
-  #sent = null;
+  /** What became of the decisions that the handler made while it ran. */
+  #sent = [];
+  #isRunning = false;
 
   constructor(connection, page, data) {
     this.connection = connection;
@@ -694,7 +750,9 @@ class Route {
   }
 
   #decide(make) {
-    return (this.#sent = this.#send(make));
+    const sent = this.#send(make);
+    if (this.#isRunning) this.#sent.push(sent.then(() => null, (error) => ({ error })));
+    return sent;
   }
 
   async #send(make) {
@@ -728,17 +786,20 @@ class Route {
   }
 
   async #run(handler) {
-    let hasFailed = false;
+    let failure = null;
+    this.#isRunning = true;
     try {
       await deciding.run(this, () => handler(this, this.#request));
     } catch (error) {
-      hasFailed = true;
-      if (!this.#lost && !GONE.has(error?.kind)) this.#page._addError(error);
+      failure = { error };
     }
-    // One that was refused, and that the handler did not wait for.
-    if (this.#sent) hasFailed ||= await this.#sent.then(() => false, () => true);
+    this.#isRunning = false;
+    // The last one can have been refused without the handler waiting for it. One too many does no harm.
+    failure ??= (await Promise.all(this.#sent)).at(-1);
     // A handler that has only kept the route can still decide later.
-    if (hasFailed && !this.isDecided) await this.abort().catch(() => {});
+    if (!failure || failure.error?.kind === "RouteHandled") return;
+    if (!this.#lost && !GONE.has(failure.error?.kind)) this.#page._addError(failure.error);
+    if (!this.isDecided) await this.abort().catch(() => {});
   }
 
   static _ask(connection, page, data) {
