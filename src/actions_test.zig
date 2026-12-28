@@ -223,8 +223,6 @@ test "a click waits until a person could do it" {
         .{ "<button id=go style='visibility:hidden'>go</button>", "it is not visible" },
         .{ "<div inert><button id=go>go</button></div>", "it is inert" },
         .{ "<style>@keyframes a { to { transform: translateX(400px) } } #go { animation: a 1s infinite alternate linear }</style><button id=go>go</button>", "it is moving" },
-        // Always about to start.
-        .{ "<button id=go>go</button><img src=x onerror=\"const a = $('go').animate({ translate: '400px' }, 1000); const hold = () => { a.pause(); a.currentTime = 0; a.play(); requestAnimationFrame(hold) }; hold()\">", "it is moving" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try stand.show(case[0], "");
@@ -233,6 +231,11 @@ test "a click waits until a person could do it" {
         try stand.expectProblem(case[1]);
         try stand.expectJson("log", "[]");
     }
+    // Its animation is always about to start.
+    try stand.show("<button id=go>go</button>", "const a = $('go').animate({ translate: '400px' }, 1000); const hold = () => { a.pause(); a.currentTime = 0; a.play(); requestAnimationFrame(hold) }; hold()");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    try stand.expectProblem("it is moving");
+    try stand.expectJson("log", "[]");
     // The label of a control stands for it, but not what else is in that label.
     try stand.show("<label id=label><input type=checkbox id=box style='position:absolute;width:80px;height:20px;left:0;top:0'><span id=face style='position:absolute;width:80px;height:20px;left:0;top:0'>on</span></label>", "");
     try page.locator("#box").click(long);
