@@ -65,6 +65,26 @@ const Stand = struct {
         try self.expectJson(text, "0");
     }
 
+    /// The addresses that the server was asked for since `clearRequests`.
+    fn expectAsked(self: *Stand, arena: Allocator, targets: []const []const u8) !void {
+        var index: usize = 0;
+        for (try self.server.requests(arena)) |request| {
+            // Chrome wants the icon of a page some time after it was loaded.
+            if (std.mem.eql(u8, request.target, "/favicon.ico")) continue;
+            errdefer std.debug.print("asked for {s}\n", .{request.target});
+            try testing.expect(index < targets.len);
+            try testing.expectEqualStrings(targets[index], request.target);
+            index += 1;
+        }
+        try testing.expectEqual(targets.len, index);
+    }
+
+    /// After a new layout Chrome moves the mouse once more to where it was, which must
+    /// not be on what the next page shows.
+    fn parkMouse(self: *Stand) !void {
+        try self.page.post("Input.dispatchMouseEvent", .{ .type = "mouseMoved", .x = 700, .y = 500 });
+    }
+
     fn expectJson(self: *Stand, expression: []const u8, json: []const u8) !void {
         return expectPage(&self.page, expression, json);
     }
@@ -230,7 +250,7 @@ test "a press never lands on something else" {
     // The mouse moves after the check and before the press, so this is right between them.
     const buttons = "<style>button, iframe, #trap { position: absolute; left: 0; top: 0; width: 200px; height: 100px; border: 0 }</style><button id=go>go</button>";
     const swap = "window.seen = []; for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'focusin']) document.addEventListener(name, (event) => seen.push(name + ':' + event.target.id), true);" ++
-        "addEventListener('pointermove', () => { CHANGE }, { once: true })";
+        "$('go').addEventListener('pointermove', () => { CHANGE }, { once: true })";
     const good = "[\"pointerdown:go\",\"mousedown:go\",\"focusin:go\",\"pointerup:go\",\"mouseup:go\"]";
     for ([_][]const u8{
         // Replaced by a new one, with something else in between.
@@ -247,6 +267,7 @@ test "a press never lands on something else" {
         errdefer std.debug.print("{s}\n", .{change});
         const script = try std.mem.replaceOwned(u8, testing.allocator, swap, "CHANGE", change);
         defer testing.allocator.free(script);
+        try stand.parkMouse();
         try stand.show(buttons, script);
         try page.locator("#go").click(long);
         try stand.expectJson("log", "[\"go\"]");
@@ -258,14 +279,16 @@ test "a press never lands on something else" {
     }
 
     // Covered for good: nothing at all is clicked.
-    try stand.show(buttons, "addEventListener('pointermove', () => document.body.insertAdjacentHTML('beforeend', '<button id=trap>no</button>'), { once: true })");
+    try stand.parkMouse();
+    try stand.show(buttons, "$('go').addEventListener('pointermove', () => document.body.insertAdjacentHTML('beforeend', '<button id=trap>no</button>'), { once: true })");
     try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
     try stand.expectProblem("covered by <button id=\"trap\">");
     try stand.expectJson("[log, document.activeElement.localName]", "[[],\"body\"]");
 
     // Another document has the same place, and a button there.
     var slow: SlowReader = .{ .server = stand.server };
-    try stand.show(buttons, "addEventListener('pointermove', () => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); }, { once: true })");
+    try stand.parkMouse();
+    try stand.show(buttons, "$('go').addEventListener('pointermove', () => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); }, { once: true })");
     try page.addObserver(.{ .context = &slow, .onEvent = SlowReader.onEvent });
     defer page.removeObserver(&slow);
     try testing.expectError(error.ElementNotFound, page.locator("#go").click(.{ .timeout_ms = 1_500 }));
@@ -275,7 +298,8 @@ test "a press never lands on something else" {
     try stand.expectJson("sessionStorage.click", "\"other\"");
 
     // The page's own clicks, and presses elsewhere, are not those of the guard.
-    try stand.show(buttons ++ "<button id=far style='left:400px'>far</button>", "addEventListener('pointermove', () => { $('far').click(); $('go').outerHTML = '<button id=go>go</button>' }, { once: true })");
+    try stand.parkMouse();
+    try stand.show(buttons ++ "<button id=far style='left:400px'>far</button>", "$('go').addEventListener('pointermove', () => { $('far').click(); $('go').outerHTML = '<button id=go>go</button>' }, { once: true })");
     try page.locator("#go").click(long);
     try stand.expectJson("log", "[\"far?\",\"go\"]");
 }
@@ -518,11 +542,11 @@ test "requests are answered, changed and stopped" {
     try stand.expectJson("fetch('/binary', { method: 'POST', headers: { 'x-mark': 7 }, body: new Uint8Array([0, 200, 10]) }).then(async (r) => [r.status, ...new Uint8Array(await r.arrayBuffer())])", "[201,0,255,0,200,10]");
     try testing.expect(seen.is_header_there);
     try testing.expectEqualStrings("\x00\xc8\x0a", seen.post_data[0..seen.len]);
-    try testing.expectEqual(0, (try stand.server.requests(arena)).len);
+    try stand.expectAsked(arena, &.{});
     // The server only takes GET, and says so.
     try stand.expectJson("fetch('/change').then((r) => [r.status, new URL(r.url).pathname])", "[405,\"/change\"]");
     try testing.expectEqual(1, stand.server.requestCount("/changed?x=1"));
-    try testing.expectEqual(1, (try stand.server.requests(arena)).len);
+    try stand.expectAsked(arena, &.{"/changed?x=1"});
     try stand.goTo(page, "/moved");
     try expect.expectUrl(page, "**/second.html", long);
     try testing.expectEqual(0, stand.server.requestCount("/moved"));
@@ -619,7 +643,7 @@ test "cookies and storage move to another context" {
     const state = try storage.exportState(page, arena, .{ .origins = &.{ "https://a.test/", localhost, "https://empty.test" } });
     try testing.expectError(error.InvalidOrigin, storage.exportState(page, arena, .{ .origins = &.{"a.test"} }));
     // No server was asked, and the page is as it was, with no tab beside it.
-    try testing.expectEqual(0, (try stand.server.requests(arena)).len);
+    try stand.expectAsked(arena, &.{});
     try stand.expectJson("[mark, location.pathname]", "[1,\"/\"]");
     try testing.expectEqual(1, try countTabs(page, arena));
 
