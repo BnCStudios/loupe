@@ -333,6 +333,120 @@ const SlowReader = struct {
     }
 };
 
+/// The node that an expression gives, for `locatorForNode`.
+fn nodeOf(page: *loupe.Page, expression: []const u8) !loupe.Locator {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const member = loupe.connection.member;
+    const found = try page.call(arena, "Runtime.evaluate", .{ .expression = expression });
+    const described = try page.call(arena, "DOM.describeNode", .{ .objectId = loupe.connection.string(member(member(found, "result"), "objectId")).? });
+    return page.locatorForNode(loupe.connection.integer(member(member(described, "node"), "backendNodeId")).?);
+}
+
+test "a locator for a node means that one and no other" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.show("<button>one</button><button id=two>two</button><input value=a><input id=b value=b><input type=checkbox><input type=checkbox id=c><select id=s><option>x<option>y</select><div id=host></div>text", "$('host').attachShadow({ mode: 'open' }).innerHTML = '<button id=deep>deep</button>'; window.before = document.documentElement.outerHTML");
+    const two = try nodeOf(page, "$('two')");
+    try two.click(long);
+    try (try nodeOf(page, "$('host').shadowRoot.firstChild")).click(long);
+    try stand.expectJson("log", "[\"two\",\"deep\"]");
+    const field = try nodeOf(page, "$('b')");
+    try field.fill("new", long);
+    try field.press("End", long);
+    try field.press("!", long);
+    const value = try field.inputValue(testing.allocator, short);
+    defer testing.allocator.free(value);
+    try testing.expectEqualStrings("new!", value);
+    const box = try nodeOf(page, "$('c')");
+    try box.check(long);
+    try stand.expectJson("[...document.querySelectorAll('[type=checkbox]')].map((box) => box.checked)", "[false,true]");
+    try box.uncheck(long);
+    try (try nodeOf(page, "$('s')")).selectOption(&.{"y"}, long);
+    try stand.expectJson("$('s').value", "\"y\"");
+    const text = try two.textContent(testing.allocator, short);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("two", text);
+    try testing.expect(try two.isVisible());
+    try testing.expectEqual(1, try two.count());
+    try two.waitFor(.visible, short);
+    try expect.expectText(two, .{ .exact = "two" }, short);
+    try testing.expectError(error.WrongElement, two.fill("x", long));
+    try testing.expectError(error.WrongElement, (try nodeOf(page, "document.body.lastChild")).click(long));
+    try stand.expectProblem("#text is not an element");
+    // Looking at them leaves nothing in the page.
+    try stand.expectJson("document.documentElement.outerHTML === before", "true");
+    try testing.expectEqual(0, page.failedPosts());
+
+    // Gone, with one in its place that looks the same.
+    try stand.expectJson("$('two').outerHTML = '<button id=two>two</button>'; log.length = 0", "0");
+    try expectStale(two);
+    try stand.expectProblem("click locatorForNode(");
+    try stand.expectProblem("): it was removed from the page");
+    try stand.expectJson("log", "[]");
+    // It never was there, or cannot be.
+    for ([_]i64{ 0, -1, 2_000_000_000, std.math.maxInt(i64), std.math.minInt(i64) }) |id| try expectStale(page.locatorForNode(id));
+    // Of a frame, and of an earlier document.
+    try stand.show("<iframe id=frame srcdoc='<button>in</button>'></iframe><button id=two>two</button>", "");
+    try expectStale(box);
+    try page.waitForFunction("$('frame').contentDocument.querySelector('button')", 10_000);
+    try expectStale(try nodeOf(page, "$('frame').contentDocument.querySelector('button')"));
+    try stand.expectJson("log", "[]");
+
+    // It leaves while something waits for it.
+    try stand.show("<button id=go disabled>go</button>", "setTimeout(() => { $('go').outerHTML = '<button id=go>go</button>' }, 100)");
+    const waiting = try nodeOf(page, "$('go')");
+    try testing.expectError(error.StaleNode, waiting.click(long));
+    try stand.show("<button id=go>go</button>", "setTimeout(() => $('go').remove(), 100)");
+    try (try nodeOf(page, "$('go')")).waitFor(.detached, long);
+
+    // It leaves between the check and the press, for one that looks the same, or with the
+    // whole document. What is there then is not pressed.
+    const between = "let isDone = false; addEventListener('pointermove', () => { if (isDone || document.adoptedStyleSheets.length === 0) return; isDone = true; CHANGE })";
+    for ([_][]const u8{
+        "$('go').outerHTML = '<button id=go>go</button>'",
+        "location.href = '/second.html'; const until = performance.now() + 50; while (performance.now() < until);",
+    }) |change| for ([_]loupe.locator.WaitOptions{ long, .{ .timeout_ms = 0 } }) |options| {
+        errdefer std.debug.print("{s}\n", .{change});
+        const script = try std.mem.replaceOwned(u8, testing.allocator, between, "CHANGE", change);
+        defer testing.allocator.free(script);
+        try stand.show("<style>button { width: 200px; height: 100px }</style><button id=go>go</button>", script);
+        try testing.expectError(error.StaleNode, (try nodeOf(page, "$('go')")).click(options));
+        try stand.expectJson("window.log ?? []", "[]");
+    };
+    // An action that takes the page away was done.
+    try stand.show("<a id=go href=second.html>go</a>", "");
+    try (try nodeOf(page, "$('go')")).click(long);
+    try expect.waitForUrl(page, "**/second.html", long);
+    try stand.show("<select id=go><option>x<option>y</select>", "$('go').onchange = () => { location.href = '/second.html' }");
+    try (try nodeOf(page, "$('go')")).selectOption(&.{"y"}, long);
+    try expect.waitForUrl(page, "**/second.html", long);
+}
+
+/// That everything fails, although there is a lot of time, but for waiting until it has gone.
+fn expectStale(node: loupe.Locator) !void {
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectError(error.StaleNode, node.fill("x", long));
+    try testing.expectError(error.StaleNode, node.press("a", long));
+    try testing.expectError(error.StaleNode, node.check(long));
+    try testing.expectError(error.StaleNode, node.selectOption(&.{"x"}, long));
+    try testing.expectError(error.StaleNode, node.textContent(testing.allocator, long));
+    try testing.expectError(error.StaleNode, node.inputValue(testing.allocator, long));
+    try testing.expectError(error.StaleNode, node.isVisible());
+    try testing.expectError(error.StaleNode, node.count());
+    try testing.expectError(error.StaleNode, node.waitFor(.attached, long));
+    try testing.expectError(error.StaleNode, expect.expectVisible(node, long));
+    try testing.expectError(error.StaleNode, expect.expectText(node, .{ .exact = "two" }, long));
+    try node.waitFor(.detached, long);
+    try expect.expectHidden(node, long);
+    try testing.expectError(error.StaleNode, node.click(long));
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < long.timeout_ms.? / 2);
+}
+
 test "text goes into its field and nowhere else" {
     var stand: Stand = undefined;
     try stand.init();

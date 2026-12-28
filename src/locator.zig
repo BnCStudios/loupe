@@ -3,6 +3,7 @@
 //! What fails says why in `Page.problem`, with the locator and the last reason:
 //! - `error.InvalidSelector`, at once: a selector or a role that cannot be.
 //! - `error.AmbiguousLocator`, at once: more than one match, see `Pick`.
+//! - `error.StaleNode`, at once: the node of `Page.locatorForNode` has left the page.
 //! - `error.WrongElement`, at once: one that cannot do this, such as text into a link.
 //! - `error.InvalidValue`, at once: a value that the control does not take.
 //! - `error.InvalidKey`, at once: a key that has no such name.
@@ -54,6 +55,8 @@ pub const Selector = union(enum) {
     text: struct { text: []const u8, options: TextOptions = .{} },
     label: struct { text: []const u8, options: TextOptions = .{} },
     test_id: []const u8,
+    /// The `backendNodeId` that the protocol has for one node of the DOM.
+    node: i64,
 };
 
 pub const Pick = union(enum) {
@@ -72,7 +75,8 @@ pub const WaitOptions = struct {
 
 pub const State = enum { attached, detached, visible, hidden };
 
-/// Names elements and does not hold them, so that every use looks for them again.
+/// Names elements and does not hold them, so that every use looks for them again. Only
+/// `Selector.node` means one element and no other, whatever takes its place.
 ///
 /// Every action waits until its element is there, visible, enabled and, but for
 /// `press`, at rest and not covered. The press itself is watched: when the page
@@ -150,6 +154,8 @@ pub const Locator = struct {
             _ = arena_state.reset(.retain_capacity);
             const seen: ?Reply = self.look(arena_state.allocator(), wait, .{ .op = .look, .want = .visible }) catch |err| switch (err) {
                 error.BetweenPages => null,
+                // It does not come back.
+                error.StaleNode => |e| return if (state == .detached or state == .hidden) {} else e,
                 else => |e| return e,
             };
             if (seen) |reply| {
@@ -199,6 +205,7 @@ pub const Locator = struct {
             .text => |own| try writer.print("getByText(\"{s}\")", .{own.text}),
             .label => |own| try writer.print("getByLabel(\"{s}\")", .{own.text}),
             .test_id => |id| try writer.print("getByTestId(\"{s}\")", .{id}),
+            .node => |id| try writer.print("locatorForNode({d})", .{id}),
         }
         switch (self.pick) {
             .only => {},
@@ -258,7 +265,11 @@ pub const Locator = struct {
             .last => -1,
             .nth => |index| index,
         };
-        const reply = try ask(self.page, arena, wait, full);
+        const reply = if (self.selector != .node) try ask(self.page, arena, wait, full) else askNode(self.page, arena, wait, full, self.selector.node) catch |err| switch (err) {
+            // The node stays behind in the document that leaves.
+            error.BetweenPages => Reply{ .status = .stale, .reason = "the page went on to another document" },
+            else => |e| return e,
+        };
         const what: []const u8 = if (request.action) |action| @tagName(action) else @tagName(request.op);
         const failure: anyerror = switch (reply.status) {
             .ambiguous => {
@@ -267,6 +278,7 @@ pub const Locator = struct {
                 return error.AmbiguousLocator;
             },
             .invalid => error.InvalidSelector,
+            .stale => error.StaleNode,
             .wrong => error.WrongElement,
             .value => error.InvalidValue,
             .ok, .ready, .done, .wait, .missing, .option => return reply,
@@ -289,6 +301,8 @@ pub const Locator = struct {
             if (reply.status == .done) return;
             if (reply.status == .ok) return self.verify(action == .check, reply.is_detached, wait);
             if (wait.isOver()) {
+                // The node may have left during this last try.
+                if (self.selector == .node) _ = try self.look(arena_state.allocator(), wait, .{ .op = .count });
                 try self.setProblem(@tagName(action), .{ .reason = reply.reason });
                 return switch (reply.status) {
                     .missing => error.ElementNotFound,
@@ -331,7 +345,7 @@ pub const Locator = struct {
         if (action == .press) request.key = action.press.key.name;
         const start = self.look(arena, wait, request) catch |err| {
             // The events of the element took the page away, but it was done before.
-            if (err == error.BetweenPages and watch.outcome == .hit) return .{ .status = .done };
+            if ((err == error.BetweenPages or err == error.StaleNode) and watch.outcome == .hit) return .{ .status = .done };
             return err;
         };
         if (start.status != .ready) return start;
@@ -376,7 +390,11 @@ pub const Locator = struct {
             _ = arena_state.reset(.retain_capacity);
             if (self.look(arena_state.allocator(), wait, .{ .op = .look, .want = .checked })) |reply| {
                 if (if (reply.status == .ok) reply.checked == is_on else may_be_gone) return;
-            } else |err| if (err != error.BetweenPages) return err;
+            } else |err| switch (err) {
+                error.BetweenPages => {},
+                error.StaleNode => |e| return if (may_be_gone) {} else e,
+                else => |e| return e,
+            }
             if (wait.isOver()) {
                 try self.setProblem(if (is_on) "check" else "uncheck", .{ .reason = if (is_on) "it is still off after the click" else "it is still on after the click" });
                 return error.StateNotReached;
@@ -491,12 +509,14 @@ const WireSelector = struct {
             .text => |own| .{ .text = .{ .text = own.text, .exact = own.options.exact } },
             .label => |own| .{ .label = .{ .text = own.text, .exact = own.options.exact } },
             .test_id => |id| .{ .test_id = id },
+            // It is handed over as an object.
+            .node => .{},
         };
     }
 };
 
 pub const Reply = struct {
-    status: enum { ok, ready, done, wait, missing, ambiguous, invalid, wrong, value, option } = .ok,
+    status: enum { ok, ready, done, wait, missing, ambiguous, invalid, stale, wrong, value, option } = .ok,
     reason: []const u8 = "",
     count: usize = 0,
     is_visible: bool = false,
@@ -525,7 +545,31 @@ const Outcome = enum {
 
 /// Asks `locator.js` in the document that the page shows now.
 pub fn ask(page: *Page, arena: Allocator, wait: Wait, request: Request) !Reply {
-    const value = try evaluate(page, arena, wait, try script(arena, request));
+    return readReply(arena, try evaluate(page, arena, wait, try script(arena, request)));
+}
+
+/// As `ask`, about one node of the DOM.
+fn askNode(page: *Page, arena: Allocator, wait: Wait, request: Request, id: i64) !Reply {
+    const own_limit = limitCalls(page, wait);
+    defer page.timeout_ms = own_limit;
+    const world = try openWorld(page, arena);
+    const found = callPage(page, arena, "DOM.resolveNode", .{ .backendNodeId = id, .objectGroup = world_name, .executionContextId = world }) catch |err| switch (err) {
+        error.BrowserRefused => return .{ .status = .stale, .reason = "the page has no such node any more" },
+        else => |e| return e,
+    };
+    // Objects keep their nodes in memory. The whole group is no error when it has gone.
+    defer page.post("Runtime.releaseObjectGroup", .{ .objectGroup = world_name }) catch {};
+    const reply = try callPage(page, arena, "Runtime.callFunctionOn", .{
+        .functionDeclaration = library,
+        .executionContextId = world,
+        .arguments = .{ .{ .value = request }, .{ .objectId = string(member(member(found, "object"), "objectId")) orelse return error.UnexpectedReply } },
+        .returnByValue = true,
+        .awaitPromise = true,
+    });
+    return readReply(arena, try resultOf(page, reply));
+}
+
+fn readReply(arena: Allocator, value: Value) !Reply {
     return std.json.parseFromValueLeaky(Reply, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => |e| e,
         else => error.UnexpectedReply,
@@ -534,16 +578,32 @@ pub fn ask(page: *Page, arena: Allocator, wait: Wait, request: Request) !Reply {
 
 /// The value of an expression in the world of `locator.js`, which lives in `arena`.
 pub fn evaluate(page: *Page, arena: Allocator, wait: Wait, expression: []const u8) !Value {
-    const own_limit = page.timeout_ms;
+    const own_limit = limitCalls(page, wait);
     defer page.timeout_ms = own_limit;
-    page.timeout_ms = @min(own_limit, wait.left() +| GRACE_MS);
-    const world = try callPage(page, arena, "Page.createIsolatedWorld", .{ .frameId = page.main_frame, .worldName = world_name });
     const reply = try callPage(page, arena, "Runtime.evaluate", .{
         .expression = expression,
-        .contextId = integer(member(world, "executionContextId")) orelse return error.UnexpectedReply,
+        .contextId = try openWorld(page, arena),
         .returnByValue = true,
         .awaitPromise = true,
     });
+    return resultOf(page, reply);
+}
+
+/// Lets each call take what is left of `wait`, and returns the limit that is to be put
+/// back into `page.timeout_ms`.
+fn limitCalls(page: *Page, wait: Wait) u32 {
+    const own_limit = page.timeout_ms;
+    page.timeout_ms = @min(own_limit, wait.left() +| GRACE_MS);
+    return own_limit;
+}
+
+/// The world of `locator.js` in the document that the page shows now.
+fn openWorld(page: *Page, arena: Allocator) !i64 {
+    const world = try callPage(page, arena, "Page.createIsolatedWorld", .{ .frameId = page.main_frame, .worldName = world_name });
+    return integer(member(world, "executionContextId")) orelse error.UnexpectedReply;
+}
+
+fn resultOf(page: *Page, reply: Value) !Value {
     if (member(reply, "exceptionDetails")) |details| {
         try page.setProblem(exceptionText(details));
         return error.ScriptFailed;
@@ -897,6 +957,7 @@ test "a locator is written as it was made" {
         .{ page.getByText("b", .{}).nth(2), "getByText(\"b\").nth(2)" },
         .{ page.getByLabel("c", .{}), "getByLabel(\"c\")" },
         .{ page.getByTestId("d"), "getByTestId(\"d\")" },
+        .{ page.locatorForNode(7), "locatorForNode(7)" },
     }) |case| {
         var buffer: [64]u8 = undefined;
         try testing.expectEqualStrings(case[1], try std.mem.print(&buffer, "{f}", .{case[0]}));
