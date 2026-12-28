@@ -33,7 +33,8 @@ pub const Overrides = struct {
     /// The page does not get to know it.
     url: ?[]const u8 = null,
     method: ?[]const u8 = null,
-    /// All headers, not only those that change.
+    /// All headers, not only those that change. The request fails when there is one that
+    /// only the browser sets, such as `Host` or `Content-Length`.
     headers: ?[]const Header = null,
     post_data: ?[]const u8 = null,
 };
@@ -302,9 +303,9 @@ fn answer(page: *Page, arena: Allocator, id: []const u8, decision: Decision) !vo
         }),
         .abort => |reason| return page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = @tagName(reason) }),
     }
-    // Only does something if the browser refused the answer, for a reason that
-    // `validate` does not know. A plain `continue` has nothing to refuse.
-    if (decision == .fulfill or decision.@"continue".url != null or decision.@"continue".headers != null)
+    // The browser refuses headers that are its own business, such as `Host`, and the
+    // request would wait for ever. When it did not refuse, it refuses this one instead.
+    if (decision == .@"continue" and decision.@"continue".headers != null)
         try page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" });
 }
 

@@ -579,10 +579,11 @@ test "requests of a page that left, and answers that the browser refuses" {
     try stand.goTo(page, "/");
     try page.post("Fetch.continueRequest", .{ .requestId = "gone" });
     try stand.expectJson("fetch('/api.json').then((r) => r.status)", "200");
-    // These pass for well formed, and the browser refuses to go on with some of them.
+    // These pass for well formed, but the browser cannot fetch them, or refuses to go on.
     for ([_]network.Decision{
         .{ .@"continue" = .{ .url = "weird://host/" } },
         .{ .@"continue" = .{ .url = "http://a b/" } },
+        .{ .@"continue" = .{ .headers = &.{.{ .name = "Host", .value = "x" }} } },
     }, 0..) |decision, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         try router.route("**/odd", .{ .decision = decision });
