@@ -1,6 +1,7 @@
 // Finds elements and gets them ready, for locator.zig. Runs in a world of its own: it
 // shares the document with the page, but none of the page's variables or changed built-ins.
-(request) => {
+// `node` is the one that is meant by a locator that has no selector.
+(request, node) => {
   "use strict";
   const world = (globalThis.loupe ??= { target: null, before: null, guard: null });
   const FRAME_MS = 100;
@@ -238,6 +239,7 @@
     return null;
   };
   const findAll = ({ css, role, text, label, test_id }) => {
+    if (node) return [node];
     if (css !== undefined) return findCss(css);
     if (role) return findRole(role);
     if (text) return findText(text);
@@ -663,6 +665,11 @@
     return { ...answer, holds: request.is_part ? own.includes(expected) : own === expected, text: shorten(own, 200) };
   };
 
+  if (node) {
+    if (!node.isConnected) return { status: "stale", reason: "it was removed from the page" };
+    if (node.ownerDocument !== document) return { status: "stale", reason: "it belongs to another document" };
+    if (!(node instanceof Element)) return { status: "wrong", reason: `${node.nodeName} is not an element` };
+  }
   switch (request.op) {
     case "count": {
       const invalid = whyInvalid(request.selector);

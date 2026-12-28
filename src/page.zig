@@ -414,6 +414,14 @@ pub const Page = struct {
         return .{ .page = self, .selector = .{ .test_id = id } };
     }
 
+    /// The one element with this `backendNodeId`, as `Accessibility.getFullAXTree` and
+    /// others of the protocol give it. Once it has left the page, or the page has gone on
+    /// to another document, everything fails with `error.StaleNode` at once, but for
+    /// waiting until it is hidden or detached.
+    pub fn locatorForNode(self: *Page, backend_node_id: i64) Locator {
+        return .{ .page = self, .selector = .{ .node = backend_node_id } };
+    }
+
     fn command(self: *Page, method: []const u8, params: anytype) !void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();

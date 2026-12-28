@@ -2,7 +2,8 @@
 //!
 //! They fail with `error.ExpectationFailed`, and `Page.problem` then says what was
 //! expected and what was there last. What waiting cannot help fails at once, with the
-//! errors of `locator.zig`: an ambiguous locator, or a selector that is not one.
+//! errors of `locator.zig`: an ambiguous locator, a selector that is not one, or a node
+//! that has gone.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -82,6 +83,7 @@ fn expect(locator: Locator, request: locators.Request, is_wanted: bool, verb: []
         _ = arena_state.reset(.retain_capacity);
         const seen: ?locators.Reply = locator.look(arena, wait, request) catch |err| switch (err) {
             error.BetweenPages => null,
+            error.StaleNode => |e| return if (is_wanted) e else {},
             else => |e| return e,
         };
         if (seen) |reply| {
