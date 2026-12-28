@@ -630,15 +630,32 @@ const Other = struct {
         const path = try std.fs.path.join(arena, &.{ browser.profile, "DevToolsActivePort" });
         const text = try Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1024));
         const port, _ = std.mem.cutScalar(u8, text, '\n') orelse return error.TestNoPort;
-        return .{ .browser = browser, .address = try std.mem.concat(arena, u8, &.{ "http://127.0.0.1:", port }) };
+        var self: Other = .{ .browser = browser, .address = try std.mem.concat(arena, u8, &.{ "http://127.0.0.1:", port }) };
+        // Its first tab may come after its first answer.
+        try self.check(arena);
+        return self;
     }
 
-    /// It is still there, and nothing was left open in it.
+    /// It is still there, and nothing was left open in it but its first tab. The
+    /// browser answers that it closes a tab before the tab has gone.
     fn check(self: *Other, arena: Allocator) !void {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            const pages = try self.pageCount(arena);
+            if (pages == 1) return;
+            if (tries == 100) {
+                std.debug.print("{d} tabs, not 1\n", .{pages});
+                return error.SomethingStaysBehind;
+            }
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+        }
+    }
+
+    fn pageCount(self: *Other, arena: Allocator) !usize {
         const reply = try self.browser.control.call(arena, "Target.getTargets", struct {}{}, milliseconds(testing.io, 10_000), {});
-        var pages: usize = 0;
-        for (member(reply, "targetInfos").?.array.items) |info| pages += @intFromBool(std.mem.eql(u8, string(member(info, "type")).?, "page"));
-        try testing.expectEqual(1, pages);
+        var count: usize = 0;
+        for (member(reply, "targetInfos").?.array.items) |info| count += @intFromBool(std.mem.eql(u8, string(member(info, "type")).?, "page"));
+        return count;
     }
 };
 
