@@ -1,1 +1,775 @@
-//! Needs a real Chromium, see `zig build test-browser`.
+//! Locators, assertions, routes and storage with a real Chromium, see `zig build test-browser`.
+
+const std = @import("std");
+const loupe = @import("loupe");
+const expect = loupe.expect;
+const network = loupe.network;
+const storage = loupe.storage;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+
+/// For what must happen, and for what must not.
+const long: loupe.locator.WaitOptions = .{ .timeout_ms = 15_000 };
+const short: loupe.locator.WaitOptions = .{ .timeout_ms = 300 };
+
+const files = [_]loupe.MemoryFile{
+    // Counts trusted clicks by the id of what was hit.
+    .{ .path = "index.html", .body = "<!doctype html><title>stage</title><style>body { margin: 0 }</style><body><script>window.log = [];" ++
+        "addEventListener('click', (event) => log.push(event.composedPath()[0].id + (event.isTrusted ? '' : '?')))</script>" },
+    .{ .path = "second.html", .body = "<!doctype html><title>second</title><style>body { margin: 0 } button { width: 200px; height: 100px }</style><button id=other>go</button>" ++
+        "<script>for (const name of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'input']) addEventListener(name, (event) => { sessionStorage[name] = event.target.id }, true)</script>" },
+    .{ .path = "api.json", .body = "{\"from\":\"server\"}" },
+    .{ .path = "app.js", .body = "window.app = 'server';" },
+    .{ .path = "uses.html", .body = "<!doctype html><title>uses</title><script src=app.js></script>" },
+};
+
+const Stand = struct {
+    server: *loupe.Server,
+    browser: loupe.Browser,
+    page: loupe.Page,
+
+    fn init(self: *Stand) !void {
+        self.server = try loupe.serveFiles(testing.allocator, testing.io, &files, &.{});
+        errdefer self.server.deinit();
+        var environ = try testing.environ.createMap(testing.allocator);
+        defer environ.deinit();
+        var stderr = Io.File.stderr().writerStreaming(testing.io, &.{});
+        self.browser = try .launch(testing.allocator, testing.io, &environ, .{
+            // The only pages are the ones above.
+            .has_no_sandbox = true,
+            .profile_parent = ".zig-cache/loupe-actions",
+            .log = &stderr.interface,
+        });
+        errdefer self.browser.deinit();
+        self.page = try self.browser.openPage();
+    }
+
+    fn deinit(self: *Stand) void {
+        self.page.deinit();
+        self.browser.deinit();
+        self.server.deinit();
+    }
+
+    fn goTo(self: *Stand, page: *loupe.Page, path: []const u8) !void {
+        const url = try self.server.url(testing.allocator, path);
+        defer testing.allocator.free(url);
+        try page.navigate(url);
+    }
+
+    /// A fresh page with `html` in its body, after which `script` ran.
+    fn show(self: *Stand, html: []const u8, script: []const u8) !void {
+        try self.goTo(&self.page, "/");
+        const text = try std.fmt.allocPrint(testing.allocator, "document.body.insertAdjacentHTML('beforeend', {f}); window.$ = (id) => document.getElementById(id); {s}; 0", .{ std.json.fmt(html, .{}), script });
+        defer testing.allocator.free(text);
+        try self.expectJson(text, "0");
+    }
+
+    /// The addresses that the server was asked for since `clearRequests`.
+    fn expectAsked(self: *Stand, arena: Allocator, targets: []const []const u8) !void {
+        var index: usize = 0;
+        for (try self.server.requests(arena)) |request| {
+            // Chrome wants the icon of a page some time after it was loaded.
+            if (std.mem.eql(u8, request.target, "/favicon.ico")) continue;
+            errdefer std.debug.print("asked for {s}\n", .{request.target});
+            try testing.expect(index < targets.len);
+            try testing.expectEqualStrings(targets[index], request.target);
+            index += 1;
+        }
+        try testing.expectEqual(targets.len, index);
+    }
+
+    fn expectJson(self: *Stand, expression: []const u8, json: []const u8) !void {
+        return expectPage(&self.page, expression, json);
+    }
+
+    fn expectProblem(self: *Stand, part: []const u8) !void {
+        errdefer std.debug.print("problem: {s}\n", .{self.page.problem()});
+        try testing.expect(std.mem.find(u8, self.page.problem(), part) != null);
+    }
+};
+
+fn expectPage(page: *loupe.Page, expression: []const u8, json: []const u8) !void {
+    errdefer std.debug.print("{s}: {s}\n", .{ expression, page.problem() });
+    const text = try page.evalJson(expression);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(json, text);
+}
+
+/// Prints what the page said if the test ends with an error.
+fn explain(page: *loupe.Page) void {
+    std.debug.print("problem: {s}\n", .{page.problem()});
+}
+
+test "elements are found by what they are and what they say" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.show(
+        \\<button id=save>Save  all
+        \\ now</button> <button id=icon aria-label="Close"><b>x</b></button> <button id=ghost style="display:none">Ghost</button>
+        \\<a id=link href="#">Read <i>more</i></a> <a>no link</a> <input id=send type=submit value="Send it">
+        \\<h2 id=head>Title</h2> <img id=pic alt="A cat" width=5 height=5> <img alt="">
+        \\<span id=byid>Mail</span> <input id=mail aria-labelledby=byid> <label for=phone>Phone number</label> <input id=phone type=tel>
+        \\<label id=wrap>Country <select id=country><option>Country one</option></select></label> <input id=quiet placeholder="Search here" type=search>
+        \\<div aria-hidden=true><button>Save secretly</button></div> <div role=button id=fake tabindex=0>Fake</div>
+        \\<p id=outer>say <em id=inner>hello</em></p> <div id=host data-testid=shade></div> <ul><li>1</li><li>2</li><li id=three>3</li></ul>
+    , "$('host').attachShadow({ mode: 'open' }).innerHTML = '<button id=deep>Deep one</button><slot></slot>'");
+    for ([_]struct { loupe.Locator, []const u8 }{
+        .{ page.locator("#deep"), "deep" },
+        .{ page.locator("li").last(), "three" },
+        .{ page.locator("li").nth(2), "three" },
+        .{ page.getByRole("button", .{ .name = "save all now" }), "save" },
+        .{ page.getByRole("button", .{ .name = "Save all now", .exact = true }), "save" },
+        .{ page.getByRole("button", .{ .name = "close" }), "icon" },
+        .{ page.getByRole("button", .{ .name = "send" }), "send" },
+        .{ page.getByRole("button", .{ .name = "fake" }), "fake" },
+        .{ page.getByRole("button", .{ .name = "deep" }), "deep" },
+        .{ page.getByRole("link", .{ .name = "read more" }), "link" },
+        .{ page.getByRole("heading", .{}), "head" },
+        .{ page.getByRole("image", .{ .name = "cat" }), "pic" },
+        .{ page.getByRole("textbox", .{ .name = "mail" }), "mail" },
+        .{ page.getByRole("searchbox", .{ .name = "search here" }), "quiet" },
+        .{ page.getByRole("combobox", .{ .name = "Country", .exact = true }), "country" },
+        .{ page.getByText("HELLO", .{}), "inner" },
+        .{ page.getByText("say hello", .{ .exact = true }), "outer" },
+        .{ page.getByText("Send it", .{ .exact = true }), "send" },
+        .{ page.getByText("deep", .{}), "deep" },
+        .{ page.getByLabel("phone", .{}), "phone" },
+        .{ page.getByLabel("Country", .{ .exact = true }), "country" },
+        .{ page.getByLabel("mail", .{}), "mail" },
+        .{ page.getByLabel("close", .{}), "icon" },
+        .{ page.getByTestId("shade"), "host" },
+    }) |case| {
+        errdefer std.debug.print("{f}\n", .{case[0]});
+        try testing.expectEqual(1, try case[0].first().count() - if (case[0].pick == .only) @as(usize, 0) else 2);
+        const id = page.locator(try std.mem.print(&id_buffer, "#{s}", .{case[1]}));
+        // The same element has the same text.
+        const own = try case[0].textContent(testing.allocator, short);
+        defer testing.allocator.free(own);
+        const wanted = try id.textContent(testing.allocator, short);
+        defer testing.allocator.free(wanted);
+        try testing.expectEqualStrings(wanted, own);
+    }
+    for ([_]loupe.Locator{
+        page.getByRole("button", .{ .name = "ghost" }),
+        page.getByRole("button", .{ .name = "secretly" }),
+        page.getByRole("button", .{ .name = "save", .exact = true }),
+        page.getByRole("link", .{ .name = "no link" }),
+        page.getByText("Hello", .{ .exact = true }),
+        page.getByLabel("number of", .{}),
+        page.locator("#none"),
+    }) |none| {
+        errdefer std.debug.print("{f}\n", .{none});
+        try testing.expectEqual(0, try none.count());
+        try testing.expect(!try none.isVisible());
+    }
+    try testing.expect(!try page.locator("#ghost").isVisible());
+
+    try testing.expectError(error.AmbiguousLocator, page.locator("li").click(long));
+    try testing.expectEqualStrings("locator(\"li\") matches 3 elements: <li> \"1\", <li> \"2\", <li id=\"three\"> \"3\"", page.problem());
+    try testing.expectError(error.AmbiguousLocator, page.locator("li").isVisible());
+    try testing.expectError(error.AmbiguousLocator, expect.expectText(page.locator("li"), .{ .contains = "1" }, long));
+    try testing.expectEqual(3, try page.locator("li").count());
+    for ([_]loupe.Locator{ page.locator("li["), page.getByRole("buton", .{}), page.getByText(" ", .{}) }) |wrong| {
+        try testing.expectError(error.InvalidSelector, wrong.click(long));
+        try testing.expectError(error.InvalidSelector, wrong.count());
+    }
+    try stand.expectProblem("getByText(\" \"): the text is empty");
+    try testing.expectError(error.ElementNotFound, page.locator("li").nth(3).click(short));
+    try testing.expectEqualStrings("click locator(\"li\").nth(3): there are only 3 matches", page.problem());
+    // A page that changed its built-ins does not get in the way.
+    try stand.expectJson("Array.prototype.filter = Element.prototype.querySelectorAll = JSON.stringify = requestAnimationFrame = null, 0", "0");
+    try page.locator("#deep").click(long);
+}
+
+var id_buffer: [32]u8 = undefined;
+
+test "a click waits until a person could do it" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    const overlay = "<button id=go>go</button><div id=overlay style='position:fixed;inset:0'></div>";
+    for ([_][2][]const u8{
+        .{ "", "setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<button id=go>go</button>'), 120)" },
+        .{ "<button id=go disabled>go</button>", "setTimeout(() => $('go').disabled = false, 120)" },
+        .{ "<button id=go hidden>go</button>", "setTimeout(() => $('go').hidden = false, 120)" },
+        .{ "<fieldset disabled id=set><button id=go>go</button></fieldset>", "setTimeout(() => $('set').disabled = false, 120)" },
+        .{ "<div aria-disabled=true id=set><button id=go>go</button></div>", "setTimeout(() => $('set').ariaDisabled = 'false', 120); $('go').onclick = () => { if ($('set').ariaDisabled === 'true') log.push('early') }" },
+        .{ "<button id=go style='position:absolute;left:0;top:0'>go</button>", "const from = performance.now(); const step = () => { const t = Math.min((performance.now() - from) / 300, 1); $('go').style.left = t * 500 + 'px'; if (t < 1) requestAnimationFrame(step) }; step()" },
+        .{ overlay, "setTimeout(() => $('overlay').remove(), 120)" },
+        .{ "<div style='height:5000px'></div><button id=go>go</button><div style='height:5000px'></div>", "" },
+        .{ "<div style='position:fixed;top:0;left:0;right:0;height:80%' id=bar></div><button id=go style='margin-top:3000px'>go</button><div style='height:5000px'></div>", "" },
+        .{ "<div id=host></div>", "$('host').attachShadow({ mode: 'open' }).innerHTML = '<button id=go>go</button>'" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try stand.show(case[0], case[1]);
+        try page.locator("#go").click(long);
+        try stand.expectJson("log", "[\"go\"]");
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ overlay, "covered by <div id=\"overlay\">" },
+        .{ "<fieldset disabled><button id=go>go</button></fieldset>", "it is disabled" },
+        .{ "<button id=go style='visibility:hidden'>go</button>", "it is not visible" },
+        .{ "<div inert><button id=go>go</button></div>", "it is inert" },
+        .{ "<style>@keyframes a { to { transform: translateX(400px) } } #go { animation: a 1s infinite alternate linear }</style><button id=go>go</button>", "it is moving" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try stand.show(case[0], "");
+        try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+        try stand.expectProblem("click locator(\"#go\"): ");
+        try stand.expectProblem(case[1]);
+        try stand.expectJson("log", "[]");
+    }
+    // Its animation is always about to start.
+    try stand.show("<button id=go>go</button>", "const a = $('go').animate({ translate: '400px' }, 1000); const hold = () => { a.pause(); a.currentTime = 0; a.play(); requestAnimationFrame(hold) }; hold()");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    try stand.expectProblem("it is moving");
+    try stand.expectJson("log", "[]");
+    // The label of a control stands for it, but not what else is in that label.
+    try stand.show("<label id=label><input type=checkbox id=box style='position:absolute;width:80px;height:20px;left:0;top:0'><span id=face style='position:absolute;width:80px;height:20px;left:0;top:0'>on</span></label>", "");
+    try page.locator("#box").click(long);
+    try stand.expectJson("$('box').checked", "true");
+    // Frames of an animation can stop.
+    try stand.show("<button id=go>go</button>", "");
+    try page.locator("#go").click(.{ .timeout_ms = 0 });
+    try stand.expectJson("log", "[\"go\"]");
+}
+
+test "a press never lands on something else" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    // The mouse moves between the check and the press. Chrome also moves it by itself after a
+    // new layout, but only while the guard is there it has a style of its own.
+    const between = "window.between = (change) => { let isDone = false; addEventListener('pointermove', () => { if (isDone || document.adoptedStyleSheets.length === 0) return; isDone = true; change() }) };";
+    const buttons = "<style>button, iframe, #trap { position: absolute; left: 0; top: 0; width: 200px; height: 100px; border: 0 }</style><button id=go>go</button><div id=shade></div>";
+    const swap = between ++ "$('shade').attachShadow({ mode: 'open' }); window.seen = []; for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'focusin']) document.addEventListener(name, (event) => seen.push(name + ':' + event.target.id), true);" ++
+        "between(() => { CHANGE })";
+    const good = "[\"pointerdown:go\",\"mousedown:go\",\"focusin:go\",\"pointerup:go\",\"mouseup:go\"]";
+    for ([_][]const u8{
+        // Replaced by a new one, with something else in between.
+        "$('go').outerHTML = '<button id=trap>no</button>'; setTimeout(() => { $('trap').remove(); document.body.insertAdjacentHTML('beforeend', '<button id=go>go</button>') }, 100)",
+        // Replaced in place by one that looks the same.
+        "$('go').outerHTML = '<button id=go>go</button>'",
+        // Moved away from above another one.
+        "$('go').insertAdjacentHTML('beforebegin', '<button id=trap>no</button>'); $('go').style.left = '300px'",
+        // Covered for a while.
+        "document.body.insertAdjacentHTML('beforeend', '<div id=trap></div>'); setTimeout(() => $('trap').remove(), 100)",
+        "document.body.insertAdjacentHTML('beforeend', '<iframe id=trap></iframe>'); $('trap').contentWindow.onpointerdown = () => log.push('frame'); setTimeout(() => $('trap').remove(), 300)",
+        "$('go').disabled = true; setTimeout(() => $('go').disabled = false, 100)",
+        // A frame in a shadow root that had none.
+        "$('shade').shadowRoot.innerHTML = '<iframe style=\"position:absolute;left:0;top:0;width:200px;height:100px;border:0\"></iframe>'; $('shade').shadowRoot.firstChild.contentWindow.onpointerdown = () => log.push('frame'); setTimeout(() => { $('shade').shadowRoot.innerHTML = '' }, 300)",
+    }) |change| {
+        errdefer std.debug.print("{s}\n", .{change});
+        const script = try std.mem.replaceOwned(u8, testing.allocator, swap, "CHANGE", change);
+        defer testing.allocator.free(script);
+        try stand.show(buttons, script);
+        try page.locator("#go").click(long);
+        try stand.expectJson("log", "[\"go\"]");
+        try stand.expectJson("seen", good);
+        // Nothing stays behind that could stop the next one.
+        try page.clickPoint(if (std.mem.find(u8, change, "300px") != null) 400 else 100, 50);
+        try stand.expectJson("log", "[\"go\",\"go\"]");
+        try stand.expectJson("document.adoptedStyleSheets.length", "0");
+    }
+
+    // Covered for good: nothing at all is clicked.
+    try stand.show(buttons, between ++ "between(() => document.body.insertAdjacentHTML('beforeend', '<button id=trap>no</button>'))");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    // The first time can have ended with the press that was stopped.
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    try stand.expectProblem("covered by <button id=\"trap\">");
+    try stand.expectJson("[log, document.activeElement.localName]", "[[],\"body\"]");
+
+    // A frame that insists on the mouse gets it, but nobody says that this was the button.
+    try stand.show(buttons, between ++ "between(() => document.body.insertAdjacentHTML('beforeend', '<iframe id=trap style=\"pointer-events:auto!important\"></iframe>'))");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    // The first time can have ended with the press that was stopped.
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    try stand.expectProblem("covered by <iframe id=\"trap\">");
+
+    // Another document has the same place, and a button there.
+    var slow: SlowReader = .{ .server = stand.server };
+    try stand.show(buttons, between ++ "between(() => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); })");
+    try page.addObserver(.{ .context = &slow, .onEvent = SlowReader.onEvent });
+    defer page.removeObserver(&slow);
+    // It depends on the time that is left whether the new page is looked at as well.
+    if (page.locator("#go").click(short)) return error.TestUnexpectedResult else |err| {
+        if (err != error.ElementNotFound and err != error.ElementNotClickable) return err;
+    }
+    try testing.expectEqual(1, slow.count);
+    try expect.waitForUrl(page, "**/second.html", long);
+    try stand.expectJson("[location.pathname, sessionStorage.length]", "[\"/second.html\",0]");
+    try page.clickPoint(100, 50);
+    try stand.expectJson("sessionStorage.click", "\"other\"");
+
+    // The page's own clicks, and presses elsewhere, are not those of the guard.
+    try stand.show(buttons ++ "<button id=far style='left:400px'>far</button>", between ++ "between(() => { $('far').click(); $('go').outerHTML = '<button id=go>go</button>' })");
+    try page.locator("#go").click(long);
+    try stand.expectJson("log", "[\"far?\",\"go\"]");
+}
+
+/// Does not go on after the mouse moved until the page has had time to leave.
+const SlowReader = struct {
+    server: *loupe.Server,
+    count: usize = 0,
+
+    fn onEvent(context: *anyopaque, _: *loupe.Page, method: []const u8, _: ?std.json.Value) anyerror!void {
+        const self: *SlowReader = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, method, "Runtime.consoleAPICalled")) return;
+        self.count += 1;
+        for (0..200) |_| {
+            if (self.server.requestCount("/second.html") > 0) break;
+            try testing.io.sleep(.fromMilliseconds(25), .awake);
+        }
+        try testing.io.sleep(.fromMilliseconds(500), .awake);
+    }
+};
+
+test "text goes into its field and nowhere else" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.show(
+        \\<input id=a value=old> <textarea id=b>old</textarea> <div id=c contenteditable>old <b>text</b></div> <input id=d type=date> <input id=e type=range max=10>
+        \\<input id=f type=number value=3> <input id=g readonly value=fixed> <input id=h type=checkbox> <label for=a>Name</label> <input id=i type=color> <input id=j type=email value=a@b>
+    , "window.events = []; for (const name of ['input', 'change']) addEventListener(name, (event) => events.push(name + ':' + event.target.id), true)");
+    for ([_][2][]const u8{ .{ "a", "new 'é\"" }, .{ "b", "two\nlines" }, .{ "d", "2026-02-28" }, .{ "e", "7" }, .{ "f", "-1.5" }, .{ "i", "#00ff00" }, .{ "j", "c@d.test" }, .{ "a", "" }, .{ "f", "" }, .{ "d", "" } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const field = page.locator(try std.mem.print(&id_buffer, "#{s}", .{case[0]}));
+        try field.fill(case[1], long);
+        const value = try field.inputValue(testing.allocator, short);
+        defer testing.allocator.free(value);
+        try testing.expectEqualStrings(case[1], value);
+        try stand.expectJson("events.at(-1).slice(-2)", try std.mem.print(&id_buffer, "\":{s}\"", .{case[0]}));
+    }
+    try stand.expectJson("events.filter((event) => event.endsWith(':a') || event.endsWith(':d'))", "[\"input:a\",\"change:a\",\"input:d\",\"change:d\",\"input:a\",\"change:a\",\"input:d\",\"change:d\"]");
+    try page.locator("#c").fill("all new", long);
+    try stand.expectJson("$('c').textContent", "\"all new\"");
+    try page.getByText("Name", .{}).fill("by label", long);
+    try expect.expectValue(page.getByLabel("name", .{}), "by label", long);
+
+    try testing.expectError(error.ElementNotReady, page.locator("#g").fill("x", short));
+    try testing.expectEqualStrings("fill locator(\"#g\"): it is read-only", page.problem());
+    try testing.expectError(error.WrongElement, page.locator("#h").fill("x", long));
+    try testing.expectError(error.WrongElement, page.locator("label").inputValue(testing.allocator, long));
+    for ([_][2][]const u8{ .{ "#d", "2026-02-30" }, .{ "#e", "11" }, .{ "#f", "many" }, .{ "#i", "green" } }) |case| try testing.expectError(error.InvalidValue, page.locator(case[0]).fill(case[1], long));
+    try stand.expectJson("['d', 'e', 'f', 'i'].map((id) => $(id).value)", "[\"\",\"7\",\"\",\"#00ff00\"]");
+
+    // The focus is taken away right before the text comes, once.
+    try stand.show("<input id=a> <input id=b>", "$('a').addEventListener('focus', () => queueMicrotask(() => $('b').focus()), { once: true })");
+    try page.locator("#a").fill("mine", long);
+    try stand.expectJson("[$('a').value, $('b').value]", "[\"mine\",\"\"]");
+    // And always.
+    try stand.show("<input id=a> <input id=b>", "$('a').addEventListener('focus', () => queueMicrotask(() => $('b').focus()))");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").fill("mine", short));
+    try stand.expectJson("[$('a').value, $('b').value]", "[\"\",\"\"]");
+
+    // A field that does not let itself be changed, one that has a form of its own, and
+    // one that does the work itself.
+    try stand.show("<input id=a value=old> <input id=b> <div id=c contenteditable>old</div>", "$('a').onbeforeinput = (event) => event.preventDefault();" ++
+        "$('b').oninput = () => { $('b').value = $('b').value.toUpperCase() }; $('c').onbeforeinput = (event) => { event.preventDefault(); $('c').textContent = '<' + event.data + '>' }");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").fill("new", short));
+    try stand.expectProblem("it did not take the text");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").fill("", short));
+    try page.locator("#b").fill("new", long);
+    try page.locator("#c").fill("new", long);
+    try stand.expectJson("[$('a').value, $('b').value, $('c').textContent]", "[\"old\",\"NEW\",\"<new>\"]");
+
+    // The focus leaves between a key that is held and the one that counts.
+    try stand.show("<input id=a> <input id=b>", "$('a').addEventListener('keydown', () => $('b').focus(), { once: true })");
+    try page.locator("#a").press("Shift+E", long);
+    try stand.expectJson("[$('a').value, $('b').value]", "[\"E\",\"\"]");
+    try stand.show("<input id=a value=mine> <input id=b value=other>", "$('a').addEventListener('keydown', () => { $('b').focus(); $('b').select() }, { once: true })");
+    try page.locator("#a").fill("", long);
+    try stand.expectJson("[$('a').value, $('b').value]", "[\"\",\"other\"]");
+}
+
+test "keys, checkboxes and options" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.show("<input id=a value=abc><input id=b><div id=c>c</div>", "window.keys = []; addEventListener('keydown', (event) => keys.push([event.key, event.code, event.ctrlKey, event.shiftKey]), true)");
+    const field = page.locator("#a");
+    try field.press("End", long);
+    try field.press("d", long);
+    try field.press("Shift+E", long);
+    try stand.expectJson("[$('a').value, keys]", "[\"abcdE\",[[\"End\",\"End\",false,false],[\"d\",\"KeyD\",false,false],[\"Shift\",\"ShiftLeft\",false,true],[\"E\",\"KeyE\",false,true]]]");
+    if (@import("builtin").os.tag != .macos) {
+        try field.press("Control+A", long);
+        try stand.expectJson("[$('a').selectionStart, $('a').selectionEnd, keys.at(-1)]", "[0,5,[\"a\",\"KeyA\",true,false]]");
+        try field.press("x", long);
+        try expect.expectValue(field, "x", long);
+    }
+    try field.press("Tab", long);
+    try stand.expectJson("document.activeElement.id", "\"b\"");
+    try testing.expectError(error.InvalidKey, field.press("Return", long));
+    try testing.expectError(error.ElementNotReady, page.locator("#c").press("a", short));
+    try page.locator("body").press("Escape", long);
+
+    try stand.show(
+        \\<input type=checkbox id=a> <input type=radio name=r id=b> <input type=radio name=r id=c checked> <div role=switch id=d aria-checked=false>x</div>
+        \\<input type=checkbox id=e> <label for=a id=l>label</label>
+    , "$('d').onclick = () => setTimeout(() => $('d').ariaChecked = 'true', 60); $('e').onclick = (event) => event.preventDefault()");
+    for ([_][]const u8{ "#a", "#a", "#b", "#d", "#l" }) |selector| try page.locator(selector).check(long);
+    try stand.expectJson("[$('a').checked, $('b').checked, $('c').checked, $('d').ariaChecked, log]", "[true,true,false,\"true\",[\"a\",\"b\",\"d\"]]");
+    try page.locator("#a").uncheck(long);
+    try stand.expectJson("$('a').checked", "false");
+    try testing.expectError(error.WrongElement, page.locator("#b").uncheck(long));
+    try testing.expectError(error.WrongElement, page.locator("body").check(long));
+    try testing.expectError(error.StateNotReached, page.locator("#e").check(short));
+    try stand.expectJson("log.filter((id) => id === 'e').length", "1");
+
+    // Boxes that are replaced, that leave once they are on, and that take their time.
+    try stand.show("<input type=checkbox id=a> <input type=checkbox id=b> <input type=checkbox id=c> <label id=d for=c>later</label>", "$('a').onclick = () => { $('a').outerHTML = '<input type=checkbox id=a>' };" ++
+        "$('b').onchange = () => $('b').remove(); $('c').onclick = (event) => { event.preventDefault(); setTimeout(() => { $('c').checked = true }, 100) }");
+    try testing.expectError(error.StateNotReached, page.locator("#a").check(short));
+    try page.locator("#b").check(long);
+    try page.locator("#d").check(long);
+    try stand.expectJson("[$('a').checked, $('b'), $('c').checked]", "[false,null,true]");
+
+    try stand.show(
+        \\<select id=a><option value=1>One<option value=2>Two  words<option value=3 disabled>Three</select>
+        \\<select id=b multiple><option selected>x<option>y<option>z</select>
+    , "window.events = []; for (const name of ['input', 'change']) addEventListener(name, (event) => events.push(name + event.target.id)); setTimeout(() => $('a').add(new Option('Late', '4')), 120)");
+    try page.locator("#a").selectOption(&.{"Two words"}, long);
+    try page.locator("#a").selectOption(&.{"2"}, long);
+    try stand.expectJson("[$('a').value, events]", "[\"2\",[\"inputa\",\"changea\"]]");
+    try page.locator("#a").selectOption(&.{"4"}, long);
+    try page.locator("#b").selectOption(&.{ "y", "z" }, long);
+    try stand.expectJson("[$('a').value, ...$('b').selectedOptions].map((one) => one.value ?? one)", "[\"4\",\"y\",\"z\"]");
+    try page.locator("#b").selectOption(&.{}, long);
+    try stand.expectJson("$('b').selectedOptions.length", "0");
+    try stand.expectJson("$('b').focus(), $('a').addEventListener('focus', () => $('a').add(new Option('First', '0'), 0), { once: true }), 0", "0");
+    try page.locator("#a").selectOption(&.{"1"}, long);
+    try stand.expectJson("$('a').value", "\"1\"");
+    try page.locator("#a").selectOption(&.{"4"}, long);
+    try testing.expectError(error.OptionNotFound, page.locator("#a").selectOption(&.{"none"}, short));
+    try stand.expectProblem("there is no option 'none' in <select id=\"a\">");
+    try testing.expectError(error.ElementNotReady, page.locator("#a").selectOption(&.{"3"}, short));
+    try stand.expectProblem("the option '3' is disabled");
+    try testing.expectError(error.InvalidValue, page.locator("#a").selectOption(&.{ "1", "2" }, long));
+    try testing.expectError(error.WrongElement, page.locator("body").selectOption(&.{"1"}, long));
+    try stand.expectJson("$('a').value", "\"4\"");
+}
+
+test "actions that leave the page, and waits that outlast it" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    const leave = "location.href = '/second.html'";
+    for ([_][2][]const u8{
+        .{ "<a id=go href='/second.html'>go</a>", "" },
+        .{ "<button id=go>go</button>", "$('go').onpointerdown = () => { " ++ leave ++ " }" },
+        .{ "<button id=go>go</button>", "$('go').onclick = () => { " ++ leave ++ " }" },
+        // Leaves by itself, and the next page has it.
+        .{ "", "setTimeout(() => { " ++ leave ++ " }, 60)" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try stand.show(case[0], case[1]);
+        try stand.expectJson("sessionStorage.clear()", "null");
+        try page.locator("#go, #other").click(long);
+        try expect.waitForUrl(page, "**/second.html", long);
+        try expect.expectVisible(page.getByRole("button", .{ .name = "go" }), long);
+        try stand.expectJson("sessionStorage.click ?? null", if (case[0].len == 0) "\"other\"" else "null");
+    }
+    try stand.show("<select id=a><option>x<option>y</select>", "$('a').onchange = () => { " ++ leave ++ " }");
+    try page.locator("#a").selectOption(&.{"y"}, long);
+    try expect.expectUrl(page, "**/second.html", long);
+    try testing.expectError(error.ExpectationFailed, expect.expectUrl(page, "**/third.html", short));
+    try stand.expectProblem("/third.html, but it is at http://127.0.0.1");
+    try testing.expectError(error.Timeout, expect.waitForUrl(page, "**/third.html", short));
+    // A page that stands still for a while is an error and not a wait.
+    try stand.show("<button id=go>go</button>", "setTimeout(() => { const until = performance.now() + 4000; while (performance.now() < until); }, 0)");
+    page.timeout_ms = 1_500;
+    try testing.expectError(error.Timeout, page.locator("#go").click(.{ .timeout_ms = 20_000 }));
+    try testing.expectEqualStrings("the page did not answer", page.problem());
+    try testing.expectEqual(1_500, page.timeout_ms);
+    // The rest of the time of a wait is less than what a command may take.
+    page.timeout_ms = 30_000;
+    try testing.expectError(error.ElementNotFound, page.locator("#none").click(.{ .timeout_ms = 0 }));
+    try testing.expectEqual(30_000, page.timeout_ms);
+}
+
+test "assertions hold late, or say why not" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.show("<p id=a hidden>soon</p><p id=b>gone</p><p id=c>old</p><input id=d value=old>", "");
+    const a = page.locator("#a");
+    const c = page.locator("#c");
+    const d = page.locator("#d");
+    try testing.expectError(error.ExpectationFailed, expect.expectVisible(a, .{ .timeout_ms = 0 }));
+    try testing.expectEqualStrings("expected locator(\"#a\") to be visible, but it is not visible", page.problem());
+    try stand.expectJson("setTimeout(() => { $('a').hidden = false; $('b').remove(); $('c').innerHTML = ' new <b>text</b>\\n here '; $('d').value = ' new ' }, 120), 0", "0");
+    try a.waitFor(.attached, long);
+    try expect.expectVisible(a, long);
+    try expect.expectHidden(page.locator("#b"), long);
+    try expect.expectText(c, .{ .exact = "new text here" }, long);
+    try expect.expectText(c, .{ .contains = "text  here" }, long);
+    try expect.expectValue(d, " new ", long);
+    try testing.expectError(error.ExpectationFailed, expect.expectText(c, .{ .exact = "new text" }, short));
+    try testing.expectEqualStrings("expected locator(\"#c\") to have the text 'new text', but it is 'new text here'", page.problem());
+    try testing.expectError(error.ExpectationFailed, expect.expectText(c, .{ .contains = "New" }, short));
+    try testing.expectError(error.ExpectationFailed, expect.expectValue(d, "new", short));
+    try testing.expectError(error.ExpectationFailed, expect.expectHidden(a, short));
+    try testing.expectError(error.ExpectationFailed, expect.expectVisible(page.locator("#b"), short));
+    try stand.expectProblem("but nothing matches");
+
+    try stand.expectJson("setTimeout(() => { $('a').remove(); $('c').hidden = true }, 80), 0", "0");
+    try a.waitFor(.detached, long);
+    try a.waitFor(.hidden, long);
+    try c.waitFor(.hidden, long);
+    try testing.expectError(error.ElementNotFound, a.waitFor(.visible, short));
+    try testing.expectError(error.Timeout, c.waitFor(.visible, short));
+    try testing.expectError(error.Timeout, c.waitFor(.detached, short));
+    try testing.expectError(error.ElementNotFound, a.textContent(testing.allocator, short));
+}
+
+const Seen = struct {
+    post_data: [16]u8 = undefined,
+    len: usize = 0,
+    is_header_there: bool = false,
+    calls: usize = 0,
+
+    fn decide(context: *anyopaque, arena: Allocator, request: *const network.Request) anyerror!network.Decision {
+        const self: *Seen = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        // One that a wait must not take for its own.
+        if (std.mem.endsWith(u8, request.url, "/fails")) return error.Timeout;
+        for (request.headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "x-mark") and std.mem.eql(u8, header.value, "7")) self.is_header_there = true;
+        }
+        const data = request.post_data orelse "";
+        self.len = @min(data.len, self.post_data.len);
+        @memcpy(self.post_data[0..self.len], data[0..self.len]);
+        return .{ .fulfill = .{ .status = 201, .body = try std.mem.concat(arena, u8, &.{ "\x00\xff", data }) } };
+    }
+};
+
+test "requests are answered, changed and stopped" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try stand.goTo(page, "/");
+    stand.server.clearRequests();
+
+    const router: *loupe.Router = try .init(testing.allocator, page);
+    var is_open = true;
+    defer if (is_open) router.deinit();
+    var seen: Seen = .{};
+    try router.route("**/api.json", .{ .decision = .{ .fulfill = .{ .content_type = "application/json", .body = "{\"from\":\"route\"}", .headers = &.{ .{ .name = "X-A", .value = "1" }, .{ .name = "X-A", .value = "2" }, .{ .name = "Set-Cookie", .value = "c1=a" }, .{ .name = "Set-Cookie", .value = "c2=b" } } } } });
+    try router.route("**/stopped", .{ .decision = .{ .abort = .ConnectionRefused } });
+    try router.route("**/{binary,fails}", .{ .callback = .{ .context = &seen, .decide = Seen.decide } });
+    const changed = try stand.server.url(arena, "/changed?x=1");
+    try router.route("**/change", .{ .decision = .{ .@"continue" = .{ .url = changed, .method = "PUT", .headers = &.{.{ .name = "X-B", .value = "3" }}, .post_data = "\x00\x01" } } });
+    const second = try stand.server.url(arena, "/second.html");
+    try router.route("**/moved", .{ .decision = .{ .fulfill = .{ .status = 302, .headers = &.{.{ .name = "Location", .value = second }} } } });
+
+    try stand.expectJson("fetch('/api.json').then(async (r) => [r.status, r.headers.get('x-a'), r.headers.get('content-type'), await r.json(), document.cookie])", "[200,\"1, 2\",\"application/json\",{\"from\":\"route\"},\"c1=a; c2=b\"]");
+    try stand.expectJson("fetch('/stopped').then(() => 'came', () => 'failed')", "\"failed\"");
+    try stand.expectJson("fetch('/binary', { method: 'POST', headers: { 'x-mark': 7 }, body: new Uint8Array([0, 200, 10]) }).then(async (r) => [r.status, ...new Uint8Array(await r.arrayBuffer())])", "[201,0,255,0,200,10]");
+    try testing.expect(seen.is_header_there);
+    try testing.expectEqualStrings("\x00\xc8\x0a", seen.post_data[0..seen.len]);
+    try stand.expectAsked(arena, &.{});
+    // The server only takes GET, and says so.
+    try stand.expectJson("fetch('/change').then((r) => [r.status, new URL(r.url).pathname])", "[405,\"/change\"]");
+    try testing.expectEqual(1, stand.server.requestCount("/changed?x=1"));
+    try stand.expectAsked(arena, &.{"/changed?x=1"});
+    try stand.goTo(page, "/moved");
+    try expect.expectUrl(page, "**/second.html", long);
+    try testing.expectEqual(0, stand.server.requestCount("/moved"));
+
+    // A script of a page, and the routes that are left.
+    try router.route("**/app.js", .{ .decision = .{ .fulfill = .{ .content_type = "text/javascript", .body = "window.app = 'route'" } } });
+    try stand.goTo(page, "/uses.html");
+    try stand.expectJson("app", "\"route\"");
+    try testing.expectEqual(1, router.unroute("**/app.js"));
+    try stand.goTo(page, "/uses.html");
+    try stand.expectJson("app", "\"server\"");
+
+    // A callback that fails is heard of, and the page goes on.
+    try testing.expectError(error.RouteFailed, page.evalJson("fetch('/fails').then(() => 'came', () => { window.has_failed = true })"));
+    try stand.expectProblem("/fails failed: Timeout");
+    try testing.expectEqual(error.Timeout, router.failure.?);
+    try page.waitForFunction("window.has_failed", 10_000);
+    try page.post("Runtime.evaluate", .{ .expression = "fetch('/fails').catch(() => {}); 0" });
+    try testing.expectError(error.RouteFailed, page.locator("#none").click(long));
+    try testing.expectEqual(0, stand.server.requestCount("/fails"));
+
+    var entries: std.ArrayList(network.Entry) = .empty;
+    for (try router.requests(arena)) |entry| {
+        // Comes when Chrome likes.
+        if (!std.mem.endsWith(u8, entry.url, "/favicon.ico")) try entries.append(arena, entry);
+    }
+    try testing.expectEqual(0, router.dropped);
+    try testing.expectStringEndsWith(entries.items[0].url, "/api.json");
+    try testing.expectEqual(network.Outcome.fulfilled, entries.items[0].outcome);
+    try testing.expectEqualStrings("XHR", entries.items[0].resource_type);
+    try testing.expectEqual(network.Outcome.aborted, entries.items[1].outcome);
+    try testing.expectEqual(network.Outcome.continued, entries.items[3].outcome);
+
+    // Those that wait when the router ends are answered, also after some that fail, and
+    // so is what comes after.
+    try page.post("Runtime.evaluate", .{ .expression = "for (let i = 0; i < 3; i++) fetch('/fails').catch(() => {}); 0" });
+    stand.server.clearRequests();
+    try page.post("Runtime.evaluate", .{ .expression = "window.states = []; for (const path of ['/api.json', '/stopped', '/second.html']) fetch(path).then((r) => states.push(r.status), () => states.push(0)); 0" });
+    // Left in the middle of a request, which the browser then does not know anymore.
+    try page.post("Runtime.evaluate", .{ .expression = "new Image().src = '/api.json?image'; 0" });
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    is_open = false;
+    router.deinit();
+    try page.waitForFunction("states.length === 3", 10_000);
+    try stand.expectJson("states.sort()", "[0,200,200]");
+    try testing.expectEqual(0, stand.server.requestCount("/fails"));
+    try testing.expectEqual(5, seen.calls - 1);
+    try testing.expectEqual(0, stand.server.requestCount("/stopped"));
+    try testing.expectEqual(0, stand.server.requestCount("/api.json"));
+    try stand.expectJson("fetch('/api.json').then((r) => r.json())", "{\"from\":\"server\"}");
+}
+
+test "requests of a page that left, and answers that the browser refuses" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    try stand.goTo(page, "/");
+    const router: *loupe.Router = try .init(testing.allocator, page);
+    defer router.deinit();
+    try page.post("Runtime.evaluate", .{ .expression = "for (let i = 0; i < 50; i++) fetch('/api.json?' + i).catch(() => {}); 0" });
+    try stand.goTo(page, "/second.html");
+    try stand.goTo(page, "/");
+    try page.post("Fetch.continueRequest", .{ .requestId = "gone" });
+    try stand.expectJson("fetch('/api.json').then((r) => r.status)", "200");
+    // These pass for well formed, but the browser cannot fetch them, or refuses to go on.
+    for ([_]network.Decision{
+        .{ .@"continue" = .{ .url = "weird://host/" } },
+        .{ .@"continue" = .{ .url = "http://a b/" } },
+        .{ .@"continue" = .{ .headers = &.{.{ .name = "Host", .value = "x" }} } },
+    }, 0..) |decision, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        try router.route("**/odd", .{ .decision = decision });
+        try stand.expectJson("Promise.race([fetch('/odd').then((r) => r.status, () => 'failed'), new Promise((done) => setTimeout(done, 5000, 'waits'))])", "\"failed\"");
+    }
+}
+
+test "cookies and storage move to another context" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try stand.goTo(page, "/");
+    try stand.expectJson("window.mark = 1; localStorage.a = 'é\\n\"'; localStorage.b = ''; document.cookie = 'plain=1; path=/'", "\"plain=1; path=/\"");
+    const localhost = try std.fmt.allocPrint(arena, "http://localhost:{d}", .{stand.server.port});
+    const url = try stand.server.url(arena, "");
+    try storage.addCookies(page, &.{
+        .{ .name = "session", .value = "s", .domain = "a.test", .path = "/", .httpOnly = true },
+        .{ .name = "wide", .value = "w", .domain = ".a.test", .path = "/x", .secure = true, .sameSite = .None, .expires = 1_900_000_000 },
+        .{ .name = "byurl", .value = "u", .url = url, .sameSite = .Strict },
+    });
+    try testing.expectError(error.InvalidCookie, storage.addCookies(page, &.{.{ .name = "bad", .value = "" }}));
+    const first: storage.StorageState = .{ .origins = &.{
+        .{ .origin = "https://a.test", .localStorage = &.{.{ .name = "k", .value = "v" }} },
+        .{ .origin = localhost, .localStorage = &.{.{ .name = "l", .value = "\u{1f600}" }} },
+    } };
+    stand.server.clearRequests();
+    try storage.importState(page, first);
+    const state = try storage.exportState(page, arena, .{ .origins = &.{ "https://a.test/", localhost, "https://empty.test" } });
+    try testing.expectError(error.InvalidOrigin, storage.exportState(page, arena, .{ .origins = &.{"a.test"} }));
+    // No server was asked, and the page is as it was, with no tab beside it.
+    try stand.expectAsked(arena, &.{});
+    try stand.expectJson("[mark, location.pathname]", "[1,\"/\"]");
+    try testing.expectEqual(1, try countTabs(page, arena));
+
+    errdefer std.debug.print("{f}\n", .{std.json.fmt(state.cookies, .{})});
+    try testing.expectEqual(4, state.cookies.len);
+    try testing.expectEqual(3, state.origins.len);
+    try testing.expectEqualStrings(url, state.origins[0].origin);
+    try testing.expectEqualDeep(first.origins, state.origins[1..]);
+
+    var other = try stand.browser.openPage();
+    defer other.deinit();
+    errdefer explain(&other);
+    try stand.goTo(&other, "/");
+    try expectPage(&other, "[localStorage.length, document.cookie]", "[0,\"\"]");
+    try testing.expectEqual(0, (try storage.cookies(&other, arena)).len);
+    // Through JSON, as in a file.
+    const text = try std.json.Stringify.valueAlloc(arena, state, .{ .emit_null_optional_fields = false });
+    try storage.importState(&other, try std.json.parseFromSliceLeaky(storage.StorageState, arena, text, .{}));
+    try expectPage(&other, "[localStorage.a, localStorage.b, document.cookie]", "[\"é\\n\\\"\",\"\",\"plain=1; byurl=u\"]");
+    const again = try storage.exportState(&other, arena, .{ .origins = &.{ "https://a.test", localhost } });
+    try testing.expectEqualDeep(state.origins, again.origins);
+    for (state.cookies) |cookie| {
+        errdefer std.debug.print("{s}\n", .{cookie.name});
+        const found = for (again.cookies) |one| {
+            if (std.mem.eql(u8, one.name, cookie.name)) break one;
+        } else return error.TestExpectedEqual;
+        try testing.expectApproxEqAbs(cookie.expires, found.expires, 1);
+        var same = found;
+        same.expires = cookie.expires;
+        try testing.expectEqualDeep(cookie, same);
+    }
+    try storage.clearCookies(&other);
+    try testing.expectEqual(0, (try storage.cookies(&other, arena)).len);
+    try testing.expectEqual(4, (try storage.cookies(page, arena)).len);
+
+    // The page goes to another origin while the tab is at work, with items for both.
+    try stand.goTo(&other, "/");
+    const target = try std.fmt.allocPrint(arena, "setTimeout(() => {{ location.href = '{s}/second.html' }}, 0), 0", .{localhost});
+    try expectPage(&other, target, "0");
+    try storage.importState(&other, .{ .origins = &.{
+        .{ .origin = "https://a.test", .localStorage = &.{.{ .name = "n", .value = "a" }} },
+        .{ .origin = url, .localStorage = &.{.{ .name = "n", .value = "first" }} },
+    } });
+    try expect.waitForUrl(&other, "http://localhost:*/second.html", long);
+    try expectPage(&other, "localStorage.n ?? null", "null");
+    try stand.goTo(&other, "/");
+    try expectPage(&other, "localStorage.n", "\"first\"");
+
+    // Half way through something fails, and the tab is closed all the same.
+    try stand.expectJson("localStorage.odd = '\\ud800', 0", "0");
+    try testing.expectError(error.ScriptFailed, storage.exportState(page, arena, .{}));
+    try stand.expectProblem("is not valid Unicode");
+    const too_much = try arena.alloc(u8, 11 * 1024 * 1024);
+    @memset(too_much, 'x');
+    try testing.expectError(error.ScriptFailed, storage.importState(page, .{ .origins = &.{.{ .origin = "https://b.test", .localStorage = &.{.{ .name = "big", .value = too_much }} }} }));
+    try stand.expectProblem("QuotaExceededError");
+    try testing.expectEqual(1, try countTabs(page, arena));
+}
+
+/// Tabs in the context of the page.
+fn countTabs(page: *loupe.Page, arena: Allocator) !usize {
+    const own = try page.call(arena, "Target.getTargetInfo", struct {}{});
+    const context = own.object.get("targetInfo").?.object.get("browserContextId").?.string;
+    const all = try page.call(arena, "Target.getTargets", struct {}{});
+    var count: usize = 0;
+    for (all.object.get("targetInfos").?.array.items) |info| {
+        count += @intFromBool(std.mem.eql(u8, info.object.get("type").?.string, "page") and std.mem.eql(u8, info.object.get("browserContextId").?.string, context));
+    }
+    return count;
+}
