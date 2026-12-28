@@ -17,6 +17,8 @@ const TOLD_ONCE = new Set(["EventsLost", "RouteFailed"]);
 const PASSING = new Set(["BrowserRefused", "Timeout", "ElementNotFound"]);
 /** Errors of a route handler that only say that somebody has closed everything. */
 const GONE = new Set(["Closed", "DaemonExited"]);
+/** And those that say no more than that once its page has been closed, or its request was given up. */
+const LOST = new Set(["UnknownRouteRequest", "UnknownHandle", "PageClosed"]);
 const STATES = ["attached", "detached", "visible", "hidden"];
 const LOAD_STATES = ["load", "domcontentloaded"];
 /** How much longer than its own time limit a launch may take. A daemon that works says before that why it failed. */
@@ -754,7 +756,9 @@ class Route {
   #handle;
   /** Why it is too late for a decision. */
   #lost = null;
-  /** What became of the decisions that the handler made while it ran. */
+  /** Whether a decision that is refused now is the last one that the handler could make. */
+  #isDropped = false;
+  /** What became of the decisions that the handler made while it ran, and until they were answered. */
   #sent = [];
   #isRunning = false;
 
@@ -797,14 +801,16 @@ class Route {
     } catch (error) {
       // The daemon still waits for one that is right.
       if (error.kind === "InvalidParams") this.isDecided = false;
+      if (this.#isDropped) this._drop();
       throw error;
     }
   }
 
   /** The page is being closed, and nobody is asked any more. */
   _drop() {
+    this.#isDropped = true;
     if (this.isDecided) return;
-    this.#decide(() => toAbort("aborted")).catch(() => {});
+    this.#send(() => toAbort("aborted")).catch(() => {});
     this.#lost = "the page of the route has been closed";
   }
 
@@ -818,20 +824,33 @@ class Route {
   }
 
   async #run(handler) {
-    let failure = null;
+    let thrown = null;
     this.#isRunning = true;
     try {
       await deciding.run(this, () => handler(this, this.#request));
     } catch (error) {
-      failure = { error };
+      thrown = { error };
+      this.#tell(error);
     }
+    const refused = await this.#settle();
     this.#isRunning = false;
-    // The last one can have been refused without the handler waiting for it. One too many does no harm.
-    failure ??= (await Promise.all(this.#sent)).at(-1);
+    if (!thrown && refused) this.#tell(refused.error);
+    // The first decision was refused after all, which explains more than that there was a second one.
+    if (thrown?.error?.kind === "RouteHandled" && refused) thrown.error.cause ??= refused.error;
     // A handler that has only kept the route can still decide later.
-    if (!failure || failure.error?.kind === "RouteHandled") return;
-    if (!this.#lost && !GONE.has(failure.error?.kind)) this.#page._addError(failure.error);
-    if (!this.isDecided) await this.abort().catch(() => {});
+    if ((thrown || refused) && !this.isDecided) await this.abort().catch(() => {});
+  }
+
+  /** Waits for all decisions, and gives the error of the last one, for which the handler may not have waited. One too many does no harm. */
+  async #settle() {
+    let results = [];
+    while (results.length < this.#sent.length) results = await Promise.all(this.#sent);
+    return results.filter((own) => own?.error?.kind !== "RouteHandled").at(-1);
+  }
+
+  /** Has a call throw what went wrong in the handler. */
+  #tell(error) {
+    if (!GONE.has(error?.kind) && !(this.#lost && LOST.has(error?.kind))) this.#page._addError(error);
   }
 
   static _ask(connection, page, data) {
