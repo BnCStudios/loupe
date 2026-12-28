@@ -1,6 +1,6 @@
 //! Serves the library to programs in other languages, as JSON-RPC on stdin and stdout.
 //!
-//! One line is one message, see `docs/protocol.md`. One task reads the lines, and
+//! One line is one message. One task reads the lines, and
 //! another one alone uses the browsers and answers in order.
 
 const std = @import("std");
@@ -1281,7 +1281,7 @@ fn temporaryDir(environ_map: *const Environ.Map) []const u8 {
     return "/tmp";
 }
 
-/// Names that clients may rely on, see `docs/protocol.md`. They are those of the
+/// Names that clients may rely on. They are those of the
 /// errors in Zig, and other errors are `Other`.
 const error_kinds = [_][]const u8{
     "AlreadyInitialized",

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Checks what is staged, not what is in the working tree.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+ZIG="${ZIG:-zig}"
+
+fail() {
+    printf 'pre-commit: %s\n' "$1" >&2
+    exit 1
+}
+
+git diff --cached --check || fail "whitespace errors or conflict markers are staged"
+
+blocked=0
+while IFS= read -r -d '' path; do
+    case "${path##*/}" in
+        .env | .env.* | *.pem | *.key | *.p12 | *.pfx) ;;
+        *)
+            case "/$path" in
+                */.zig-cache/* | */zig-out/* | */zig-pkg/* | */target/*) ;;
+                *) continue ;;
+            esac
+            ;;
+    esac
+    printf 'pre-commit: must not be committed: %s\n' "$path" >&2
+    blocked=1
+done < <(git diff --cached --name-only --no-renames --diff-filter=d -z)
+[ "$blocked" -eq 0 ] || fail "unstage secrets and build output"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+git diff --cached --name-only --no-renames --diff-filter=d -z -- '*.zig' '*.zon' >"$tmp/list"
+if [ -s "$tmp/list" ]; then
+    command -v "$ZIG" >/dev/null 2>&1 || fail "zig is not on PATH"
+    mkdir "$tmp/staged"
+    git checkout-index -z --stdin --prefix="$tmp/staged/" <"$tmp/list"
+    "$ZIG" fmt --check "$tmp/staged" || fail "run zig fmt on the files above and stage them again"
+fi
+
+# Say why the code is right, or make it right.
+git diff --cached --unified=0 --no-color --no-ext-diff --no-renames --diff-filter=d -- . ':(exclude).githooks/*' >"$tmp/diff"
+awk '
+    /^diff --git / { in_hunk = 0; next }
+    !in_hunk && /^\+\+\+ / { file = substr($0, 5); sub(/^b\//, "", file); next }
+    /^@@ / { in_hunk = 1; next }
+    in_hunk && /^\+/ {
+        text = tolower(substr($0, 2))
+        if (text ~ /(^|[^a-z0-9_])(hack|workaround|release later|temporary fix)s?([^a-z0-9_]|$)/) {
+            print file ": " substr($0, 2)
+            found = 1
+        }
+    }
+    END { exit found }
+' "$tmp/diff" >&2 || fail "the lines above excuse a problem instead of solving it"

@@ -231,7 +231,7 @@ export function expect(locator: Locator): LocatorAssertions;
 export function expect(page: Page): PageAssertions;
 
 export class LoupeError extends Error {
-  /** A kind of docs/protocol.md, or `Closed`, `DaemonExited`, `DaemonNotFound`, `RouteDeadlock`, `RouteHandled`, `RouteTimeout` or `Unsupported`. */
+  /** A kind of error of `loupe --pipe`, or `Closed`, `DaemonExited`, `DaemonNotFound`, `RouteDeadlock`, `RouteHandled`, `RouteTimeout` or `Unsupported`. */
   readonly kind: string;
   /** The words of loupe. They may change. */
   readonly detail: string;

@@ -1,4 +1,4 @@
-/** Anything that loupe, or this client, refuses or fails at. `kind` is for programs, see docs/protocol.md. */
+/** Anything that loupe, or this client, refuses or fails at. `kind` is for programs. */
 export class LoupeError extends Error {
   constructor(message, kind = "Other", detail = "") {
     super(message);

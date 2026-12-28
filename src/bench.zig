@@ -1,7 +1,7 @@
 //! Compares browsers on the same pages.
 //!
 //! A browser that gives a wrong answer gets no time for that scenario, because it
-//! is easy to be fast at the wrong thing. See `docs/bench.md`.
+//! is easy to be fast at the wrong thing.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -908,13 +908,13 @@ test "browsers are named in three ways" {
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
     const command = (try parseArgs(arena, &.{
-        "--browser",  "one=/bin/chrome,--window-size=1\\,2,--flag", "--browser", "two=/bin/lightpanda,serve,--port,{port}",
+        "--browser",  "one=/bin/chrome,--window-size=1\\,2,--flag", "--browser", "two=/bin/alt-browser,serve,--port,{port}",
         "--browser",  "three=http://127.0.0.1:9222",                "--pid",     "three=12",
         "--scenario", "dom",                                        "--samples", "5",
         "--warmups",  "0",                                          "--json",    "out.json",
     }, &problem)).?;
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/chrome", "--window-size=1,2", "--flag" }), command.contenders[0].source.launch);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/lightpanda", "serve", "--port", "{port}" }), command.contenders[1].source.template);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/alt-browser", "serve", "--port", "{port}" }), command.contenders[1].source.template);
     try testing.expectEqualStrings("http://127.0.0.1:9222", command.contenders[2].source.attach);
     try testing.expectEqual(12, command.contenders[2].pid.?);
     try testing.expectEqual(5, command.options.samples);

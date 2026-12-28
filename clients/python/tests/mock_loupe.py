@@ -1,4 +1,4 @@
-"""Stands in for `loupe --pipe`, and is as strict as docs/protocol.md.
+"""Stands in for `loupe --pipe`, and is as strict as the real one.
 
     python mock_loupe.py LOG SCRIPT --pipe
 

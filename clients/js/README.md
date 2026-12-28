@@ -1,6 +1,6 @@
 # loupe-client
 
-Drives Chromium from JavaScript through [`loupe --pipe`](../../docs/protocol.md), with the names and signatures of Playwright
+Drives Chromium from JavaScript through [`loupe --pipe`](../../README.md#other-languages), with the names and signatures of Playwright
 for the part of it that most scripts use. It has no dependencies, needs Node 20 or later, and comes with types.
 
 ```js
@@ -41,7 +41,7 @@ Everything else throws an error that says "not supported by the loupe client", a
 supported, such as `headless: false`, `waitUntil: "networkidle"`, `fullPage: true`, XPath, `>>` and `:has-text()` in selectors, and a RegExp as a
 name or for a route. Nothing is ignored.
 
-Errors are a `LoupeError` with the `kind` and the `detail` of the [protocol](../../docs/protocol.md#errors). `TimeoutError` is for everything
+Errors are a `LoupeError` with the `kind` and the `detail` that `loupe --pipe` gives. `TimeoutError` is for everything
 that waited in vain, and `ExpectationError` for `expect`.
 
 With `failureScreenshots: true` for `launch` or `connectOverCDP`, an error of a locator, of its shortcuts on a page or of
