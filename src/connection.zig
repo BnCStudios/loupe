@@ -173,6 +173,22 @@ pub const Connection = struct {
         };
     }
 
+    /// Waits until everything is removed that was made too late.
+    pub fn settle(self: *Connection, timeout: Io.Timeout) void {
+        var has_waited = false;
+        while (for (self.pending.values()) |pending| {
+            if (pending.state == .abandoned) break true;
+        } else false) {
+            has_waited = true;
+            _ = self.receive(&self.root, timeout, {}) catch return;
+        }
+        if (!has_waited) return;
+        // The browser has read all that was sent once it answers this.
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        _ = self.call(arena_state.allocator(), "Browser.getVersion", struct {}{}, timeout, {}) catch return;
+    }
+
     /// Removes a command. Its reply is let go of.
     fn forget(self: *Connection, id: u32) void {
         const entry = self.pending.fetchSwapRemove(id) orelse return;
@@ -205,10 +221,10 @@ pub const Connection = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const head = try parse(Head, arena, bytes);
+        const head = parse(Head, arena, bytes) catch |err| return self.fail(err);
         const session = self.find(head.sessionId) orelse return false;
         if (head.id) |id| {
-            try self.keepReply(arena, session, id, bytes);
+            self.keepReply(arena, session, id, bytes) catch |err| return self.fail(err);
             return false;
         }
         const method = head.method orelse return error.UnexpectedReply;
@@ -219,9 +235,16 @@ pub const Connection = struct {
             if (@TypeOf(listener) != void) try listener.onEvent(method, params);
             return true;
         }
-        if (isEnd(method)) self.noteEnd(session, method, member(try parse(Value, arena, bytes), "params"));
-        if (session != &self.root) try session.keepEvent(method, bytes);
+        if (isEnd(method)) self.noteEnd(session, method, member(parse(Value, arena, bytes) catch |err| return self.fail(err), "params"));
+        if (session != &self.root) session.keepEvent(method, bytes);
         return false;
+    }
+
+    /// Without memory a message is lost, and whoever it was for would wait in vain. So
+    /// that is the end of the connection.
+    fn fail(self: *Connection, err: anytype) @TypeOf(err) {
+        if (err == error.OutOfMemory) self.is_closed = true;
+        return err;
     }
 
     /// The parts that say where a message belongs. The others are only skipped.
@@ -393,6 +416,8 @@ pub const Session = struct {
     }
 
     fn waitOnly(self: *Session, arena: Allocator, id: u32, timeout: Io.Timeout, listener: anytype) !Value {
+        // Others may have so much to say that something always comes in time.
+        const deadline = timeout.toDeadline(self.connection.io);
         while (true) {
             _ = try self.deliver(listener);
             if (self.connection.takeReply(id)) |bytes| {
@@ -406,7 +431,7 @@ pub const Session = struct {
                 return member(reply, "result") orelse error.UnexpectedReply;
             }
             try self.check();
-            _ = try self.connection.receive(self, timeout, listener);
+            _ = try self.connection.receive(self, deadline, listener);
         }
     }
 
@@ -474,16 +499,19 @@ pub const Session = struct {
         return count;
     }
 
-    fn keepEvent(self: *Session, method: []const u8, bytes: []const u8) Allocator.Error!void {
+    /// Without memory for it, the event is dropped.
+    fn keepEvent(self: *Session, method: []const u8, bytes: []const u8) void {
         defer self.assertInvariants();
         const is_essential = essential.has(method);
         const max_events = if (is_essential) MAX_QUEUED_EVENTS else MAX_QUEUED_EVENTS / 4 * 3;
         const max_bytes = if (is_essential) MAX_QUEUED_BYTES else MAX_QUEUED_BYTES / 4 * 3;
-        if (self.queue.len >= max_events or self.queued_bytes + bytes.len > max_bytes) {
-            self.events_dropped += 1;
-            if (is_essential) self.has_lost = true;
-            return;
-        }
+        const has_room = self.queue.len < max_events and self.queued_bytes + bytes.len <= max_bytes;
+        if (has_room) if (self.enqueue(bytes)) return else |_| {};
+        self.events_dropped += 1;
+        if (is_essential) self.has_lost = true;
+    }
+
+    fn enqueue(self: *Session, bytes: []const u8) Allocator.Error!void {
         const gpa = self.connection.gpa;
         const own = try gpa.dupe(u8, bytes);
         errdefer gpa.free(own);
@@ -594,7 +622,7 @@ const Rig = struct {
 
     /// The next command that arrived at the browser.
     fn expectCommand(self: *Rig, json: []const u8) !void {
-        try testing.expectEqualStrings(json, try self.loop.peer.receive(.none));
+        try testing.expectEqualStrings(json, try self.loop.hear());
     }
 };
 
@@ -798,6 +826,51 @@ test "late replies are let go of, and failures without a listener are noted" {
     try testing.expectEqual(1, root.failures_unheard);
     try testing.expectEqualStrings("bad post", root.last_unheard);
     try testing.expectEqualStrings("", root.problem);
+}
+
+test "a wait ends in time, however much others have to say" {
+    var rig: Rig = try .init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const session = try rig.connection.addSession("S", "T");
+    const Chatter = struct {
+        fn run(loop: *pipe.Loop) !void {
+            for (0..100) |_| {
+                try loop.write("{\"method\":\"E.e\"}\x00");
+                try testing.io.sleep(.fromMilliseconds(10), .awake);
+            }
+        }
+    };
+    var task = try testing.io.concurrent(Chatter.run, .{&rig.loop});
+    defer task.cancel(testing.io) catch {};
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectError(error.Timeout, session.call(arena_state.allocator(), "A.a", struct {}{}, timeout, {}));
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 900);
+}
+
+test "without memory nobody waits in vain" {
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    const loop: pipe.Loop = try .init();
+    var rig: Rig = .{ .loop = loop, .connection = try .create(failing.allocator(), testing.io, .{ .pipe = loop.client }) };
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const session = try rig.connection.addSession("S", "T");
+    const id = try session.send("A.a", struct {}{});
+    try rig.loop.write("{\"id\":1,\"result\":{},\"sessionId\":\"S\"}\x00");
+    // The bytes are read before memory runs out.
+    try rig.connection.transport.pipe.incoming.ensureTotalCapacity(failing.allocator(), 1024 * 1024);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, rig.connection.root.pump(soon(), {}));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectError(error.ConnectionClosed, session.wait(arena_state.allocator(), id, soon(), {}));
+
+    failing.fail_index = failing.alloc_index;
+    session.keepEvent("Fetch.requestPaused", "{}");
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectError(error.EventsLost, session.pump(soon(), {}));
 }
 
 test "what was made too late is removed again" {

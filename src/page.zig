@@ -404,8 +404,14 @@ pub const Page = struct {
 
     /// For `Session`.
     pub fn onEvent(self: *Page, method: []const u8, params: ?Value) anyerror!void {
-        try self.handleEvent(method, params);
-        for (self.observers.items) |observer| try observer.onEvent(observer.context, self, method, params);
+        const handled = self.handleEvent(method, params);
+        // An observer may add others, which see the next event.
+        const count = self.observers.items.len;
+        for (0..count) |index| {
+            const observer = self.observers.items[index];
+            try observer.onEvent(observer.context, self, method, params);
+        }
+        try handled;
     }
 
     fn handleEvent(self: *Page, method: []const u8, params: ?Value) !void {

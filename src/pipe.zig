@@ -188,6 +188,24 @@ pub const Loop = struct {
         return .{ .handle = handle, .flags = .{ .nonblocking = false } };
     }
 
+    /// The next message that the client sent. In a task, because its end of the pipe
+    /// has no time limit on Windows.
+    pub fn hear(self: *Loop) ![]const u8 {
+        const Task = struct {
+            fn run(peer: *Client, done: *Io.Event) ![]const u8 {
+                defer done.set(testing.io);
+                return peer.receive(.none);
+            }
+        };
+        var done: Io.Event = .unset;
+        var task = try testing.io.concurrent(Task.run, .{ &self.peer, &done });
+        done.waitTimeout(testing.io, milliseconds(testing.io, 10_000)) catch |waited| {
+            _ = task.cancel(testing.io) catch {};
+            return waited;
+        };
+        return task.await(testing.io);
+    }
+
     /// Writes bytes as they are to the client.
     pub fn write(self: *Loop, bytes: []const u8) !void {
         var writer = self.peer.to.writerStreaming(testing.io, &.{});

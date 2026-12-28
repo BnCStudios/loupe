@@ -228,7 +228,7 @@ pub const Browser = struct {
             self.gpa.destroy(stderr);
             dropSocket(self.io, self.profile);
             wipe(self.io, self.profile);
-        }
+        } else self.control.settle(milliseconds(self.io, DISPOSE_MS));
         self.control.destroy();
         self.gpa.free(self.profile);
         self.* = undefined;
@@ -619,7 +619,7 @@ const FakeBrowser = struct {
     /// comes first in its line.
     fn answer(self: *FakeBrowser, lines: []const [2][]const u8) anyerror!void {
         for (lines, 1..) |line, id| {
-            const command = try self.loop.peer.receive(.none);
+            const command = try self.loop.hear();
             errdefer std.debug.print("{s} is not {s}\n", .{ command, line[0] });
             try testing.expect(std.mem.find(u8, command, line[0]) != null);
             var buffer: [256]u8 = undefined;

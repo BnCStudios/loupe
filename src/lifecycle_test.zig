@@ -189,18 +189,21 @@ test "contexts are gone with what they belong to" {
         try testing.expectEqual(contexts, try contextCount(browser));
         {
             var pages: [3]loupe.Page = undefined;
-            for (&pages) |*page| page.* = try browser.openPage();
+            var open: usize = 0;
+            defer for (pages[0..open]) |*page| page.deinit();
+            while (open < pages.len) : (open += 1) pages[open] = try browser.openPage();
             try testing.expectEqual(contexts + 3, try contextCount(browser));
-            for (&pages) |*page| page.deinit();
         }
         try testing.expectEqual(contexts, try contextCount(browser));
         {
             var context = try browser.newContext();
             defer context.deinit();
-            var one = try context.newPage();
-            try goTo(&one, stand.url);
-            try expectJson(&one, "localStorage.mark = 'shared'", "\"shared\"");
-            one.deinit();
+            {
+                var one = try context.newPage();
+                defer one.deinit();
+                try goTo(&one, stand.url);
+                try expectJson(&one, "localStorage.mark = 'shared'", "\"shared\"");
+            }
             // The context is still there for the next one.
             try testing.expectEqual(contexts + 1, try contextCount(browser));
             var two = try context.newPage();
@@ -288,6 +291,15 @@ test "a browser that already runs is used and left as it was" {
             try goTo(&shared, stand.url);
             try expectJson(&shared, "document.cookie", "\"mark=mine\"");
             try testing.expectEqual(contexts + 1, try contextCount(&stand.browser));
+        }
+        {
+            // The tab is there, but nobody waits for it any more.
+            var browser: loupe.Browser = try .connectOverCDP(testing.allocator, testing.io, address, .{});
+            defer browser.deinit();
+            var context = try browser.defaultContext();
+            defer context.deinit();
+            browser.timeout_ms = 0;
+            try testing.expectError(error.Timeout, context.newPage());
         }
         try testing.expectEqual(contexts, try contextCount(&stand.browser));
         try testing.expectEqual(tabs, try tabCount(&stand.browser));
