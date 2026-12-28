@@ -24,6 +24,8 @@ from ._protocol import Error
 _TAIL_BYTES = 4096
 #: Fewer than the daemon reads ahead or sets aside, so that the decision about a route never waits behind other requests.
 _MAX_IN_FLIGHT = 64
+#: On Windows, Ctrl+C in the console of this program would end the daemon at once, and leave its browser behind.
+_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 #: The route whose handler runs. It has `connection` and `is_decided`.
 handled_route: "ContextVar[Any]" = ContextVar("loupe_handled_route", default=None)
@@ -43,8 +45,16 @@ class Connection:
         self.routes: Dict[Tuple[str, str], List[Callable[..., Any]]] = {}
         #: By page: what went wrong outside of any request, until a call tells it.
         self.failures: List[Tuple[str, BaseException]] = []
+        #: Pages that are being closed. Nobody is asked about their requests any more.
+        self.closing: Set[str] = set()
+        #: By page: the route whose handler ran last.
+        self.asked: Dict[str, Any] = {}
         self.is_closing = False
         self.error: Optional[Error] = None
+        #: Called once the process has ended.
+        self.on_end: Callable[[], None] = lambda: None
+        #: Those of the answer to `initialize`.
+        self.limits: Mapping[str, int] = {}
         self._nonsense = ""
         self._tail = b""
         #: Has a result once the process has ended.
@@ -52,7 +62,7 @@ class Connection:
         self._outbox: "queue.SimpleQueue[Optional[bytes]]" = queue.SimpleQueue()
         try:
             self.process = subprocess.Popen(
-                [*command, "--pipe"], bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                [*command, "--pipe"], bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_CREATION_FLAGS
             )
         except OSError as error:
             raise Error(f"loupe did not start: {command[0]}: {error}", "LoupeNotFound") from error
@@ -135,7 +145,7 @@ class Connection:
         if self.error is not None:
             raise Error(f"{method}: {self.error.message}", self.error.kind)
         self._last_id += 1
-        data = protocol.encode(self._last_id, method, params)
+        data = protocol.encode(self._last_id, method, params, self.limits)
         reply = self._new_reply()
         self._waiting[self._last_id] = (method, reply, on_reply)
         if method == "route.decide":
@@ -144,6 +154,36 @@ class Connection:
             self._held.append((self._last_id, data))
             self._flush()
         return reply
+
+    def post(self, method: str, params: Mapping[str, Any]) -> None:
+        """Sends a request whose answer does not matter, if anything can be sent."""
+        if not self.is_closing and self.error is None:
+            self.send(method, params)
+
+    def discard(self, reply: Any, method: str, name: str) -> None:
+        """Nobody waits for this answer any more. What the request makes, called `name`, is closed again with `method`."""
+
+        def close(result: Any, error: Optional[Error]) -> None:
+            if error is None:
+                self.post(method, {name: result[name]})
+
+        if reply.done():
+            close(*reply.result())
+        for id, (own_method, own, _) in self._waiting.items():
+            if own is reply:
+                self._waiting[id] = (own_method, own, close)
+
+    def let_go(self, page: str) -> None:
+        """Decides about the request that a page waits for, and from now on about all others."""
+        self.closing.add(page)
+        if page in self.asked:
+            self.asked[page].drop()
+
+    def forget(self, page: str) -> None:
+        self.closing.discard(page)
+        self.asked.pop(page, None)
+        for key in [key for key in self.routes if key[0] == page]:
+            del self.routes[key]
 
     def _check_decided(self) -> None:
         route = handled_route.get()
@@ -178,6 +218,8 @@ class Connection:
             self._held.clear()
             for id in list(self._waiting):
                 self._answer(id, None, self.error)
+            self._outbox.put(None)
+            self.on_end()
             self.gone.set_result(True)
             return
         try:
@@ -190,6 +232,8 @@ class Connection:
             if id is None:
                 id = next(own for own, (method, _, _) in self._waiting.items() if method != "route.decide")
             method = self._waiting[id][0]
+            if method == "initialize" and not error:
+                self.limits = message["result"]["limits"]
             self._answer(id, message.get("result"), protocol.to_error(method, error) if error else None)
             if method != "route.decide":
                 self._in_flight -= 1

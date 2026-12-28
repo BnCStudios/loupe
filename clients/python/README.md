@@ -48,7 +48,7 @@ without closing it.
 | `expect(locator)` | `to_be_visible`, `to_be_hidden`, `to_have_text`, `to_contain_text`, `to_have_value`, and each with `not_` |
 | `expect(page)` | `to_have_url`, `not_to_have_url` |
 
-A selector is CSS, or a text as `text=Sign in` or `text="Sign in"`. Expectations and `wait_for_url` also take a compiled
+A selector is CSS, or a text as `text=Sign in` or `text="Sign in"`, or a test id as `data-testid=sign-in`. Expectations and `wait_for_url` also take a compiled
 regular expression.
 
 Any other option, selector or value raises an `Error` with "not supported by the loupe client" before anything is done.
@@ -85,7 +85,9 @@ returns, and only then can it use the browser. A call before that raises an erro
 itself. `page.url` always works. A decision is due within 30 seconds.
 
 When a handler raises something, its request is aborted, and the call that waits meanwhile raises it. In the async
-flavour that is a call for the same page, or else the next one, or `close`.
+flavour that is a call for the same page, or else the next one, or `close`. After the browser is closed, asyncio logs it.
+
+A request that still waits when its page or context is closed is aborted, and handlers are not asked about later ones.
 
 ## Work on it
 

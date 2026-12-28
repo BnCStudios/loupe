@@ -21,6 +21,8 @@ MAX_MS = 2**32 - 1
 DEFAULT_MS = 30_000
 #: What the daemon tells once, to whichever request comes next.
 LOST = ("EventsLost", "RouteFailed")
+#: Errors in a route handler that only say that somebody has closed everything.
+GONE = ("UnknownRouteRequest", "UnknownHandle", "PageClosed", "ConnectionClosed", "DaemonExited")
 
 StrPath = Union[str, "os.PathLike[str]"]
 Command = Union[StrPath, Sequence[StrPath]]
@@ -82,12 +84,30 @@ def to_ms(timeout: Optional[float], default: float) -> int:
     return math.ceil(value) if 0 < value < MAX_MS else MAX_MS
 
 
-def encode(id: int, method: str, params: Mapping[str, Any]) -> bytes:
+def encode(id: int, method: str, params: Mapping[str, Any], limits: Mapping[str, int] = {}) -> bytes:
+    """The daemon cannot say which request had a line that is over its limits, so it must not get one."""
     try:
         text = json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}, ensure_ascii=False, allow_nan=False)
-        return text.encode("utf-8") + b"\n"
+        data = text.encode("utf-8")
     except (TypeError, ValueError, RecursionError) as error:
         raise invalid(f"{method}: this cannot be sent as JSON: {error}") from error
+    if len(data) > limits.get("lineBytes", math.inf):
+        raise invalid(f"{method}: the request is longer than {limits['lineBytes']} bytes")
+    if _depth(text) > limits.get("depth", math.inf):
+        raise invalid(f"{method}: the value is nested deeper than {limits['depth']}")
+    return data + b"\n"
+
+
+def _depth(text: str) -> int:
+    """How deep a JSON text is nested."""
+    depth = deepest = 0
+    for part in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[{]|[\]}]', text):
+        if part[0] in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif part[0] in "]}":
+            depth -= 1
+    return deepest
 
 
 def to_command(loupe_path: Optional[Command]) -> List[str]:
@@ -107,17 +127,19 @@ _NOT_CSS = re.compile(r":(?:has-text|text|text-is|text-matches|visible|nth-match
 
 
 def to_locator(selector: str) -> Dict[str, Any]:
-    """A selector is CSS, unless it starts with `text=` or a quote."""
+    """A selector is CSS, unless it starts with `text=`, `data-testid=` or a quote."""
     text = to_text("selector", selector).strip()
     bare = _QUOTED.sub("''", text)
     if ">>" in bare:
         raise unsupported(f"the chain of selectors {selector!r}")
     engine = _ENGINE.match(text)
-    if engine and engine[1] not in ("css", "text"):
+    if engine and engine[1] not in ("css", "text", "data-testid"):
         raise unsupported(f"the selector engine {engine[1]!r} in {selector!r}")
     if text.lstrip("(").startswith(("//", "..")):
         raise unsupported(f"the XPath selector {selector!r}")
     body = text[engine.end() :].strip() if engine else text
+    if engine and engine[1] == "data-testid":
+        return {"testId": body}
     if (engine and engine[1] == "text") or _QUOTED.match(text):
         if re.fullmatch(r"/.*/[a-z]*", body, re.S):
             raise unsupported(f"the regular expression in {selector!r}")

@@ -70,6 +70,57 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(page.title(), 0.1)
         self.assertEqual(await page.title(), "the title")
 
+    def methods(self):
+        with open(self.log, encoding="utf-8") as file:
+            return [json.loads(line).get("method") for line in file]
+
+    async def test_what_is_made_too_late_is_closed_again(self):
+        page = await self.start(browser_newContext=[{}, {"sleep": 0.5}], context_newPage=[{}, {"sleep": 0.5}])
+        for make, close in ((self.browser.new_context, "context.close"), (page.context.new_page, "page.close")):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(make(), 0.1)
+            while close not in self.methods():  # Nobody else asks for anything meanwhile.
+                await asyncio.sleep(0.02)
+        self.assertEqual((self.browser.contexts, page.context.pages), ([page.context], [page]))
+
+    async def test_a_page_that_comes_while_its_context_is_closed(self):
+        page = await self.start(context_newPage=[{}, {"sleep": 0.2}])
+        context = page.context
+        late, closed, again = await asyncio.gather(context.new_page(), context.close(), context.close(), return_exceptions=True)
+        self.assertEqual((getattr(late, "kind", late), closed, again), ("PageClosed", None, None))
+        self.assertEqual((context.pages, self.browser.contexts), ([], []))
+
+    async def test_closing_a_page_decides_for_its_routes(self):
+        for close in ("page", "context"):
+            page = await self.start(page_goto=[{"routes": [{}, {}]}])
+            asked, forever = asyncio.Event(), asyncio.Event()
+            errors = []
+
+            async def handler(route):
+                asked.set()
+                try:
+                    await forever.wait()
+                    await route.fulfill()
+                except protocol.Error as error:
+                    errors.append(error.kind)
+                    raise
+
+            await page.route("**", handler)
+            loaded = asyncio.ensure_future(page.goto("http://x.test/"))
+            await asked.wait()
+            asked.clear()
+            await asyncio.wait_for((page if close == "page" else page.context).close(), 4)
+            await asyncio.wait([loaded])
+            self.assertFalse(asked.is_set())
+            with open(self.log, encoding="utf-8") as file:
+                decisions = [own["params"]["decision"] for own in map(json.loads, file) if own.get("method") == "route.decide"]
+            self.assertEqual(decisions, [{"abort": "Aborted"}] * 2)
+            forever.set()
+            while not errors:
+                await asyncio.sleep(0)
+            self.assertEqual(errors, ["UnknownRouteRequest"])
+            await self.browser.close()  # Nothing is left to tell.
+
     async def test_the_loop_goes_on_while_a_call_waits(self):
         page = await self.start(page_title=[{"sleep": 0.5}])
         task = asyncio.ensure_future(page.title())
@@ -106,6 +157,21 @@ class OnlySyncTest(unittest.TestCase):
             page.route("**", handler)
             with self.assertRaisesRegex(sync_api.Error, "cannot be async"):
                 page.goto("http://x.test/")
+
+    def test_an_error_from_elsewhere_loses_nothing(self):
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(loupe_path=[sys.executable, MOCK, os.devnull, "{}"])
+            failures = browser._connection.failures
+            failures.append(("p9", ValueError("elsewhere")))
+            context = browser.new_context(no_viewport=True)
+            page = context.new_page()
+            self.assertEqual((browser.contexts, context.pages), ([context], [page]))
+            with self.assertRaisesRegex(ValueError, "elsewhere"):
+                page.route("**", print)
+            failures.append(("p9", ValueError("elsewhere")))
+            with self.assertRaisesRegex(ValueError, "elsewhere"):
+                context.close()
+            self.assertEqual((browser.contexts, page.is_closed()), ([], True))
 
     def test_a_program_that_forgets_to_stop_ends_and_its_daemon_too(self):
         program = """if True:

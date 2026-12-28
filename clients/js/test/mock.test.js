@@ -131,6 +131,18 @@ describe("starting and ending", { concurrency: true, timeout: 60_000 }, () => {
     assert.match(readFileSync(log, "utf8"), /"\(end\)"/);
   });
 
+  for (const [name, isLoupe] of [["never says anything", false], ["stops after its hello", true]]) {
+    test(`a program that ${name} is ended after the time limit`, async () => {
+      const log = join(dir, `silent-${isLoupe}.log`);
+      const stubborn = `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid }) + "\\n"); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)`;
+      const program = isLoupe ? [process.execPath, MOCK, JSON.stringify({ log, steps: { "browser.launch": [{ delayMs: 60_000 }] } })] : [process.execPath, "--input-type=module", "-e", stubborn, "--"];
+      const start = performance.now();
+      await assert.rejects(chromium.launch({ loupePath: program, timeout: 100 }), { name: "TimeoutError", kind: "Timeout", message: /browser\.launch: Timeout 100ms exceeded: loupe does not answer/ });
+      assert.ok(performance.now() - start < 20_000);
+      assert.equal(isAlive(JSON.parse(readFileSync(log, "utf8").split("\n")[0]).pid), false);
+    });
+  }
+
   test("the program ends by itself after close(), and the daemon with a program that does not close", async () => {
     const run = async (name, source) => {
       const log = join(dir, `${name}.log`);
@@ -214,7 +226,18 @@ describe("messages", { concurrency: true, timeout: 60_000 }, () => {
     }
     await assert.rejects(page.title(), { kind: "DaemonExited" });
     assert.equal(browser.isConnected(), false);
+    assert.deepEqual([page.isClosed(), page.context().pages(), browser.contexts()], [true, [], []]);
+    await assert.rejects(page.context().newPage(), { kind: "DaemonExited" });
+    await page.close();
     await browser.close();
+  });
+
+  test("a page that comes while its context is closed is no open page", async (t) => {
+    const { browser } = await mock(t, { "context.newPage": [{ delayMs: 50 }] });
+    const context = await browser.newContext();
+    const [page, closed] = await Promise.allSettled([context.newPage(), context.close()]);
+    assert.deepEqual([page.reason?.kind, closed.status], ["Closed", "fulfilled"]);
+    assert.deepEqual([context.pages(), browser.contexts(), browser._pages.size], [[], [], 0]);
   });
 
   test("a daemon that is killed is noticed as well", { skip: process.platform === "win32" && "there are no signals" }, async (t) => {
@@ -658,6 +681,44 @@ describe("routes", { concurrency: true, timeout: 60_000 }, () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     await assert.rejects(page.close(), { message: "late" });
     assert.equal(page.isClosed(), true);
+  });
+
+  test("what a handler throws later is told by whatever is closed next, or is a warning", async () => {
+    const steps = { "page.goto": [{ routes: ["a", "b", "c"].map((name) => ({ pattern: "**", url: `http://${name}/` })) }] };
+    const browser = await chromium.launch({ loupePath: [process.execPath, MOCK, JSON.stringify({ steps })] });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const fail = {};
+    await page.route("**", async (route, request) => {
+      await route.fulfill();
+      await new Promise((resolve) => (fail[request.url()[7]] = resolve));
+      throw new Error(`late ${request.url()}`);
+    });
+    await page.goto("http://x/");
+    const wait = () => new Promise((resolve) => setImmediate(resolve));
+    await page.close();
+    fail.a();
+    await wait();
+    await assert.rejects(context.close(), { message: "late http://a/" });
+    fail.b();
+    await wait();
+    await assert.rejects(browser.close(), { message: "late http://b/" });
+    const warned = once(process, "warning");
+    fail.c();
+    const [warning] = await warned;
+    assert.equal(warning.name, "LoupeWarning");
+    assert.match(warning.message, /Error: late http:\/\/c\//);
+  });
+
+  test("a decision that fails is told, although the handler did not wait for it", async (t) => {
+    const { page, sent } = await mockPage(t, { "page.goto": [1, 2, 3].map(() => ({ routes: [{ pattern: "**/api", url: "http://a/api" }] })) });
+    const wrong = [{ path: join(dir, "missing.json") }, { status: 9999 }, { response: {} }];
+    await page.route("**/api", (route) => {
+      route.fulfill(wrong.shift());
+    });
+    for (const expected of [{ code: "ENOENT" }, { kind: "InvalidParams" }, { kind: "Unsupported" }]) await assert.rejects(page.goto("http://a/"), expected);
+    assert.deepEqual(decisions(sent).map(({ decision }) => decision.abort ?? decision.fulfill), ["Failed", { status: 9999 }, "Failed", "Failed"]);
+    await page.title();
   });
 
   test("a decision that is refused leaves the route open for another one", async (t) => {
