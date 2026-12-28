@@ -96,6 +96,18 @@ fn tabCount(browser: *loupe.Browser) !usize {
     return count;
 }
 
+/// The browser answers that it closes a tab before the tab has gone.
+fn expectLeft(browser: *loupe.Browser, contexts: usize, tabs: usize) !void {
+    var tries: usize = 0;
+    while (try contextCount(browser) != contexts or try tabCount(browser) != tabs) : (tries += 1) {
+        if (tries == 100) {
+            std.debug.print("{d} contexts and {d} tabs, not {d} and {d}\n", .{ try contextCount(browser), try tabCount(browser), contexts, tabs });
+            return error.SomethingStaysBehind;
+        }
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
+
 test "pages of one browser take turns" {
     for (transports) |transport| {
         var stand: Stand = try .init(transport);
@@ -218,14 +230,7 @@ test "contexts are gone with what they belong to" {
         browser.timeout_ms = 0;
         try testing.expectError(error.Timeout, browser.openPage());
         browser.timeout_ms = timeout_ms;
-        var tries: usize = 0;
-        while (try contextCount(browser) != contexts or try tabCount(browser) != tabs) : (tries += 1) {
-            if (tries == 100) {
-                std.debug.print("{d} contexts and {d} tabs, not {d} and {d}\n", .{ try contextCount(browser), try tabCount(browser), contexts, tabs });
-                return error.ContextStaysBehind;
-            }
-            try testing.io.sleep(.fromMilliseconds(50), .awake);
-        }
+        try expectLeft(browser, contexts, tabs);
     }
 }
 
@@ -301,8 +306,7 @@ test "a browser that already runs is used and left as it was" {
             browser.timeout_ms = 0;
             try testing.expectError(error.Timeout, context.newPage());
         }
-        try testing.expectEqual(contexts, try contextCount(&stand.browser));
-        try testing.expectEqual(tabs, try tabCount(&stand.browser));
+        try expectLeft(&stand.browser, contexts, tabs);
         try expectJson(&own, "document.cookie", "\"mark=mine\"");
     }
     try testing.expectError(error.TlsUnsupported, loupe.Browser.connectOverCDP(testing.allocator, testing.io, "https://127.0.0.1:1", .{}));
