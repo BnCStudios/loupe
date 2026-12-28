@@ -30,7 +30,7 @@ const Stand = struct {
         var environ = try testing.environ.createMap(testing.allocator);
         defer environ.deinit();
         var stderr = Io.File.stderr().writerStreaming(testing.io, &.{});
-        return .{
+        var self: Stand = .{
             .server = server,
             .url = url,
             .browser = try .launch(testing.allocator, testing.io, &environ, .{
@@ -41,6 +41,11 @@ const Stand = struct {
                 .transport = transport,
             }),
         };
+        errdefer self.browser.deinit();
+        // The browser may answer before its first tab is there, which would be missing
+        // from what a test counts at its start.
+        try expectLeft(&self.browser, 0, 1);
+        return self;
     }
 
     fn deinit(self: *Stand) void {
