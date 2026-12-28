@@ -190,12 +190,16 @@ pub const Server = struct {
             // A connection that ends or breaks is the browser's business.
             var request = http.receiveHead() catch return;
             self.answer(scratch.allocator(), &request) catch return;
+            // The state does not say so when there was a body.
+            if (!request.head.keep_alive) return;
             _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
         }
     }
 
     fn answer(self: *Server, arena: Allocator, request: *std.http.Server.Request) !void {
-        const response = if (self.isEcho(request)) try echo(arena, request) else try self.respondTo(arena, request.head.method, request.head.target);
+        const is_echo = self.isEcho(request);
+        const body = try readBody(arena, request, is_echo);
+        const response: Response = if (is_echo) (if (body) |own| .{ .status = .ok, .body = own, .content_type = request.head.content_type } else plain(.payload_too_large)) else try self.respondTo(arena, request.head.method, request.head.target);
         try self.remember(request.head.method, request.head.target, response.status);
         var headers: std.ArrayList(Header) = .empty;
         if (response.content_type) |value| try headers.append(arena, .{ .name = "Content-Type", .value = value });
@@ -216,18 +220,27 @@ pub const Server = struct {
         return request.head.method == .POST and std.mem.eql(u8, path, target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len]);
     }
 
-    fn echo(arena: Allocator, request: *std.http.Server.Request) !Response {
+    /// Reads the body to its end, and returns it if it `is_wanted`. Null when it is
+    /// longer than `MAX_ECHO_BYTES`. A client may leave in the middle of it.
+    fn readBody(arena: Allocator, request: *std.http.Server.Request, is_wanted: bool) !?[]const u8 {
+        const head = &request.head;
+        if (head.transfer_encoding == .none and head.content_length == null) return "";
         // Reading the body overwrites them.
-        const target = try arena.dupe(u8, request.head.target);
-        const content_type = if (request.head.content_type) |value| try arena.dupe(u8, value) else null;
+        head.target = try arena.dupe(u8, head.target);
+        if (head.content_type) |value| head.content_type = try arena.dupe(u8, value);
+        const target, const content_type = .{ head.target, head.content_type };
+        const http = &request.server.reader;
         var buffer: [4096]u8 = undefined;
         const reader = try request.readerExpectContinue(&buffer);
-        const body = reader.allocRemaining(arena, .limited(MAX_ECHO_BYTES)) catch |err| switch (err) {
+        const limit: usize = if (is_wanted) MAX_ECHO_BYTES else 0;
+        const body: ?[]const u8 = reader.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
             error.StreamTooLong => null,
             else => |e| return e,
         };
-        request.head.target = target;
-        return if (body) |own| .{ .status = .ok, .body = own, .content_type = content_type } else plain(.payload_too_large);
+        if (body == null) _ = try reader.discardRemaining();
+        head.target = target;
+        head.content_type = content_type;
+        return if (http.state == .ready) body else error.EndOfStream;
     }
 
     const Response = struct {
@@ -473,6 +486,25 @@ test "a body comes back from the path that echoes" {
     try expectParts(text, &.{ "200 OK", "Content-Type: text/x\r\n", "\r\n\r\nhelloHTTP/1.1 405 " });
     try testing.expectEqual(1, server.requestCount("/echo?a=1"));
     try expectParts(try fetch(arena, server, "GET", "/echo"), &.{ "200 OK", "file" });
+}
+
+test "a client that leaves in the middle of a body does no harm" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const server = try Server.start(testing.allocator, testing.io, .{ .files = &.{.{ .path = "a", .body = "file" }}, .echo_path = "/echo" });
+    defer server.deinit();
+    const address: net.IpAddress = .{ .ip4 = .loopback(server.port) };
+    for ([_][]const u8{ "/echo", "/a" }) |path| {
+        const stream = try address.connect(testing.io, .{ .mode = .stream });
+        defer stream.close(testing.io);
+        var writer = stream.writer(testing.io, &.{});
+        try writer.interface.print("POST {s} HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhe", .{path});
+        try stream.shutdown(testing.io, .send);
+        var reader = stream.reader(testing.io, &.{});
+        try testing.expectEqualStrings("", try reader.interface.allocRemaining(arena_state.allocator(), .limited(1024)));
+        try testing.expectEqual(0, server.requestCount(path));
+    }
+    try expectParts(try fetch(arena_state.allocator(), server, "GET", "/a"), &.{ "200 OK", "file" });
 }
 
 test "without a directory index only files are found" {

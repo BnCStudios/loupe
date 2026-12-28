@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const loupe = @import("loupe");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,7 +16,23 @@ const files = [_]loupe.MemoryFile{
     .{ .path = "index.html", .body = "<!doctype html><title>home</title><h1 id=top>Hello</h1><button onclick=\"document.title = 'clicked'\">Go</button><script>setTimeout(() => { late.hidden = false }, 200)</script><p id=late hidden>late</p>" },
     .{ .path = "broken.html", .body = "<!doctype html><script>console.error('bad')</script>" },
     .{ .path = "ticking.html", .body = "<!doctype html><script>setTimeout(() => { alert('Go on?'); fetch('/asked'); }, 300)</script>" },
+    .{ .path = "asking.html", .body = "<!doctype html><title>asking</title><script>localStorage.go = 1</script><script src=/api/script.js></script>" },
+    .{ .path = "plain.txt", .body = "from the server" },
+    .{ .path = "app.html", .body = app_page },
 };
+
+const app_page =
+    \\<!doctype html><title>app</title>
+    \\<label>Name <input id=name></label> <label>Locked <input readonly></label>
+    \\<label><input type=checkbox id=urgent> Urgent</label>
+    \\<select><option value=red>Red</option><option value=blue>Blue</option></select>
+    \\<button id=save>Save</button> <button>Save all</button> <button disabled>Off</button>
+    \\<button onclick="setTimeout(() => { late.hidden = false }, 200)">Later</button>
+    \\<ul><li>one</li><li>two</li></ul><p data-testid=out id=out></p><p id=late hidden>late</p><a href=index.html>Home</a>
+    \\<script>
+    \\save.onclick = () => { out.textContent = [document.getElementById("name").value, urgent.checked, document.querySelector("select").value].join(" "); };
+    \\</script>
+;
 
 const LIMIT_MS: u32 = 60_000;
 /// Longest time for the daemon to end.
@@ -173,6 +190,17 @@ const Session = struct {
         return member(reply, "result") orelse error.TestUnexpectedError;
     }
 
+    /// The next message is a request of this page, and its name is returned.
+    fn receiveRequest(self: *Session, page: []const u8, path: []const u8) ![]const u8 {
+        const message = try self.receive();
+        errdefer std.debug.print("{s}\n", .{std.json.Stringify.valueAlloc(self.arena_state.allocator(), message, .{}) catch "?"});
+        try testing.expectEqualStrings("route.request", string(member(message, "method")) orelse "");
+        const params = member(message, "params");
+        try testing.expectEqualStrings(page, string(member(params, "page")).?);
+        try testing.expectEqualStrings(try self.url(path), string(member(params, "url")).?);
+        return string(member(params, "request")).?;
+    }
+
     fn ask(self: *Session, method: []const u8, params: anytype) !Value {
         return self.receiveResult(try self.send(method, params));
     }
@@ -263,6 +291,294 @@ test "requests are answered in order, idle pages go on, and nothing is left at t
     // The browser and its page are still open, and this wait has only begun.
     _ = try session.send("page.waitForFunction", .{ .page = "p1", .expression = "false", .timeoutMs = 1_000 });
     try session.finish();
+}
+
+test "locators find, act and say what is wrong" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("websocket");
+    const arena = session.arena_state.allocator();
+    _ = try session.ask("page.goto", .{ .page = "p1", .url = try session.url("/app.html") });
+    const name = .{ .label = "Name" };
+    const save = .{ .role = "button", .name = "Save", .exact = true };
+    const color = .{ .css = "select" };
+    const item = .{ .css = "li" };
+
+    _ = try session.ask("locator.fill", .{ .page = "p1", .locator = name, .value = "Ada" });
+    _ = try session.ask("locator.press", .{ .page = "p1", .locator = name, .key = "!" });
+    _ = try session.ask("expect.value", .{ .page = "p1", .locator = name, .expected = "Ada!" });
+    try testing.expectEqualStrings("Ada!", string(member(try session.ask("locator.inputValue", .{ .page = "p1", .locator = name }), "value")).?);
+    _ = try session.ask("locator.check", .{ .page = "p1", .locator = .{ .label = "Urgent" } });
+    _ = try session.ask("locator.click", .{ .page = "p1", .locator = save });
+    _ = try session.ask("expect.text", .{ .page = "p1", .locator = .{ .testId = "out" }, .expected = .{ .exact = "Ada! true red" } });
+    _ = try session.ask("locator.uncheck", .{ .page = "p1", .locator = .{ .label = "Urgent" } });
+    _ = try session.ask("locator.selectOption", .{ .page = "p1", .locator = color, .values = .{"Blue"} });
+    _ = try session.ask("locator.click", .{ .page = "p1", .locator = save });
+    _ = try session.ask("expect.text", .{ .page = "p1", .locator = .{ .testId = "out" }, .expected = .{ .contains = "false blue" } });
+
+    try testing.expectEqual(2, member(try session.ask("locator.count", .{ .page = "p1", .locator = item }), "count").?.integer);
+    for ([_]Pick{ .{ .first = true }, .{ .last = true }, .{ .nth = 1 } }, [_][]const u8{ "one", "two", "two" }) |pick, text| {
+        const found = try session.ask("locator.textContent", .{ .page = "p1", .locator = .{ .css = "li", .first = pick.first, .last = pick.last, .nth = pick.nth } });
+        try testing.expectEqualStrings(text, string(member(found, "text")).?);
+    }
+    _ = try session.ask("locator.click", .{ .page = "p1", .locator = .{ .text = "Later" } });
+    _ = try session.ask("locator.waitFor", .{ .page = "p1", .locator = .{ .css = "#late" } });
+    try testing.expect(member(try session.ask("locator.isVisible", .{ .page = "p1", .locator = .{ .css = "#late" } }), "visible").?.bool);
+    _ = try session.ask("page.waitForSelector", .{ .page = "p1", .selector = "li", .state = "attached" });
+    _ = try session.ask("expect.visible", .{ .page = "p1", .locator = .{ .css = "#late" } });
+    _ = try session.ask("expect.hidden", .{ .page = "p1", .locator = .{ .css = "#none" } });
+
+    inline for (.{
+        .{ "AmbiguousLocator", "locator.click", .{ .page = "p1", .locator = item }, "locator(\"li\") matches 2 elements" },
+        .{ "AmbiguousLocator", "expect.visible", .{ .page = "p1", .locator = item }, "matches 2 elements" },
+        .{ "InvalidSelector", "locator.count", .{ .page = "p1", .locator = .{ .css = "li[" } }, "li[" },
+        .{ "WrongElement", "locator.fill", .{ .page = "p1", .locator = save, .value = "a" }, "getByRole(\"button\", \"Save\")" },
+        .{ "InvalidKey", "locator.press", .{ .page = "p1", .locator = name, .key = "Nothing" }, "Nothing" },
+        .{ "ElementNotFound", "locator.click", .{ .page = "p1", .locator = .{ .css = "#none" }, .timeoutMs = 100 }, "nothing matches" },
+        .{ "ElementNotClickable", "locator.click", .{ .page = "p1", .locator = .{ .role = "button", .name = "Off" }, .timeoutMs = 100 }, "disabled" },
+        .{ "ElementNotReady", "locator.fill", .{ .page = "p1", .locator = .{ .label = "Locked" }, .value = "a", .timeoutMs = 100 }, "Locked" },
+        .{ "OptionNotFound", "locator.selectOption", .{ .page = "p1", .locator = color, .values = .{"Green"}, .timeoutMs = 100 }, "Green" },
+        .{ "ExpectationFailed", "expect.text", .{ .page = "p1", .locator = .{ .testId = "out" }, .expected = .{ .exact = "no" }, .timeoutMs = 100 }, "Ada! false blue" },
+        .{ "ExpectationFailed", "expect.url", .{ .page = "p1", .url = "**/none", .timeoutMs = 100 }, "app.html" },
+        .{ "Timeout", "page.waitForURL", .{ .page = "p1", .url = "**/none", .timeoutMs = 100 }, "app.html" },
+    }) |case| {
+        const detail = string(member(try session.expectKind(case[0], case[1], case[2]), "detail")).?;
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ case[1], case[0], detail });
+        try testing.expect(std.mem.find(u8, detail, case[3]) != null);
+    }
+
+    _ = try session.ask("locator.click", .{ .page = "p1", .locator = .{ .role = "link", .name = "Home" } });
+    _ = try session.ask("page.waitForURL", .{ .page = "p1", .url = "**/index.html" });
+    _ = try session.ask("expect.url", .{ .page = "p1", .url = try std.mem.concat(arena, u8, &.{ try session.url("/"), "index.html" }) });
+    try session.finish();
+}
+
+const Pick = struct { first: bool = false, last: bool = false, nth: ?u32 = null };
+
+test "routes answer, change and stop requests" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("pipe");
+    const get = "(path) => fetch(path).then((reply) => reply.text(), () => 'stopped')";
+    inline for (.{
+        .{ "**/api/hello", .{ .fulfill = .{ .status = 201, .contentType = "text/plain", .bodyBase64 = "aGk=" } } },
+        .{ "**/api/none", .{ .abort = "BlockedByClient" } },
+        .{ "**/api/other", .{ .@"continue" = .{ .url = try session.url("/plain.txt") } } },
+    }) |route| _ = try session.ask("page.route", .{ .page = "p1", .pattern = route[0], .decision = route[1] });
+    _ = try session.ask("page.goto", .{ .page = "p1", .url = try session.url("/") });
+    for ([_][]const u8{ "/api/hello", "/api/none", "/api/other" }, [_][]const u8{ "hi", "stopped", "from the server" }) |path, text| {
+        try testing.expectEqualStrings(text, string(member(try session.ask("page.evaluate", .{ .page = "p1", .function = get, .arg = path }), "value")).?);
+    }
+    const seen = try session.ask("page.requests", .{ .page = "p1" });
+    try testing.expectEqual(0, member(seen, "dropped").?.integer);
+    for ([_][]const u8{ "/", "/api/hello", "/api/none", "/api/other" }, [_][]const u8{ "continued", "fulfilled", "aborted", "continued" }) |path, outcome| {
+        for (member(seen, "requests").?.array.items) |request| {
+            if (!std.mem.eql(u8, string(member(request, "url")).?, try session.url(path))) continue;
+            try testing.expectEqualStrings(outcome, string(member(request, "outcome")).?);
+            break;
+        } else return error.TestRequestNotSeen;
+    }
+    try testing.expectEqual(1, member(try session.ask("page.unroute", .{ .page = "p1", .pattern = "**/api/none" }), "removed").?.integer);
+    try testing.expectEqualStrings("Not Found", string(member(try session.ask("page.evaluate", .{ .page = "p1", .function = "(path) => fetch(path).then((reply) => reply.statusText)", .arg = "/api/none" }), "value")).?);
+    const refusal = try session.expectKind("InvalidParams", "page.route", .{ .page = "p1", .pattern = "**", .decision = .{ .fulfill = .{ .status = 99 } } });
+    try testing.expect(std.mem.find(u8, string(member(refusal, "detail")).?, "status") != null);
+    try session.finish();
+}
+
+test "the client decides about requests while a page loads, and other pages wait" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("websocket");
+    try testing.expectEqualStrings("p2", string(member(try session.ask("context.newPage", .{ .context = "c1" }), "page")).?);
+    for ([_][]const u8{ "p1", "p2" }) |page| _ = try session.ask("page.route", .{ .page = page, .pattern = "**/api/*", .callback = true, .timeoutMs = 20_000 });
+    _ = try session.ask("page.goto", .{ .page = "p2", .url = try session.url("/") });
+    // Its timer waits for the other page.
+    _ = try session.ask("page.evaluate", .{ .page = "p2", .expression = "void (async () => { while (!localStorage.go) await new Promise((next) => setTimeout(next, 10)); window.got = await (await fetch('/api/two')).text(); })()" });
+
+    const going = try session.send("page.goto", .{ .page = "p1", .url = try session.url("/asking.html") });
+    const first = try session.receiveRequest("p1", "/api/script.js");
+    const later = try session.send("page.title", .{ .page = "p1" });
+    // The second page asks by now, but nobody listens to it before the first is loaded.
+    try testing.io.sleep(.fromMilliseconds(500), .awake);
+    const wrong = try session.send("route.decide", .{ .request = first, .decision = .{ .fulfill = .{ .headers = .{.{ .name = "a b", .value = "" }} } } });
+    try testing.expectEqual(wrong, @as(u32, @intCast(member(try session.receive(), "id").?.integer)));
+    const decided = try session.send("route.decide", .{ .request = first, .decision = .{ .fulfill = .{ .contentType = "text/javascript", .body = "document.title = 'decided'" } } });
+    _ = try session.receiveResult(decided);
+    _ = try session.receiveResult(going);
+
+    // Between the two requests it may have its turn.
+    var message = try session.receive();
+    const second = if (member(message, "id") == null) string(member(member(message, "params"), "request")).? else second: {
+        try testing.expectEqualStrings("decided", string(member(member(message, "result"), "title")).?);
+        break :second try session.receiveRequest("p2", "/api/two");
+    };
+    const has_title = member(message, "id") != null;
+    _ = try session.receiveResult(try session.send("route.decide", .{ .request = second, .decision = .{ .fulfill = .{ .body = "two" } } }));
+    if (!has_title) {
+        message = try session.receive();
+        try testing.expectEqual(later, @as(u32, @intCast(member(message, "id").?.integer)));
+    }
+    _ = try session.ask("page.waitForFunction", .{ .page = "p2", .expression = "window.got === 'two'" });
+    _ = try session.expectKind("UnknownRouteRequest", "route.decide", .{ .request = first, .decision = .{ .abort = "Failed" } });
+
+    // Nobody decides.
+    _ = try session.ask("page.unroute", .{ .page = "p1", .pattern = "**/api/*" });
+    _ = try session.ask("page.route", .{ .page = "p1", .pattern = "**/api/*", .callback = true, .timeoutMs = 200 });
+    const asking = try session.send("page.evaluate", .{ .page = "p1", .expression = "fetch('/api/never').then(() => 'answered', () => 'stopped')" });
+    const never = try session.receiveRequest("p1", "/api/never");
+    const failed = try session.receive();
+    try testing.expectEqualStrings("route.failed", string(member(failed, "method")).?);
+    try testing.expectEqualStrings(never, string(member(member(failed, "params"), "request")).?);
+    try testing.expectEqualStrings("Timeout", string(member(member(failed, "params"), "kind")).?);
+    try testing.expectEqualStrings("stopped", string(member(try session.receiveResult(asking), "value")).?);
+    try testing.expectEqualStrings("decided", string(member(try session.ask("page.title", .{ .page = "p1" }), "title")).?);
+
+    // At the end of the input nobody can decide any more, and it does not wait.
+    _ = try session.send("page.evaluate", .{ .page = "p2", .expression = "fetch('/api/end').then(() => 'answered', () => 'stopped')" });
+    _ = try session.receiveRequest("p2", "/api/end");
+    try session.finish();
+    try testing.expectEqualStrings("InputEnded", string(member(member(try session.receive(), "params"), "kind")).?);
+}
+
+test "what was lost is told once" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("pipe");
+    _ = try session.ask("context.newPage", .{ .context = "c1" });
+    _ = try session.ask("page.route", .{ .page = "p2", .pattern = "**/api/*", .decision = .{ .fulfill = .{ .body = "ok" } } });
+    for ([_][]const u8{ "p1", "p2" }) |page| _ = try session.ask("page.goto", .{ .page = page, .url = try session.url("/") });
+    // More than is kept for a page while another one is served.
+    _ = try session.ask("page.evaluate", .{ .page = "p2", .expression = "setTimeout(() => { for (let i = 0; i < 40; i++) fetch('/api/big', { method: 'POST', body: 'x'.repeat(1 << 20) }).catch(() => {}); localStorage.sent = 1 }, 200); 0" });
+    _ = try session.ask("page.waitForFunction", .{ .page = "p1", .expression = "localStorage.sent && new Promise((done) => setTimeout(() => done(true), 2000))" });
+    const lost = try session.expectKind("EventsLost", "page.title", .{ .page = "p2" });
+    try testing.expect(std.mem.find(u8, string(member(lost, "detail")).?, "dropped") != null);
+    _ = try session.ask("page.title", .{ .page = "p2" });
+    try session.finish();
+}
+
+test "cookies and storage go into another context" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("pipe");
+    const address = try session.url("/");
+    _ = try session.ask("context.addCookies", .{ .context = "c1", .cookies = .{.{ .name = "a", .value = "1", .url = address, .httpOnly = true }} });
+    const missing = try session.expectKind("InvalidCookie", "context.addCookies", .{ .context = "c1", .cookies = .{.{ .name = "b", .value = "1" }} });
+    try testing.expect(std.mem.find(u8, string(member(missing, "detail")).?, "'b'") != null);
+    _ = try session.ask("page.goto", .{ .page = "p1", .url = address });
+    _ = try session.ask("page.evaluate", .{ .page = "p1", .expression = "localStorage.setItem('key', 'kept')" });
+    const state = try session.ask("context.storageState", .{ .context = "c1" });
+    try testing.expectEqual(1, member(state, "cookies").?.array.items.len);
+    try testing.expectEqual(1, member(state, "origins").?.array.items.len);
+
+    // The state goes back as it came.
+    try testing.expectEqualStrings("c2", string(member(try session.ask("browser.newContext", .{ .browser = "b1", .storageState = state }), "context")).?);
+    try testing.expectEqualStrings("p2", string(member(try session.ask("context.newPage", .{ .context = "c2" }), "page")).?);
+    _ = try session.ask("page.goto", .{ .page = "p2", .url = address });
+    try testing.expectEqualStrings("kept", string(member(try session.ask("page.evaluate", .{ .page = "p2", .expression = "localStorage.getItem('key')" }), "value")).?);
+    const cookie = member(try session.ask("context.cookies", .{ .context = "c2" }), "cookies").?.array.items[0];
+    try testing.expectEqualStrings("a", string(member(cookie, "name")).?);
+    try testing.expect(member(cookie, "httpOnly").?.bool);
+
+    // Contexts have nothing to do with each other.
+    _ = try session.ask("context.clearCookies", .{ .context = "c2" });
+    try testing.expectEqual(0, member(try session.ask("context.cookies", .{ .context = "c2" }), "cookies").?.array.items.len);
+    try testing.expectEqual(1, member(try session.ask("context.cookies", .{ .context = "c1" }), "cookies").?.array.items.len);
+
+    // A context that cannot be filled is not left behind.
+    _ = try session.expectKind("InvalidOrigin", "browser.newContext", .{ .browser = "b1", .storageState = .{ .origins = .{.{ .origin = "nowhere", .localStorage = .{.{ .name = "a", .value = "b" }} }} } });
+    _ = try session.expectKind("UnknownHandle", "context.newPage", .{ .context = "c3" });
+    try session.finish();
+}
+
+/// The real program, with real pipes.
+const Program = struct {
+    child: std.process.Child,
+    from: Channel,
+    task: Io.Future(void),
+
+    fn init(self: *Program, environ: *const std.process.Environ.Map) !void {
+        self.child = try std.process.spawn(testing.io, .{ .argv = &.{ build_options.loupe_exe, "--pipe" }, .environ_map = environ, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+        errdefer self.child.kill(testing.io);
+        self.from.init();
+        self.task = try testing.io.concurrent(read, .{self});
+    }
+
+    fn read(self: *Program) void {
+        defer self.from.close();
+        var buffer: [4096]u8 = undefined;
+        var reader = self.child.stdout.?.readerStreaming(testing.io, &buffer);
+        while (true) {
+            const bytes = reader.interface.peekGreedy(1) catch return;
+            self.from.write(bytes) catch return;
+            reader.interface.toss(bytes.len);
+        }
+    }
+
+    /// Whatever happened, the program is gone after this.
+    fn deinit(self: *Program) void {
+        self.closeInput();
+        // It closes its browser, if it can.
+        _ = self.expectEnd() catch {};
+        self.child.kill(testing.io);
+        self.task.await(testing.io);
+        self.from.deinit();
+    }
+
+    fn write(self: *Program, bytes: []const u8) !void {
+        try self.child.stdin.?.writeStreamingAll(testing.io, bytes);
+    }
+
+    fn closeInput(self: *Program) void {
+        if (self.child.stdin) |file| file.close(testing.io);
+        self.child.stdin = null;
+    }
+
+    /// Its output ends with it. Fails when there is more of it.
+    fn expectEnd(self: *Program) !void {
+        const timeout = milliseconds(testing.io, END_MS);
+        try self.from.mutex.lock(testing.io);
+        defer self.from.mutex.unlock(testing.io);
+        while (!self.from.is_closed) try self.from.changed.waitTimeout(testing.io, &self.from.mutex, timeout);
+        try testing.expectEqualStrings("", self.from.bytes.items);
+    }
+};
+
+test "the program serves real pipes, and ends with its input or when it is told to" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ = try testing.environ.createMap(testing.allocator);
+    defer environ.deinit();
+    var profiles = testing.tmpDir(.{ .iterate = true });
+    defer profiles.cleanup();
+    const parent = try profiles.dir.realPathFileAlloc(io, ".", arena);
+    for ([_]bool{ false, true }) |is_told| {
+        var program: Program = undefined;
+        try program.init(&environ);
+        defer program.deinit();
+        const launch = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 2, .method = "browser.launch", .params = .{ .hasNoSandbox = true, .profileParent = parent } }, .{});
+        try program.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, try program.from.takeLine(arena), "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,"));
+        for ([_][]const u8{ launch, "\r\n", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"browser.newContext\",\"params\":{\"browser\":\"b1\"}}\r\n{\"jsonrpc\":\"2.0\",\"id\":4,\"meth", "od\":\"context.newPage\",\"params\":{\"context\":\"c1\"}}\r\n" }) |part| try program.write(part);
+        for ([_][]const u8{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"browser\":\"b1\"}}", "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"context\":\"c1\"}}", "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"page\":\"p1\"}}" }) |reply| {
+            try testing.expectEqualStrings(reply, try program.from.takeLine(arena));
+        }
+        if (is_told) {
+            // The input stays open, and the program must not wait for more of it.
+            try program.write("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}\r\n");
+            try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}", try program.from.takeLine(arena));
+        } else program.closeInput();
+        try program.expectEnd();
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try program.child.wait(io));
+        var entries = profiles.dir.iterate();
+        try testing.expect(try entries.next(io) == null);
+    }
 }
 
 test "a browser that is not started says why" {
@@ -429,12 +745,8 @@ test "a benchmark of one browser under two names" {
     try testing.expectEqual(2, report.browsers.len);
     for (report.browsers) |browser| try testing.expect(browser.product != null);
     try testing.expectEqual(6, report.scenarios.len);
-    var passed: usize = 0;
     for (report.scenarios) |scenario| for (scenario.results) |result| {
         errdefer std.debug.print("{s} {s}: {s}\n", .{ scenario.name, result.browser, result.detail });
-        // TODO after the actions lane: `form` has to pass as well.
-        if (std.mem.eql(u8, scenario.name, "form") and result.verdict == .unsupported) continue;
-        passed += 1;
         try testing.expectEqual(.ok, result.verdict);
         try testing.expectEqual(2, result.timesMs.?.len);
         try testing.expect(result.minMs.? > 0 and result.minMs.? <= result.p50Ms.? and result.p50Ms.? <= result.p95Ms.?);
@@ -442,5 +754,5 @@ test "a benchmark of one browser under two names" {
         if (builtin.os.tag == .linux) try testing.expect(result.peakPssBytes.? > 0 and result.peakPssBytes.? <= result.peakRssBytes.?);
         if (builtin.os.tag == .linux or builtin.os.tag == .macos) try testing.expect(result.cpuMsPerSample.? > 0);
     };
-    try testing.expectEqual(passed / 2, report.comparisons.len);
+    try testing.expectEqual(6, report.comparisons.len);
 }

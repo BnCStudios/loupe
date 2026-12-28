@@ -560,7 +560,7 @@ fn isChosen(names: []const []const u8, name: []const u8) bool {
 }
 
 fn verdictOf(err: anyerror, is_unknown: bool) Verdict {
-    if (is_unknown or err == error.NotImplemented) return .unsupported;
+    if (is_unknown) return .unsupported;
     return if (err == error.WrongValue) .wrong else .failed;
 }
 
@@ -903,7 +903,6 @@ test "a value or a request that is not as expected is wrong" {
 test "a failure becomes a verdict" {
     for ([_]struct { anyerror, bool, Verdict }{
         .{ error.WrongValue, false, .wrong },
-        .{ error.NotImplemented, false, .unsupported },
         .{ error.BrowserRefused, true, .unsupported },
         .{ error.BrowserRefused, false, .failed },
         .{ error.PageCrashed, false, .failed },

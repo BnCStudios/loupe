@@ -49,8 +49,11 @@ pub const Decision = union(enum) {
     @"continue": Overrides,
     abort: AbortReason,
 
-    /// The browser would refuse such an answer without a word, and the request would wait.
-    fn validate(self: Decision) error{ InvalidStatus, InvalidHeader, InvalidMethod, InvalidUrl }!void {
+    /// Refuses a status that is not from 200 to 599, a header or a method that is not a
+    /// token, a header value that is not one line of UTF-8, and an address without a
+    /// host. The browser would refuse such an answer without a word, and the request
+    /// would wait. `Router` asks this of every decision as well.
+    pub fn validate(self: Decision) error{ InvalidStatus, InvalidHeader, InvalidMethod, InvalidUrl }!void {
         switch (self) {
             .fulfill => |own| {
                 if (own.status < 200 or own.status > 599) return error.InvalidStatus;

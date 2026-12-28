@@ -27,6 +27,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     b.getInstallStep().dependOn(&unit_tests.step);
 
+    // Some of them start the program itself.
+    const test_options = b.addOptions();
+    test_options.addOptionPath("loupe_exe", exe.getEmittedBin());
     const browser_step = b.step("test-browser", "Run the tests that need a Chromium (CHROME names it)");
     for ([_][]const u8{ "src/smoke_test.zig", "src/lifecycle_test.zig", "src/actions_test.zig", "src/daemon_test.zig", "examples/quickstart.zig" }) |path| {
         const tests = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
@@ -35,6 +38,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "loupe", .module = loupe }},
         }) });
+        tests.root_module.addOptions("build_options", test_options);
         const run = b.addRunArtifact(tests);
         run.setCwd(b.path("."));
         // The browser is not an input that the build system tracks.

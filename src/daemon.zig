@@ -246,6 +246,11 @@ const PageEntry = struct {
     router: ?*network.Router = null,
     routes: std.ArrayList(*Route) = .empty,
     failures: u32 = 0,
+    /// Lost between two requests, and told to the next one for this page. What the
+    /// page said about it is still its problem then.
+    unheard: ?error{ EventsLost, RouteFailed } = null,
+    /// The client is not asked about its requests any more.
+    is_closing: bool = false,
 };
 
 /// A route that asks the client.
@@ -383,6 +388,7 @@ const Daemon = struct {
     fn closePage(self: *Daemon, entry: *PageEntry) void {
         if (self.page == entry) self.page = null;
         self.pages.remove(entry);
+        entry.is_closing = true;
         if (entry.router) |router| router.deinit();
         for (entry.routes.items) |route| route.destroy();
         entry.routes.deinit(self.gpa);
@@ -431,6 +437,10 @@ const Daemon = struct {
                 // With no time at all some systems never get to look.
                 const has_more = entry.page.pump(1) catch |err| {
                     if (err == error.Canceled) return err;
+                    switch (err) {
+                        error.EventsLost, error.RouteFailed => |e| entry.unheard = e,
+                        else => {},
+                    }
                     entry.failures = switch (err) {
                         error.PageCrashed, error.PageClosed, error.ConnectionClosed => MAX_FAILURES,
                         else => entry.failures + 1,
@@ -564,6 +574,10 @@ const Daemon = struct {
         self.page = entry;
         self.page_timeout_ms = entry.page.timeout_ms;
         if (timeout_ms) |limit| entry.page.timeout_ms = limit;
+        if (entry.unheard) |err| {
+            entry.unheard = null;
+            return err;
+        }
         // The words of an older failure say nothing about this one.
         try entry.page.setProblem("");
         return &entry.page;
@@ -623,6 +637,7 @@ const Daemon = struct {
     fn decide(context: *anyopaque, arena: Allocator, request: *const network.Request) anyerror!network.Decision {
         const route: *Route = @ptrCast(@alignCast(context));
         const self = route.daemon;
+        if (route.page.is_closing) return .{ .abort = .Aborted };
         self.last_route_request += 1;
         const id = try std.fmt.allocPrint(arena, "r{d}", .{self.last_route_request});
         const page = try Table(PageEntry, "p").name(arena, route.page);
@@ -698,24 +713,28 @@ const Daemon = struct {
     }
 
     fn toDecision(self: *Daemon, arena: Allocator, params: DecisionParams) !network.Decision {
-        switch (params) {
-            .fulfill => |own| {
-                if (own.status < 100 or own.status > 599) return self.invalid("fulfill.status: has to be from 100 to 599");
-                return .{ .fulfill = .{
-                    .status = own.status,
-                    .headers = own.headers,
-                    .content_type = own.contentType,
-                    .body = try self.toBytes(arena, own.body, own.bodyBase64) orelse "",
-                } };
-            },
-            .@"continue" => |own| return .{ .@"continue" = .{
+        const decision: network.Decision = switch (params) {
+            .fulfill => |own| .{ .fulfill = .{
+                .status = own.status,
+                .headers = own.headers,
+                .content_type = own.contentType,
+                .body = try self.toBytes(arena, own.body, own.bodyBase64) orelse "",
+            } },
+            .@"continue" => |own| .{ .@"continue" = .{
                 .url = own.url,
                 .method = own.method,
                 .headers = own.headers,
                 .post_data = try self.toBytes(arena, own.postData, own.postDataBase64),
             } },
-            .abort => |reason| return .{ .abort = reason },
-        }
+            .abort => |reason| .{ .abort = reason },
+        };
+        decision.validate() catch |err| return self.invalid(switch (err) {
+            error.InvalidStatus => "decision.fulfill.status: has to be from 200 to 599",
+            error.InvalidHeader => "decision: a header has a name or a value that cannot be",
+            error.InvalidMethod => "decision.continue.method: is not a method",
+            error.InvalidUrl => "decision.continue.url: has to be a whole address",
+        });
+        return decision;
     }
 
     fn toBytes(self: *Daemon, arena: Allocator, text: ?[]const u8, encoded: ?[]const u8) !?[]const u8 {
@@ -842,7 +861,7 @@ const methods = struct {
             .timeout_ms = p.timeoutMs,
             .log = &log.writer,
         }) catch |err| {
-            d.detail = log.written();
+            d.detail = if (err == error.BrowserNotFound) p.executable orelse "" else log.written();
             return err;
         } };
         d.browsers.add(entry);
@@ -999,6 +1018,8 @@ const methods = struct {
     }
 
     pub fn @"page.close"(d: *Daemon, _: Allocator, p: OnPage) !void {
+        // Whatever was lost does not matter any more.
+        if (d.pages.find(p.page)) |entry| entry.unheard = null else |_| {}
         _ = try d.use(p.page, p.timeoutMs);
         d.closePage(d.page.?);
     }
@@ -1037,13 +1058,13 @@ const methods = struct {
         return .{ .removed = removed };
     }
 
-    pub fn @"page.requests"(d: *Daemon, arena: Allocator, p: struct { page: []const u8 }) !struct { requests: []const RequestEntry } {
+    pub fn @"page.requests"(d: *Daemon, arena: Allocator, p: struct { page: []const u8 }) !struct { requests: []const RequestEntry, dropped: usize } {
         _ = try d.use(p.page, null);
         const router = try d.routerOf(d.page.?);
         const list = try router.requests(arena);
         const out = try arena.alloc(RequestEntry, list.len);
         for (out, list) |*own, entry| own.* = .{ .url = entry.url, .method = entry.method, .resourceType = entry.resource_type, .outcome = entry.outcome };
-        return .{ .requests = out };
+        return .{ .requests = out, .dropped = router.dropped };
     }
 
     pub fn @"locator.count"(d: *Daemon, _: Allocator, p: OnLocator) !struct { count: usize } {
@@ -1165,17 +1186,26 @@ const error_kinds = [_][]const u8{
     "ConnectionClosed",
     "ElementNotClickable",
     "ElementNotFound",
+    "ElementNotReady",
     "EndpointRefused",
     "EventsLost",
     "ExpectationFailed",
+    "InvalidCookie",
     "InvalidEndpoint",
-    "NotImplemented",
+    "InvalidKey",
+    "InvalidOrigin",
+    "InvalidSelector",
+    "InvalidValue",
+    "OptionNotFound",
     "OutOfMemory",
     "PageClosed",
     "PageCrashed",
     "PageUnreachable",
+    "PatternTooLong",
     "PipeUnsupported",
+    "RouteFailed",
     "ScriptFailed",
+    "StateNotReached",
     "Timeout",
     "TlsUnsupported",
     "TooManyHandles",
@@ -1184,6 +1214,7 @@ const error_kinds = [_][]const u8{
     "UnknownRouteRequest",
     "UnsupportedProtocol",
     "ValueTooDeep",
+    "WrongElement",
 };
 
 fn kindOf(err: anyerror) []const u8 {
@@ -1291,7 +1322,7 @@ test "every wrong message is answered with its own error, in order" {
         .{ "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"browser.newContext\",\"params\":{\"browser\":\"\"}}", .{ .id = "9", .code = -32000, .kind = "UnknownHandle" } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}", .{ .id = "10", .code = -32000, .kind = "AlreadyInitialized" } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"abort\":\"Failed\"}}}", .{ .id = "11", .code = -32000, .kind = "UnknownRouteRequest" } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"browser.launch\",\"params\":{\"executable\":\"/no/such/browser\"}}", .{ .id = "12", .code = -32000, .kind = "Other" } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"browser.launch\",\"params\":{\"executable\":\"/no/such/browser\"}}", .{ .id = "12", .code = -32000, .kind = "BrowserNotFound" } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"browser.launch\",\"params\":{\"timeoutMs\":0}}", .{ .id = "13", .code = -32602, .kind = "InvalidParams" } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"shutdown\"}" ++ &long, .{ .id = "null", .code = -32600, .kind = "LineTooLong" } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":123456789012345678,\"method\":\"page.fly\"}\r", .{ .id = "123456789012345678", .code = -32601, .kind = "MethodNotFound" } },
@@ -1395,6 +1426,9 @@ test "a route waits for its decision and keeps the order of everything else" {
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"page.first\"}");
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"route.decide\",\"params\":{\"request\":\"r9\",\"decision\":{\"abort\":\"Failed\"}}}");
     try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"fulfil\":{}}}}");
+    // The browser would refuse these, and nobody would know.
+    try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"fulfill\":{\"headers\":[{\"name\":\"a b\",\"value\":\"\"}]}}}}");
+    try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"route.decide\",\"params\":{\"request\":\"r1\",\"decision\":{\"continue\":{\"url\":\"/there\"}}}}");
     try waiting.say("not JSON with route.decide");
     const deep: [10_000]u8 = @splat('[');
     try waiting.say("{\"method\":\"route.decide\",\"params\":" ++ &deep);
@@ -1408,17 +1442,19 @@ test "a route waits for its decision and keeps the order of everything else" {
     try waiting.daemon.run();
 
     const lines = try splitLines(arena, waiting.out.written(), 0);
-    try testing.expectEqual(8, lines.len);
+    try testing.expectEqual(10, lines.len);
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","method":"route.request","params":{"page":"p4","request":"r1","pattern":"**/api","url":"http://a/api","method":"POST","resourceType":"Fetch","headers":[{"name":"A","value":"b"}],"postData":null,"postDataBase64":"/w=="}}
     , lines[0]);
     try expectError(arena, lines[1], .{ .id = "2", .code = -32000, .kind = "UnknownRouteRequest" });
     try expectError(arena, lines[2], .{ .id = "3", .code = -32602, .kind = "InvalidParams" });
-    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}", lines[3]);
-    try expectError(arena, lines[4], .{ .id = "1", .code = -32601, .kind = "MethodNotFound" });
-    try expectError(arena, lines[5], .{ .id = "null", .code = -32700, .kind = "ParseError" });
-    try expectError(arena, lines[6], .{ .id = "null", .code = -32700, .kind = "ParseError" });
-    try expectError(arena, lines[7], .{ .id = "5", .code = -32601, .kind = "MethodNotFound" });
+    try expectError(arena, lines[3], .{ .id = "31", .code = -32602, .kind = "InvalidParams" });
+    try expectError(arena, lines[4], .{ .id = "32", .code = -32602, .kind = "InvalidParams" });
+    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}", lines[5]);
+    try expectError(arena, lines[6], .{ .id = "1", .code = -32601, .kind = "MethodNotFound" });
+    try expectError(arena, lines[7], .{ .id = "null", .code = -32700, .kind = "ParseError" });
+    try expectError(arena, lines[8], .{ .id = "null", .code = -32700, .kind = "ParseError" });
+    try expectError(arena, lines[9], .{ .id = "5", .code = -32601, .kind = "MethodNotFound" });
 }
 
 test "a route without a decision is aborted and reported" {
@@ -1447,6 +1483,17 @@ test "a route without a decision is aborted and reported" {
         try waiting.daemon.run();
         try testing.expectEqual(case[0] + 2, (try splitLines(arena, waiting.out.written(), 0)).len);
     }
+}
+
+test "nobody is asked about a page that is being closed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var waiting: Waiting = undefined;
+    waiting.init(.{}, 10_000);
+    defer waiting.deinit();
+    waiting.entry.is_closing = true;
+    try testing.expectEqual(.Aborted, (try waiting.decide(arena_state.allocator())).abort);
+    try testing.expectEqualStrings("", waiting.out.written());
 }
 
 test "a full inbox makes the reader wait, and a signal ends it at once" {
