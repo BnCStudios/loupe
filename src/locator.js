@@ -504,8 +504,7 @@
     const onEvent = (event) => {
       if (!event.isTrusted) return;
       if (request.is_mouse && Math.hypot(event.clientX - at.x, event.clientY - at.y) > 1.5) return;
-      if (guard.state === "armed") {
-        if (!FIRST_EVENTS.includes(event.type)) return;
+      if (guard.state === "armed" && FIRST_EVENTS.includes(event.type)) {
         const isGood = isRight(event);
         if (isGood && !isDeciding(event)) return;
         guard.state = isGood ? "hit" : "missed";
@@ -514,7 +513,9 @@
         changes?.takeRecords();
         guard.has_change = false;
       } else if (guard.state === "hit" && event.type === "input") guard.has_input = true;
-      if (guard.state !== "missed") return;
+      // A later document can get the end of a press alone: an earlier one had the start, or
+      // Chrome dropped it because nothing was painted yet. It says nothing about the press.
+      if (guard.state !== "missed" && !guard.is_next) return;
       event.stopImmediatePropagation();
       // Without this one there would be no `mousedown`, whose default is to move the focus.
       if (event.type !== "pointerdown") event.preventDefault();

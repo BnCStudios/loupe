@@ -367,7 +367,10 @@ describe("with a browser", { concurrency: 3 }, () => {
 
     check("a handler that asks the page is told at once, and one that throws is not silent", async (page) => {
       const start = performance.now();
+      let asked = 0;
       await page.route("**/next", async (route) => {
+        // Chrome loads the page of a failed navigation again by itself, after a second.
+        if (++asked > 1) return route.abort();
         assert.equal(page.url(), `${base}/`);
         await route.fulfill({ body: await page.title() });
       });

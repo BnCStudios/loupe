@@ -18,7 +18,7 @@ const files = [_]loupe.MemoryFile{
     .{ .path = "index.html", .body = "<!doctype html><title>stage</title><style>body { margin: 0 }</style><body><script>window.log = [];" ++
         "addEventListener('click', (event) => log.push(event.composedPath()[0].id + (event.isTrusted ? '' : '?')))</script>" },
     .{ .path = "second.html", .body = "<!doctype html><title>second</title><style>body { margin: 0 } button { width: 200px; height: 100px }</style><button id=other>go</button>" ++
-        "<script>for (const name of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'input']) addEventListener(name, (event) => { sessionStorage[name] = event.target.id }, true)</script>" },
+        "<script>for (const name of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input']) addEventListener(name, (event) => { sessionStorage[name] = event.target.id }, true)</script>" },
     .{ .path = "api.json", .body = "{\"from\":\"server\"}" },
     .{ .path = "app.js", .body = "window.app = 'server';" },
     .{ .path = "uses.html", .body = "<!doctype html><title>uses</title><script src=app.js></script>" },
@@ -295,8 +295,9 @@ test "a press never lands on something else" {
     try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
     try stand.expectProblem("covered by <iframe id=\"trap\">");
 
-    // Another document has the same place, and a button there.
-    var slow: SlowReader = .{ .server = stand.server };
+    // Another document has the same place, and a button there. It gets a release alone, and
+    // then the press.
+    var slow: SlowReader = .{ .server = stand.server, .has_release = true };
     try stand.show(buttons, between ++ "between(() => { location.href = '/second.html'; console.log('moved'); const until = performance.now() + 50; while (performance.now() < until); })");
     try page.addObserver(.{ .context = &slow, .onEvent = SlowReader.onEvent });
     defer page.removeObserver(&slow);
@@ -316,12 +317,29 @@ test "a press never lands on something else" {
     try stand.expectJson("log", "[\"far?\",\"go\"]");
 }
 
-/// Does not go on after the mouse moved until the page has had time to leave.
+test "the end of a press does not land on the next page" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    var slow: SlowReader = .{ .server = stand.server };
+    try stand.show("<button id=go>go</button>", "$('go').onkeydown = () => { location.href = '/second.html'; console.log('down'); const until = performance.now() + 50; while (performance.now() < until); }");
+    try page.addObserver(.{ .context = &slow, .onEvent = SlowReader.onEvent });
+    defer page.removeObserver(&slow);
+    // The press was done, whatever happened to its end.
+    try page.locator("#go").press("Enter", long);
+    try testing.expectEqual(1, slow.count);
+    try stand.expectJson("[location.pathname, sessionStorage.length]", "[\"/second.html\",0]");
+}
+
+/// Does not go on after the page wrote to its console until it has had time to leave.
 const SlowReader = struct {
     server: *loupe.Server,
     count: usize = 0,
+    has_release: bool = false,
 
-    fn onEvent(context: *anyopaque, _: *loupe.Page, method: []const u8, _: ?std.json.Value) anyerror!void {
+    fn onEvent(context: *anyopaque, page: *loupe.Page, method: []const u8, _: ?std.json.Value) anyerror!void {
         const self: *SlowReader = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, method, "Runtime.consoleAPICalled")) return;
         self.count += 1;
@@ -330,6 +348,7 @@ const SlowReader = struct {
             try testing.io.sleep(.fromMilliseconds(25), .awake);
         }
         try testing.io.sleep(.fromMilliseconds(500), .awake);
+        if (self.has_release) try page.post("Input.dispatchMouseEvent", .{ .type = "mouseReleased", .x = 100, .y = 50, .button = "left", .clickCount = 1 });
     }
 };
 
