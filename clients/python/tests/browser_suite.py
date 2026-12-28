@@ -388,7 +388,13 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(caught, [("RouteUndecided", True, self.base + "/")])
         self.assertEqual(await page.title(), "Mine")
 
+        asked = []
+
         def broken(route):
+            asked.append(route)
+            # Chrome loads the page of a failed navigation again by itself, after a second.
+            if len(asked) > 1:
+                return route.abort()
             raise KeyError("my mistake")
 
         await page.route("**/other", broken)
