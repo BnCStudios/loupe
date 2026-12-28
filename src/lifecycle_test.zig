@@ -170,9 +170,10 @@ test "an observer answers requests in the middle of other calls" {
         // The request waits while another page is used, and goes on after that.
         var other = try stand.browser.openPage();
         defer other.deinit();
-        try expectJson(&page, "void fetch('app.js').then(() => window.has_fetched = true)", "null");
+        try expectJson(&page, "setTimeout(() => fetch('app.js').then(() => window.has_fetched = true), 50) > 0", "true");
         const before = gate.passed;
         try goTo(&other, stand.url);
+        try other.waitForFunction("new Promise((done) => setTimeout(() => done(true), 200))", 10_000);
         try testing.expectEqual(before, gate.passed);
         try page.waitForFunction("window.has_fetched", 10_000);
         try testing.expect(gate.passed > before);
