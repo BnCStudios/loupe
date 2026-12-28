@@ -393,9 +393,11 @@ pub const Host = struct {
     }
 };
 
-/// Milliseconds up to `deadline`, or 0.
+/// Milliseconds up to `deadline`, or 0 when it is over, and only then. Otherwise who asks again
+/// and again would do so without a pause in the last millisecond.
 fn leftOf(io: Io, deadline: Io.Timeout) u32 {
-    return @intCast(std.math.clamp(deadline.toDurationFromNow(io).?.raw.toMilliseconds(), 0, MAX_WAIT_MS));
+    const nanoseconds = @max(deadline.toDurationFromNow(io).?.raw.nanoseconds, 0);
+    return @intCast(@min(@divFloor(nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms), MAX_WAIT_MS));
 }
 
 const Where = struct { url: []const u8 };
@@ -972,3 +974,11 @@ pub const StorageTools = struct {
         loupe.storage.clearCookies(&tab.page) catch |err| return failed(call, tab, err);
     }
 };
+
+test "a wait has time left until it is over" {
+    const io = std.testing.io;
+    const deadline = milliseconds(io, 3);
+    while (leftOf(io, deadline) > 0) {}
+    try std.testing.expect(isOver(io, deadline));
+    try std.testing.expectEqual(MAX_WAIT_MS, leftOf(io, milliseconds(io, MAX_WAIT_MS + 1000)));
+}
