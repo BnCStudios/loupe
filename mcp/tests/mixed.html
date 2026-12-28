@@ -1,0 +1,27 @@
+<!doctype html>
+<title>mixed</title>
+<style>.mark::before { content: "* " }</style>
+<h1>Settings</h1>
+<nav><a href="/second.html">Home</a> <a href="#there"><b>Bold</b> link</a></nav>
+<form>
+  <label>Mail <input type="email" id="mail" value="ada@example.com" required></label>
+  <label>Password <input type="password" value="hunter2"></label>
+  <label>New password <input type="text" autocomplete="new-password" value="hunter2"></label>
+  <label><input type="checkbox" checked> Agree</label>
+  <label><input type="radio" name="r"> One</label>
+  <label>Size <select><option>S<option selected>M</select></label>
+  <label>Loud <input type="range" min="0" max="10" value="3"></label>
+  <label>Notes <textarea>first
+second</textarea></label>
+  <div contenteditable role="textbox" aria-label="Rich">some <i>rich</i> text</div>
+  <button type="button" aria-pressed="false" id="">Bold</button>
+  <button type="button" aria-expanded="false" data-testid="menu">Menu</button>
+  <button disabled>Off</button>
+</form>
+<ul><li class="mark">one</li><li>two <img alt="picture" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></li></ul>
+<table><tr><th>Name</th><th>Age</th></tr><tr><td>Ada</td><td>36</td></tr></table>
+<div tabindex="0" onclick="0">plain but focusable</div>
+<div style="display: none"><button>Hidden</button></div>
+<div id="shadow"></div>
+<iframe title="inner" srcdoc="<button>Inside</button>"></iframe>
+<script>document.getElementById("shadow").attachShadow({ mode: "open" }).innerHTML = "<button>In the shadow</button><slot></slot>";</script>

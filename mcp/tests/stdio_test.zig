@@ -1,0 +1,288 @@
+//! Starts the program and talks to it as a client does, with a real Chromium.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const loupe = @import("loupe");
+const loupe_mcp = @import("loupe_mcp");
+const turret = @import("turret");
+const Allocator = std.mem.Allocator;
+const Data = turret.data.Data;
+const Io = std.Io;
+const testing = std.testing;
+const io = testing.io;
+
+const files = [_]loupe.MemoryFile{
+    .{ .path = "login.html", .body = login_page },
+    .{ .path = "asking.html", .body = "<!doctype html><title>asking</title><script>setTimeout(() => { alert('Go on?'); fetch('/asked'); }, 300)</script>" },
+    .{ .path = "late.html", .body = "<!doctype html><title>late</title><p id=out></p><script>setTimeout(() => { out.textContent = 'ready' }, 7000)</script>" },
+    .{ .path = "slow.html", .body = "<!doctype html><title>slow</title><script>const end = Date.now() + 7000; while (Date.now() < end);</script><h1>There</h1>" },
+};
+
+const login_page =
+    \\<!doctype html><title>login</title>
+    \\<form id=form><label>Email <input id=email></label><label>Password <input type=password id=password></label><button>Sign in</button></form>
+    \\<button id=save>Save</button> <button id=other>Save</button> <p id=out></p>
+    \\<script>
+    \\window.pressed = [];
+    \\save.onclick = other.onclick = (event) => pressed.push(event.target.id);
+    \\form.onsubmit = (event) => { event.preventDefault(); document.cookie = "who=" + email.value; localStorage.who = email.value; form.outerHTML = "<h1>Welcome " + email.value + "</h1>"; };
+    \\</script>
+;
+
+const Client = struct {
+    arena_state: std.heap.ArenaAllocator,
+    environ: std.process.Environ.Map,
+    server: *loupe.Server,
+    site: []const u8,
+    /// The profile of the browser is made in here, and should be gone in the end.
+    profiles: testing.TmpDir,
+    child: std.process.Child,
+    reader: Io.File.Reader,
+    last_id: i64 = 0,
+
+    fn init(self: *Client) !void {
+        self.arena_state = .init(testing.allocator);
+        errdefer self.arena_state.deinit();
+        self.environ = try testing.environ.createMap(testing.allocator);
+        errdefer self.environ.deinit();
+        self.server = try loupe.serveFiles(testing.allocator, io, &files, &.{});
+        errdefer self.server.deinit();
+        self.site = try self.server.url(self.arena(), "");
+        self.profiles = testing.tmpDir(.{ .iterate = true });
+        errdefer self.profiles.cleanup();
+        const parent = try self.profiles.dir.realPathFileAlloc(io, ".", self.arena());
+        self.child = try std.process.spawn(io, .{
+            // The only pages are the ones above.
+            .argv = &.{ @import("options").exe, "--no-sandbox", "--profile-dir", parent },
+            .environ_map = &self.environ,
+            .stdin = .pipe,
+            .stdout = .pipe,
+        });
+        self.reader = self.child.stdout.?.readerStreaming(io, try self.arena().alloc(u8, 32 << 20));
+        self.last_id = 0;
+    }
+
+    /// Whether the browser has gone with the program is seen from its profile.
+    fn deinit(self: *Client) void {
+        self.child.kill(io);
+        self.profiles.cleanup();
+        self.server.deinit();
+        self.environ.deinit();
+        self.arena_state.deinit();
+    }
+
+    fn arena(self: *Client) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn endInput(self: *Client) void {
+        self.child.stdin.?.close(io);
+        self.child.stdin = null;
+    }
+
+    /// Waits for the end of the program, which leaves nothing behind.
+    fn expectEnd(self: *Client) !void {
+        const term = try self.child.wait(io);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+        var entries = self.profiles.dir.iterate();
+        if (try entries.next(io)) |entry| {
+            std.debug.print("a browser is left behind, with the profile {s}\n", .{entry.name});
+            return error.SomethingStaysBehind;
+        }
+    }
+
+    fn send(self: *Client, line: []const u8) !void {
+        try self.child.stdin.?.writeStreamingAll(io, line);
+        try self.child.stdin.?.writeStreamingAll(io, "\n");
+    }
+
+    fn request(self: *Client, method: []const u8, params: anytype) !void {
+        self.last_id += 1;
+        try self.send(try std.json.Stringify.valueAlloc(self.arena(), .{ .jsonrpc = "2.0", .id = self.last_id, .method = method, .params = params }, .{}));
+    }
+
+    fn receive(self: *Client) !Data {
+        const line = try self.arena().dupe(u8, (try self.reader.interface.takeDelimiter('\n')).?);
+        const answer = try turret.data.parseJson(self.arena(), line);
+        try testing.expectEqual(self.last_id, answer.get("id").?.int);
+        return answer.get("result") orelse {
+            std.debug.print("{s}\n", .{line});
+            return error.RequestFailed;
+        };
+    }
+
+    fn call(self: *Client, tool: []const u8, arguments: anytype) !Data {
+        try self.request("tools/call", .{ .name = tool, .arguments = arguments });
+        return self.receive();
+    }
+
+    /// Runs a script with `site` in it, and returns its result.
+    fn exec(self: *Client, script: []const u8) !Data {
+        const result = try self.call("exec", .{ .script = try self.source(script) });
+        errdefer std.debug.print("{s}\n{s}\n", .{ script, firstText(result) });
+        try testing.expect(result.get("isError") == null);
+        return turret.data.parseJson(self.arena(), firstText(result));
+    }
+
+    fn source(self: *Client, script: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(), "let site = \"{s}\"\n{s}", .{ self.site, script });
+    }
+
+    fn expect(self: *Client, script: []const u8, json: []const u8) !void {
+        errdefer std.debug.print("{s}\n", .{script});
+        var out: Io.Writer.Allocating = .init(self.arena());
+        try turret.data.writeJson(try self.exec(script), &out.writer);
+        try testing.expectEqualStrings(json, out.written());
+    }
+};
+
+fn firstText(result: Data) []const u8 {
+    return result.get("content").?.list[0].get("text").?.string;
+}
+
+test "a session over stdio, from the first look to the end of the input" {
+    var client: Client = undefined;
+    try client.init();
+    defer client.deinit();
+    const arena = client.arena();
+
+    try client.request("initialize", .{ .protocolVersion = "2025-06-18", .capabilities = struct {}{}, .clientInfo = .{ .name = "test", .version = "1" } });
+    const hello = try client.receive();
+    try testing.expectEqualStrings("loupe-mcp", hello.get("serverInfo").?.get("name").?.string);
+    try testing.expect(std.mem.find(u8, hello.get("instructions").?.string, "StaleRef") != null);
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    try client.request("tools/list", struct {}{});
+    const tools = (try client.receive()).get("tools").?.list;
+    try testing.expectEqual(3, tools.len);
+    for (tools, [_][]const u8{ "discover", "exec", "resume" }) |tool, name| try testing.expectEqualStrings(name, tool.get("name").?.string);
+    const names = firstText(try client.call("discover", .{ .query = "" }));
+    try testing.expect(std.mem.startsWith(u8, names, "session: open, list, close\npage: "));
+    const found = firstText(try client.call("discover", .{ .query = "click a button" }));
+    try testing.expect(std.mem.startsWith(u8, found, "page.act("));
+
+    // Look, act on what was seen, and ask for what changed.
+    const seen = try client.exec(
+        \\let p = session.open().page
+        \\page.goto({ page: p, url: site + "/login.html" })
+        \\let s = page.snapshot({ page: p })
+        \\let ref = (role, name) => s.nodes.find(n => n.role == role && n.name == name).ref
+        \\page.act({ page: p, revision: s.revision, actions: [
+        \\  { action: "fill", ref: ref("textbox", "Email"), value: "ada" },
+        \\  { action: "fill", ref: ref("textbox", "Password"), value: "hunter2" },
+        \\  { action: "click", ref: ref("button", "Sign in") }
+        \\] })
+        \\page.wait({ page: p, role: "heading", name: "Welcome ada" })
+        \\let c = page.changes({ page: p, base: s.revision })
+        \\return { p, base: s.revision, revision: c.revision, full: c.full, new: c.upsert.filter(n => n.role == "heading").map(n => n.name), gone: c.removed.contains(ref("textbox", "Email")), save: ref("button", "Save") }
+    );
+    try testing.expect(!seen.get("full").?.bool);
+    try testing.expectEqualStrings("Welcome ada", seen.get("new").?.list[0].string);
+    try testing.expect(seen.get("gone").?.bool);
+    client.site = try std.fmt.allocPrint(arena, "{s}\"\nlet p = \"{s}\"\nlet base = {d}\nlet save = \"{s}", .{ client.site, seen.get("p").?.string, seen.get("base").?.int, seen.get("save").?.string });
+
+    // Refs hold from one call to the next, until their node is another one.
+    try client.expect(
+        \\fn js(expression) { return page.eval({ page: p, expression }) }
+        \\fn press(ref, revision) { try { page.act({ page: p, revision, actions: [{ action: "click", ref }] }); return "ok" } catch e { return e.code } }
+        \\let out = [press(save, base)]
+        \\js("save.textContent = 'Delete'")
+        \\push(out, press(save, base))
+        \\js("save.textContent = 'Save'")
+        \\push(out, press(save, base))
+        \\js("save.outerHTML = save.outerHTML; 0")
+        \\push(out, press(save, base))
+        \\push(out, js("pressed"))
+        \\page.goto({ page: p, url: site + "/login.html" })
+        \\push(out, press(save, base))
+        \\push(out, js("pressed"))
+        \\return out
+    , "[\"ok\",\"StaleRef\",\"ok\",\"StaleRef\",[\"save\",\"save\"],\"StaleRef\",[]]");
+    const failed = try client.call("exec", .{ .script = try client.source("page.act({ page: p, actions: [{ action: \"fill\", css: \"#email\", value: \"x\" }, { action: \"click\", css: \"#none\" }, { action: \"click\", css: \"#save\" }], timeout_ms: 200 })") });
+    try testing.expect(failed.get("isError").?.bool);
+    try testing.expect(std.mem.startsWith(u8, firstText(failed), "ElementNotFound"));
+    try testing.expect(std.mem.find(u8, firstText(failed), "actions[1] (click) failed") != null);
+    try testing.expect(std.mem.find(u8, firstText(failed), "Done before it: 1. Not tried after it: 1") != null);
+    try client.expect("page.eval({ page: p, expression: \"[email.value, pressed.length]\" })", "[\"x\",0]");
+    try client.expect("let s = storage.read({ page: p })\nreturn [s.cookies.map(c => c.value), s.origins.map(o => o.localStorage)]", "[[\"ada\"],[[{\"name\":\"who\",\"value\":\"ada\"}]]]");
+
+    const pictured = try client.call("exec", .{ .script = try client.source("page.screenshot({ page: p })") });
+    const content = pictured.get("content").?.list;
+    try testing.expectEqual(2, content.len);
+    try testing.expectStringStartsWith(firstText(pictured), "{\"image\":\"blob:");
+    try testing.expect(firstText(pictured).len < 100);
+    try testing.expectEqualStrings("image", content[1].get("type").?.string);
+    try testing.expectEqualStrings("image/png", content[1].get("mimeType").?.string);
+    const encoded = content[1].get("data").?.string;
+    const png = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+    try std.base64.standard.Decoder.decode(png, encoded);
+    try testing.expectStringStartsWith(png, "\x89PNG\r\n\x1a\n");
+    try testing.expectEqual(1280, std.mem.readInt(u32, png[16..20], .big));
+    try testing.expectEqual(720, std.mem.readInt(u32, png[20..24], .big));
+    try testing.expectEqualStrings("IEND", png[png.len - 8 ..][0..4]);
+
+    client.endInput();
+    try client.expectEnd();
+}
+
+test "a script waits across calls, and pages are looked after in between" {
+    var client: Client = undefined;
+    try client.init();
+    defer client.deinit();
+    for ([_][2][]const u8{
+        .{ "page.goto({ page: session.open().page, url: site + \"/slow.html\" }).url == site + \"/slow.html\"", "true" },
+        .{ "let p = session.open().page\npage.goto({ page: p, url: site + \"/late.html\" })\npage.wait({ page: p, text: \"ready\" })\npage.snapshot({ page: p }).nodes.any(n => n.name == \"ready\")", "true" },
+    }) |case| {
+        const event = try client.exec(case[0]);
+        const snapshot = event.get("snapshot").?.string;
+        const key = event.get("wait_key").?.string;
+        const refused = try client.call("resume", .{ .snapshot = snapshot, .wait_key = "w1" });
+        try testing.expect(refused.get("isError").?.bool);
+        const resumed = try client.call("resume", .{ .snapshot = snapshot, .wait_key = key });
+        try testing.expectEqualStrings(case[1], firstText(resumed));
+        // It is used up.
+        const again = try client.call("resume", .{ .snapshot = snapshot, .wait_key = key });
+        try testing.expect(again.get("isError").?.bool);
+    }
+    _ = try client.exec("page.goto({ page: session.open().page, url: site + \"/asking.html\" })");
+    var tries: usize = 0;
+    while (client.server.requestCount("/asked") == 0) : (tries += 1) {
+        try testing.expect(tries < 200);
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    client.endInput();
+    try client.expectEnd();
+}
+
+test "the end of the input and a signal end a script that goes on for long" {
+    for ([_]bool{ false, true }) |is_signal| {
+        if (is_signal and builtin.os.tag == .windows) continue;
+        var client: Client = undefined;
+        try client.init();
+        defer client.deinit();
+        _ = try client.exec("session.open()");
+        try client.request("tools/call", .{ .name = "exec", .arguments = .{ .script =
+            \\let p = session.open().page
+            \\while true { try { page.wait({ page: p, expression: "false", timeout_ms: 3000 }) } catch e { } }
+        } });
+        try io.sleep(.fromMilliseconds(1000), .awake);
+        const start: Io.Clock.Timestamp = .now(io, .awake);
+        if (builtin.os.tag != .windows and is_signal) try testing.expectEqual(0, std.posix.system.kill(client.child.id.?, .TERM)) else client.endInput();
+        try client.expectEnd();
+        // The input gives a script ten seconds, and a signal gives it none.
+        try testing.expect(start.untilNow(io).raw.toMilliseconds() < @as(i64, if (is_signal) 9_000 else 25_000));
+    }
+}
+
+test "the example that models see does what it says" {
+    var client: Client = undefined;
+    try client.init();
+    defer client.deinit();
+    const page = "data:text/html,<label>Email <input id=email></label><button onclick=\\\"document.body.innerHTML='<h1>Welcome</h1>'\\\">Sign in</button>";
+    const script = try std.mem.replaceOwned(u8, client.arena(), loupe_mcp.example, "https://example.com/login", page);
+    try testing.expect(script.len != loupe_mcp.example.len);
+    const got = try client.exec(script);
+    try testing.expect(!got.get("full").?.bool);
+    try testing.expectEqualStrings("Welcome", got.get("new").?.list[0].get("name").?.string);
+    client.endInput();
+    try client.expectEnd();
+}

@@ -112,6 +112,12 @@ try loupe.expect.expectUrl(&page, "**/home", .{});
 When several elements match, that is `error.AmbiguousLocator`, unless `first()`, `last()` or `nth(index)` picks one.
 `problem()` names the locator and says what was in the way. The assertions try again until they hold or the time is up.
 
+`page.locatorForNode(backendNodeId)` acts on exactly one node of the DOM, and fails with `error.StaleNode` once it has
+gone.
+
+After a failure, `loupe.failure.screenshot` gives a PNG with a frame around the elements that were meant and the reason as
+a label; the clients do it with `failureScreenshots: true` or `failure_screenshots=True`.
+
 ## Network and storage
 
 ```zig
@@ -153,6 +159,12 @@ with sync_playwright() as p:
     page.goto("https://example.com/")
     expect(page.get_by_role("heading")).to_have_text("Example Domain")
 ```
+
+## Agents
+
+[`mcp`](mcp/README.md) has `loupe-mcp`, an MCP server that gives agents a browser. They look at a page, act on elements by
+refs that never come to mean another element, and then ask only for what changed. It is a package of its own, so that
+loupe itself stays without dependencies.
 
 ## Server
 

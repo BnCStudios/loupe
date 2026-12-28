@@ -1,0 +1,121 @@
+# loupe-mcp
+
+A headless Chromium for agents, over the [Model Context Protocol](https://modelcontextprotocol.io) on stdin and stdout. It
+puts [loupe](../README.md) behind the script engine [turret](https://github.com/William-BnCRocks/turret), so that a client
+sees three tools only: `discover` finds capabilities, `exec` runs a script that calls them, and `resume` goes on with a
+script that had to wait.
+
+```js
+let p = session.open().page
+page.goto({ page: p, url: "https://example.com/login" })
+let s = page.snapshot({ page: p })
+let ref = (role, name) => s.nodes.find(n => n.role == role && n.name == name).ref
+page.act({ page: p, revision: s.revision, actions: [
+  { action: "fill", ref: ref("textbox", "Email"), value: "ada@example.com" },
+  { action: "click", ref: ref("button", "Sign in") }
+] })
+page.wait({ page: p, role: "heading", name: "Welcome" })
+return page.changes({ page: p, base: s.revision })
+```
+
+## Start
+
+Needs Zig 0.17.1 and a Chromium or Chrome.
+
+    cd mcp
+    zig build -Doptimize=ReleaseSafe      # zig-out/bin/loupe-mcp
+
+```json
+{ "mcpServers": { "loupe": { "command": "/path/to/loupe-mcp" } } }
+```
+
+How the browser is started is for the command line, and not for scripts:
+
+| Option | |
+|---|---|
+| `--chrome PATH` | the Chromium to start; else `CHROME`, or the first one found |
+| `--no-sandbox`, or `LOUPE_NO_SANDBOX=1` | as root and in containers, and only for pages that you trust |
+| `--profile-dir DIR` | where profiles are made and removed again; else the temporary directory |
+| `--pipe` | talk to Chromium over pipes, so that no port is open |
+
+Chromium starts with the first session. It is gone, with its profile, when stdin ends or on `SIGTERM`, `SIGINT` and
+`SIGHUP`. A script that runs when stdin ends has ten more seconds.
+
+## Capabilities
+
+| | |
+|---|---|
+| `session.open`, `list`, `close` | sessions with cookies and storage of their own, at most 8 |
+| `page.open`, `close` | more pages of a session, at most 16 in all |
+| `page.goto` | goes to an `http`, `https`, `data` or `about` address |
+| `page.snapshot`, `changes` | what the page shows, and what changed since a revision |
+| `page.act` | clicks, fills, presses keys, checks, unchecks and selects |
+| `page.wait` | waits for an element, an address or an expression |
+| `page.eval`, `errors`, `screenshot` | a JavaScript value, what went wrong, and a PNG |
+| `storage.read`, `write`, `clear_cookies` | cookies and `localStorage` |
+
+`discover` shows the signatures. An error has a `code` that stays the same, such as `StaleRef`, `ElementNotFound` or
+`Timeout`, and a `message` with the words of loupe.
+
+## Refs and revisions
+
+A snapshot lists nodes of the accessibility tree of Chromium, joined with a few attributes: `ref`, `parent`, `after` (the
+sibling before it), `role`, `name`, `value`, `states` and `attributes`. Nodes that say nothing are left out, and what is in
+them belongs to the node above.
+
+**A ref is one node.** It is made of the page, the document and the number that Chromium gave the node. The same node has
+the same ref in every snapshot, and no other node ever gets it, not even from the next server. Take it as it is, its form
+may change.
+
+**A revision is what you saw.** Each page counts its own, and the number only grows. A snapshot of a page that did not
+change has the same number again. The last 16 are kept.
+
+`page.act` takes refs together with the revision. The live page is asked about the node
+again and again while the action waits for the element to be ready, and once more right before the action. It is refused
+with `StaleRef`, and nothing is done, when
+
+- the page shows another document,
+- the node is gone or hidden,
+- the revision is too old, or there was none of that number, or it did not have the node,
+- the node means something else: another role or name, `href` or `type`, or it is disabled now and was not, or the other way
+  round. For a click also when it was checked, pressed or expanded and is not now, or the other way round, because the same
+  click would do the opposite.
+
+Values, focus and places do not count, and neither does what happens to other nodes. Nothing similar is looked for instead.
+The roles `text` and `document` are not elements. They are there to be read, and an action on one is `WrongElement`.
+Actions can also name an element by `role` and `name`, `text`, `label`, `test_id` or `css`, without a revision.
+
+**Several actions** in one call share the revision. Each ref is judged when its turn comes, and by the same rule: it has to
+be the same node, with the meaning that it had at the revision. So actions may change the page, but not what a later one is
+aimed at. The first that fails ends it, and the error says which it was, how many were done and how many were not tried.
+
+**Changes.** `page.changes({ page, base })` gives `upsert`, the nodes that are new or not as they were, and `removed`. Drop
+the one, put the other over what you have, and you have exactly the snapshot of `revision`. Its order follows from `parent`
+and `after`: children come after their parent, the first has no `after`, and each other one names the sibling before it.
+When there is nothing to compare with, `full` is true, `why` says the reason, and `upsert` is the whole snapshot.
+
+## Waiting
+
+`page.goto` and `page.wait` wait for five seconds themselves. After that the script is suspended, and `exec` answers with a
+snapshot of the script and a wait key. `resume` with both goes on waiting, for up to twenty seconds each time, and then runs
+the rest of the script. `timeout_ms` counts for all of it. When it is over, the script gets `Timeout`, and can catch it.
+
+## Limits
+
+- A snapshot has at most 2000 nodes and 256 KiB of text. `cut` says how many nodes at the end are missing. A text is cut
+  after 300 bytes, but compared as a whole. A page of more than 30000 elements is `PageTooLarge`.
+- What is in frames is not listed, only the frame itself. New windows are not seen.
+- Values of password fields are left out. That is by `type` or `autocomplete`; a page that turns such a field into a plain
+  one, without saying so, shows it.
+- Between the last look at a node and the press there are a few milliseconds. When the node leaves in them, nothing is
+  pressed. When it gets another name in them, it is.
+- Scripts can read and write the cookies of their sessions, and run JavaScript in pages. Use turret's guards in a program of
+  your own if that is too much.
+- What pages say is not to be trusted. The server only bounds its size and tells the model that it is data.
+
+## Develop
+
+- `zig build test` - unit tests, without a browser
+- `zig build test-browser` - the tools, and the program over stdio, with a real Chromium
+
+Both take `-Dtest-filter=TEXT`.
