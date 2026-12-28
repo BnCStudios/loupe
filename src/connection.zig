@@ -313,7 +313,11 @@ pub const Connection = struct {
             if (session != &self.root or member(try parse(Value, arena, bytes), "error") == null) return;
         }
         switch (pending.state) {
-            .waiting => pending.state = .{ .answered = try self.gpa.dupe(u8, bytes) },
+            .waiting => {
+                // Not in one step, which may set the tag before there is a copy.
+                const own = try self.gpa.dupe(u8, bytes);
+                pending.state = .{ .answered = own };
+            },
             .answered => return error.UnexpectedReply,
             .guarded => |instead| {
                 const refusal = member(try parse(Value, arena, bytes), "error");
