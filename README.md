@@ -129,7 +129,30 @@ cookies and `localStorage` from one context to another.
 
 `loupe --pipe` serves all this as JSON-RPC on its standard input and output, one message on each line, see
 [`docs/protocol.md`](docs/protocol.md). `loupe probe` tells which parts of the protocol a browser has, and `loupe bench`
-compares browsers on the same pages, see [`docs/bench.md`](docs/bench.md). `zig build` puts the program into `zig-out/bin`.
+compares browsers on the same pages, see [`docs/bench.md`](docs/bench.md). `zig build program` puts the program into `zig-out/bin`.
+
+There are two thin clients of it without dependencies, with the names and signatures of Playwright for the part of it that
+most scripts use: [`clients/js`](clients/js/README.md) for JavaScript and TypeScript, and
+[`clients/python`](clients/python/README.md), sync and async. What they do not support is an error, and is not ignored.
+
+```js
+import { chromium, expect } from "loupe-client";
+
+const browser = await chromium.launch();
+const page = await browser.newPage();
+await page.goto("https://example.com/");
+await expect(page.getByRole("heading")).toHaveText("Example Domain");
+await browser.close();
+```
+
+```python
+from loupe.sync_api import expect, sync_playwright
+
+with sync_playwright() as p:
+    page = p.chromium.launch().new_page()
+    page.goto("https://example.com/")
+    expect(page.get_by_role("heading")).to_have_text("Example Domain")
+```
 
 ## Server
 
@@ -156,7 +179,6 @@ tested on Linux.
 
 ## Roadmap
 
-- Thin clients for JavaScript, TypeScript and Python on top of `loupe --pipe`
 - Frames of other origins, workers and popups
 - Emulation: devices, media features, locale, time zone and network speed
 - WebDriver BiDi, for browsers other than Chromium
@@ -166,6 +188,7 @@ tested on Linux.
 - `zig build test` - unit tests, without a browser
 - `zig build test-browser` - the tests with a real Chromium
 - `zig build fmt` - check the formatting
+- `zig build program` - only the program, which the tests of the clients need, see their READMEs
 
 loupe pairs nicely with `burin`: cut with `burin`, inspect with `loupe`.
 

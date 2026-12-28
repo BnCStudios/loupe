@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "loupe", .module = loupe }},
     }) });
     b.installArtifact(exe);
+    b.step("program", "Build only the loupe program, without the tests").dependOn(&b.addInstallArtifact(exe, .{}).step);
     const run_exe = b.addRunArtifact(exe);
     run_exe.addPassthruArgs();
     b.step("run", "Run the loupe program, with the arguments after --").dependOn(&run_exe.step);
