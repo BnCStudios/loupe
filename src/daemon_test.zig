@@ -500,6 +500,35 @@ test "cookies and storage go into another context" {
     try session.finish();
 }
 
+test "one page does not spoil another one, nor its context" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    try session.open("pipe");
+    const address = try session.url("/");
+    _ = try session.ask("context.newPage", .{ .context = "c1" });
+    _ = try session.ask("page.goto", .{ .page = "p2", .url = address });
+    _ = try session.ask("page.evaluate", .{ .page = "p2", .expression = "localStorage.setItem('key', 'kept'); document.cookie = 'a=1'" });
+
+    // Half a character, again and again, while the other page is used and between requests.
+    _ = try session.ask("page.evaluate", .{ .page = "p1", .expression = "void setInterval(() => console.log('\\u{1f600}'.slice(0, 1)), 5)" });
+    _ = try session.ask("page.waitForFunction", .{ .page = "p2", .expression = "new Promise((done) => setTimeout(() => done(true), 300))" });
+    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    try testing.expectEqualStrings("\u{fffd}", string(member(try session.ask("page.evaluate", .{ .page = "p1", .expression = "'\\u{1f600}'.slice(1)" }), "value")).?);
+
+    _ = try session.expectKind("PageCrashed", "cdp.send", .{ .page = "p1", .method = "Page.crash" });
+    for (0..2) |_| {
+        try testing.expectEqual(1, member(try session.ask("context.cookies", .{ .context = "c1" }), "cookies").?.array.items.len);
+        const state = try session.ask("context.storageState", .{ .context = "c1" });
+        const origin = member(state, "origins").?.array.items[0];
+        try testing.expectEqualStrings("kept", string(member(member(origin, "localStorage").?.array.items[0], "value")).?);
+    }
+    // Without any page that is left.
+    _ = try session.ask("page.close", .{ .page = "p2" });
+    try testing.expectEqual(1, member(try session.ask("context.cookies", .{ .context = "c1" }), "cookies").?.array.items.len);
+    try session.finish();
+}
+
 /// The real program, with real pipes.
 const Program = struct {
     child: std.process.Child,

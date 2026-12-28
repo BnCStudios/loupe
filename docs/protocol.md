@@ -82,6 +82,10 @@ of `browser.launch` or `browser.connectOverCDP` is the limit for that and the de
 unless given. Methods of a page or locator take a `timeoutMs` for this one request. A locator, an expectation or a wait for an address or an element
 may take about ten seconds longer when the page is busy and does not answer, so that the error has the reason.
 
+The limit is also there when the page has something to say all the time, and when the browser does not read what it is sent.
+The request then fails with `Timeout`. If only a part of a command was sent by then, nothing can follow it, and later
+requests for this browser fail with `ConnectionClosed`. Close it then, and start another one.
+
 ## Errors
 
     < {"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"PageUnreachable: net::ERR_CONNECTION_REFUSED",
@@ -136,7 +140,8 @@ Clients should expect kinds that are not in this list.
 `EventsLost` and `RouteFailed` are about the page and not about the request that gets them:
 
 - **`EventsLost`**: while other pages were used, this one had more to say than is kept (4096 events or 16 MiB), and something
-  was dropped that it cannot do without: a routed request, a dialog, or that it has loaded. A routed request that was
+  was dropped that it cannot do without: a routed request, a dialog, or that it has loaded. The same goes for something
+  that there was no memory for, or that made no sense. A routed request that was
   dropped is never answered. So load the page again, and trust nothing that waits in it.
 - **`RouteFailed`**: a route could not give an answer, for example because there was no memory left. Its request was aborted, and
   `detail` has the address and the reason. Other routes go on. A client that does not decide in time does not
@@ -194,7 +199,9 @@ Pages of one context share cookies and storage.
 A cookie has `name`, `value`, either `url` or both `domain` and `path`, and optionally `expires` in seconds since 1970 or
 -1, `httpOnly`, `secure` and `sameSite` as `Strict`, `Lax` or `None`. A storage state is `{"cookies": [...], "origins":
 [{"origin", "localStorage": [{"name", "value"}]}]}`, and is what `browser.newContext` takes. `context.storageState` reads
-the storage of the origins that open pages show, and of those in `origins`. These methods open a page for a moment if the context has none.
+the storage of the origins that open pages show, and of those in `origins`. These methods use a page of the context, or open
+one for a moment if it has none. Pages that crashed or were closed are passed over. When another page cannot
+say where it is, `context.storageState` fails with the reason, such as `Timeout`, and does not leave its origin out.
 
 ## Pages
 
@@ -219,6 +226,7 @@ All of these take `page`, and `timeoutMs?` if not said otherwise.
 
 - `expression` is evaluated as it is. `function` is the text of a function, which is called with `arg`, any JSON. Both wait
   for promises. What JSON does not have, such as `undefined` or `NaN`, becomes `null`.
+- Half of a surrogate pair, which a string can have in JavaScript but not in UTF-8, becomes U+FFFD in all that a page says.
 - `page.waitForFunction` waits until the value is true, and fails at once if it throws.
 - `page.waitForSelector` takes the first element that matches, and waits for `visible` unless told otherwise.
 - `kind` in `page.errors` is `console`, `page_error` for what nothing caught, or `browser` for messages of the browser,

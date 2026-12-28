@@ -15,13 +15,17 @@ const locators = @import("locator.zig");
 const network = @import("network.zig");
 const pages = @import("page.zig");
 const params_module = @import("params.zig");
+const pipe = @import("pipe.zig");
 const probe = @import("probe.zig");
 const storage = @import("storage.zig");
-const milliseconds = @import("websocket.zig").milliseconds;
+const websocket = @import("websocket.zig");
+const milliseconds = websocket.milliseconds;
+const isOver = websocket.isOver;
 const Browser = browsers.Browser;
 const Decoder = params_module.Decoder;
 const Header = std.http.Header;
 const Page = pages.Page;
+const Raw = connection.Raw;
 
 /// Raised by a change that breaks clients.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -44,8 +48,10 @@ const MIN_IDLE_MS: u32 = 2;
 const MAX_IDLE_MS: u32 = 50;
 /// Most messages handled for one page before the next one has its turn.
 const MAX_BURST: usize = 64;
-/// How often a page may fail in a row before it is left alone.
-const MAX_FAILURES: u32 = 8;
+/// How long a page is left alone after it failed once. It is twice as long each time
+/// that it fails again, but not longer than `MAX_PAUSE_MS`.
+const MIN_PAUSE_MS: u32 = 10;
+const MAX_PAUSE_MS: u32 = 1_000;
 const STOP_CHECK_MS: u32 = 200;
 
 pub const Options = struct {
@@ -245,12 +251,26 @@ const PageEntry = struct {
     owner: *ContextEntry,
     router: ?*network.Router = null,
     routes: std.ArrayList(*Route) = .empty,
-    failures: u32 = 0,
+    /// Until when nobody looks after it, and for how long that was, because it failed.
+    paused_until: ?Io.Timeout = null,
+    pause_ms: u32 = 0,
+    /// Crashed or closed, or its browser has gone. That does not change any more.
+    is_gone: bool = false,
     /// Lost between two requests, and told to the next one for this page. What the
     /// page said about it is still its problem then.
     unheard: ?error{ EventsLost, RouteFailed } = null,
     /// The client is not asked about its requests any more.
     is_closing: bool = false,
+
+    fn pause(self: *PageEntry, io: Io) void {
+        self.pause_ms = std.math.clamp(self.pause_ms * 2, MIN_PAUSE_MS, MAX_PAUSE_MS);
+        self.paused_until = milliseconds(io, self.pause_ms);
+    }
+
+    fn unpause(self: *PageEntry) void {
+        self.pause_ms = 0;
+        self.paused_until = null;
+    }
 };
 
 /// A route that asks the client.
@@ -310,17 +330,6 @@ const Request = struct {
     id: Value,
     method: []const u8,
     params: Value,
-};
-
-/// JSON that is already text.
-const Raw = struct {
-    text: []const u8,
-
-    pub fn jsonStringify(self: Raw, writer: anytype) !void {
-        try writer.beginWriteRaw();
-        try writer.writer.writeAll(self.text);
-        writer.endWriteRaw();
-    }
 };
 
 const Daemon = struct {
@@ -432,23 +441,27 @@ const Daemon = struct {
     fn pumpPages(self: *Daemon) !bool {
         var is_busy = false;
         for (self.pages.list.items) |entry| {
-            if (entry.failures == MAX_FAILURES) continue;
+            if (entry.is_gone) continue;
+            if (entry.paused_until) |until| if (!isOver(self.io, until)) continue;
             for (0..MAX_BURST) |_| {
                 // With no time at all some systems never get to look.
                 const has_more = entry.page.pump(1) catch |err| {
-                    if (err == error.Canceled) return err;
                     switch (err) {
-                        error.EventsLost, error.RouteFailed => |e| entry.unheard = e,
-                        else => {},
+                        error.Canceled => return err,
+                        error.EventsLost, error.RouteFailed => |e| {
+                            entry.unheard = e;
+                            // What comes after it can be handled.
+                            is_busy = true;
+                        },
+                        error.PageCrashed, error.PageClosed, error.ConnectionClosed => entry.is_gone = true,
+                        // It may pass, and the dialogs, timers and requests of the page
+                        // still need someone.
+                        else => entry.pause(self.io),
                     }
-                    entry.failures = switch (err) {
-                        error.PageCrashed, error.PageClosed, error.ConnectionClosed => MAX_FAILURES,
-                        else => entry.failures + 1,
-                    };
                     std.log.warn("p{d}: {t} {s}", .{ entry.number, err, entry.page.problem() });
                     break;
                 };
-                entry.failures = 0;
+                entry.unpause();
                 if (!has_more) break;
                 is_busy = true;
             }
@@ -572,6 +585,7 @@ const Daemon = struct {
         };
         if (timeout_ms == 0) return self.invalid("params.timeoutMs: has to be more than 0");
         self.page = entry;
+        entry.unpause();
         self.page_timeout_ms = entry.page.timeout_ms;
         if (timeout_ms) |limit| entry.page.timeout_ms = limit;
         if (entry.unheard) |err| {
@@ -604,11 +618,13 @@ const Daemon = struct {
     }
 
     /// Runs `function` with a page of the context, which is opened for it if there
-    /// is none.
+    /// is none that can be used. It may run again if a page crashes meanwhile.
     fn withPage(self: *Daemon, arena: Allocator, entry: *ContextEntry, function: anytype, args: anytype) !@typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union.payload {
-        for (self.pages.list.items) |own| if (own.owner == entry) {
+        for (self.pages.list.items) |own| if (own.owner == entry and !own.page.isGone()) {
             try own.page.setProblem("");
             return @call(.auto, function, .{&own.page} ++ args) catch |err| {
+                // Its crash may only be known now, and does not matter to the context.
+                if (own.page.isGone()) continue;
                 self.detail = try arena.dupe(u8, own.page.problem());
                 return err;
             };
@@ -655,7 +671,10 @@ const Daemon = struct {
             .postDataBase64 = if (is_text) null else try encodeBase64(arena, body),
         });
         const timeout = milliseconds(self.io, route.timeout_ms);
-        const reason: network.AbortReason, const kind: []const u8 = while (true) {
+        var is_first = true;
+        const reason: network.AbortReason, const kind: []const u8 = while (true) : (is_first = false) {
+            // With a full inbox nothing below ever waits.
+            if (!is_first and isOver(self.io, timeout)) break .{ .TimedOut, "Timeout" };
             const item = self.inbox.take(self.io, timeout) catch |err| switch (err) {
                 error.Timeout => break .{ .TimedOut, "Timeout" },
                 error.Closed => break .{ .Aborted, "InputEnded" },
@@ -668,15 +687,25 @@ const Daemon = struct {
         return .{ .abort = reason };
     }
 
+    /// Whether a line is a `route.decide`, in whatever way that is written. Anything that
+    /// is wrong with it is told when its turn comes.
+    fn isDecision(arena: Allocator, item: Item) bool {
+        if (item != .line) return false;
+        // Most lines have neither the name nor an escape that could stand in it.
+        if (std.mem.find(u8, item.line, "route.decide") == null and std.mem.find(u8, item.line, "\\u") == null) return false;
+        const value = std.json.parseFromSliceLeaky(Value, arena, item.line, .{ .parse_numbers = false, .allocate = .alloc_always }) catch return false;
+        return std.mem.eql(u8, connection.string(connection.member(value, "method")) orelse "", "route.decide");
+    }
+
     /// The decision if `item` has it. A `route.decide` is answered at once, and
-    /// everything else is set aside.
-    fn takeDecision(self: *Daemon, arena: Allocator, id: []const u8, item: Item) !?network.Decision {
+    /// everything else is set aside. Only the decision itself is kept in `result_arena`,
+    /// because any number of items may come before it.
+    fn takeDecision(self: *Daemon, result_arena: Allocator, id: []const u8, item: Item) !?network.Decision {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         const request = request: {
-            if (item != .line or std.mem.find(u8, item.line, "route.decide") == null) break :request null;
-            // Anything that is wrong with it is told when its turn comes.
-            const value = std.json.parseFromSliceLeaky(Value, arena, item.line, .{ .parse_numbers = false, .allocate = .alloc_always }) catch break :request null;
-            const method = connection.string(connection.member(value, "method")) orelse break :request null;
-            if (!std.mem.eql(u8, method, "route.decide")) break :request null;
+            if (!isDecision(arena, item)) break :request null;
             break :request try self.parse(arena, item) orelse {
                 item.deinit(self.gpa);
                 return null;
@@ -703,11 +732,12 @@ const Daemon = struct {
         // The caller still needs what is said about its own request.
         const detail = self.detail;
         defer self.detail = detail;
-        const decision = self.toDecision(arena, params.decision) catch |err| {
+        const given = self.toDecision(arena, params.decision) catch |err| {
             if (err != error.InvalidParams) return err;
             try self.sendError(arena, request.id, -32602, "InvalidParams", self.detail);
             return null;
         };
+        const decision = try given.dupe(result_arena);
         try self.send(.{ .jsonrpc = "2.0", .id = request.id, .result = null });
         return decision;
     }
@@ -864,7 +894,6 @@ const methods = struct {
         if (p.timeoutMs == 0) return d.invalid("params.timeoutMs: has to be more than 0");
         try d.browsers.reserve(d.gpa);
         const entry = try d.gpa.create(BrowserEntry);
-        errdefer d.gpa.destroy(entry);
         var log: Io.Writer.Allocating = .init(arena);
         entry.* = .{ .browser = Browser.launch(d.gpa, d.io, d.environ_map, .{
             .executable = p.executable,
@@ -875,10 +904,13 @@ const methods = struct {
             .timeout_ms = p.timeoutMs,
             .log = &log.writer,
         }) catch |err| {
+            d.gpa.destroy(entry);
             d.detail = if (err == error.BrowserNotFound) p.executable orelse "" else log.written();
             return err;
         } };
         d.browsers.add(entry);
+        // From here on there is more to undo than the memory.
+        errdefer d.closeBrowser(entry);
         return .{ .browser = try Table(BrowserEntry, "b").name(arena, entry) };
     }
 
@@ -886,9 +918,12 @@ const methods = struct {
         if (p.timeoutMs == 0) return d.invalid("params.timeoutMs: has to be more than 0");
         try d.browsers.reserve(d.gpa);
         const entry = try d.gpa.create(BrowserEntry);
-        errdefer d.gpa.destroy(entry);
-        entry.* = .{ .browser = try .connectOverCDP(d.gpa, d.io, p.endpoint, .{ .timeout_ms = p.timeoutMs }) };
+        entry.* = .{ .browser = Browser.connectOverCDP(d.gpa, d.io, p.endpoint, .{ .timeout_ms = p.timeoutMs }) catch |err| {
+            d.gpa.destroy(entry);
+            return err;
+        } };
         d.browsers.add(entry);
+        errdefer d.closeBrowser(entry);
         return .{ .browser = try Table(BrowserEntry, "b").name(arena, entry) };
     }
 
@@ -933,9 +968,12 @@ const methods = struct {
         const owner = try d.useContext(p.context);
         try d.pages.reserve(d.gpa);
         const entry = try d.gpa.create(PageEntry);
-        errdefer d.gpa.destroy(entry);
-        entry.* = .{ .owner = owner, .page = try owner.context.newPage() };
+        entry.* = .{ .owner = owner, .page = owner.context.newPage() catch |err| {
+            d.gpa.destroy(entry);
+            return err;
+        } };
         d.pages.add(entry);
+        errdefer d.closePage(entry);
         return .{ .page = try Table(PageEntry, "p").name(arena, entry) };
     }
 
@@ -960,9 +998,14 @@ const methods = struct {
         var origins: std.ArrayList([]const u8) = .empty;
         try origins.appendSlice(arena, p.origins);
         for (d.pages.list.items) |own| if (own.owner == entry) {
+            // A page that crashed or was closed has nothing to tell. Without any other
+            // one the state would have less in it than there is, and nobody would know.
+            if (own.page.isGone()) continue;
+            try own.page.setProblem("");
             const origin = own.page.eval([]const u8, "location.origin") catch |err| {
-                if (err == error.Canceled) return err;
-                continue; // A page that crashed has nothing to tell.
+                if (own.page.isGone()) continue;
+                d.detail = try arena.dupe(u8, own.page.problem());
+                return err;
             };
             defer origin.deinit();
             if (!std.mem.startsWith(u8, origin.value, "http")) continue;
@@ -1497,6 +1540,307 @@ test "a route without a decision is aborted and reported" {
         try waiting.daemon.run();
         try testing.expectEqual(case[0] + 2, (try splitLines(arena, waiting.out.written(), 0)).len);
     }
+}
+
+test "a decision is read in any spelling, and the wrong ones before it are not kept" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var waiting: Waiting = undefined;
+    waiting.init(.{}, 10_000);
+    defer waiting.deinit();
+    var body: [10_000]u8 = @splat('x');
+    for (0..200) |_| {
+        var buffer: [11_000]u8 = undefined;
+        try waiting.say(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"route.decide\",\"params\":{{\"request\":\"r0\",\"decision\":{{\"fulfill\":{{\"body\":\"{s}\"}}}}}}}}", .{&body}));
+    }
+    try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":2,\"m\\u0065thod\":\"route\\u002edecide\",\"params\":{\"request\":\"r1\",\"decision\":{\"fulfill\":{\"body\":\"own\"}}}}");
+    waiting.inbox.close(testing.io);
+    const decision = try waiting.decide(arena_state.allocator());
+    try testing.expectEqualStrings("own", decision.fulfill.body);
+    try testing.expect(arena_state.queryCapacity() < 100_000);
+}
+
+test "a route ends in time, however much the client has to say" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var waiting: Waiting = undefined;
+    waiting.init(.{}, 100);
+    defer waiting.deinit();
+    const Chatter = struct {
+        fn run(own: *Waiting) !void {
+            const end = milliseconds(testing.io, 3_000);
+            while (!isOver(testing.io, end)) try own.say("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"route.decide\",\"params\":{}}");
+        }
+    };
+    for (0..MAX_QUEUED) |_| try waiting.say("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"route.decide\",\"params\":{}}");
+    var task = try testing.io.concurrent(Chatter.run, .{&waiting});
+    defer task.cancel(testing.io) catch {};
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectEqual(.TimedOut, (try waiting.decide(arena_state.allocator())).abort);
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 2_500);
+}
+
+/// A browser that is only the other end of two pipes, and has an answer to everything.
+const FakeBrowser = struct {
+    loop: pipe.Loop,
+    task: Io.Future(void) = undefined,
+    opened: std.atomic.Value(u32) = .init(0),
+    closed: std.atomic.Value(u32) = .init(0),
+    dialogs: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *FakeBrowser) !void {
+        self.* = .{ .loop = try .init() };
+        self.task = try testing.io.concurrent(run, .{self});
+    }
+
+    /// After the connection to it is closed.
+    fn finish(self: *FakeBrowser) void {
+        self.task.await(testing.io);
+        self.loop.peer.deinit();
+    }
+
+    fn run(self: *FakeBrowser) void {
+        self.serve() catch |err| switch (err) {
+            // The other side went away.
+            error.ConnectionClosed, error.ConnectionResetByPeer, error.BrokenPipe, error.WriteFailed => {},
+            else => std.debug.panic("the fake browser: {t}", .{err}),
+        };
+    }
+
+    fn serve(self: *FakeBrowser) anyerror!void {
+        while (true) {
+            const text = try self.loop.peer.receive(.none);
+            const command = try std.json.parseFromSlice(struct { id: u32, method: []const u8, sessionId: ?[]const u8 = null }, testing.allocator, text, .{ .ignore_unknown_fields = true });
+            defer command.deinit();
+            const method = command.value.method;
+            const own = command.value.sessionId;
+            const has_storage = std.mem.find(u8, text, "localStorage") != null;
+            var buffer: [256]u8 = undefined;
+            const answer = if (std.mem.eql(u8, method, "Target.createTarget"))
+                try std.mem.print(&buffer, "\"result\":{{\"targetId\":\"T{d}\"}}", .{self.opened.fetchAdd(1, .acq_rel) + 1})
+            else if (std.mem.eql(u8, method, "Target.attachToTarget"))
+                try std.mem.print(&buffer, "\"result\":{{\"sessionId\":\"S{d}\"}}", .{self.opened.load(.acquire)})
+            else if (std.mem.eql(u8, method, "Page.getFrameTree"))
+                "\"result\":{\"frameTree\":{\"frame\":{\"id\":\"F\"}}}"
+            else if (std.mem.eql(u8, method, "Page.createIsolatedWorld"))
+                "\"result\":{\"executionContextId\":1}"
+            else if (std.mem.eql(u8, method, "Network.getAllCookies"))
+                "\"result\":{\"cookies\":[]}"
+            else if (std.mem.eql(u8, method, "Page.navigate"))
+                "\"result\":{\"loaderId\":\"L\"}"
+            else if (!std.mem.eql(u8, method, "Runtime.evaluate"))
+                "\"result\":{}"
+            else if (has_storage)
+                "\"result\":{\"result\":{\"value\":{\"origin\":\"null\"}}}"
+            else if (std.mem.eql(u8, own.?, "S2"))
+                "\"error\":{\"message\":\"not this one\"}"
+            else
+                "\"result\":{\"result\":{\"value\":\"null\"}}";
+            if (std.mem.eql(u8, method, "Target.closeTarget")) _ = self.closed.fetchAdd(1, .acq_rel);
+            if (std.mem.eql(u8, method, "Page.handleJavaScriptDialog")) _ = self.dialogs.fetchAdd(1, .acq_rel);
+            var line_buffer: [512]u8 = undefined;
+            try self.loop.write(if (own) |id|
+                try std.mem.print(&line_buffer, "{{\"id\":{d},{s},\"sessionId\":\"{s}\"}}\x00", .{ command.value.id, answer, id })
+            else
+                try std.mem.print(&line_buffer, "{{\"id\":{d},{s}}}\x00", .{ command.value.id, answer }));
+            if (!std.mem.eql(u8, method, "Page.navigate")) continue;
+            // This page has something to say all the time, and never that it is loaded.
+            const end = milliseconds(testing.io, 3_000);
+            while (!isOver(testing.io, end)) try self.loop.write("{\"method\":\"E.e\",\"sessionId\":\"S1\"}\x00");
+        }
+    }
+};
+
+/// A daemon with `b1` and `c1` of a fake browser, whose memory can run out.
+const Stand = struct {
+    waiting: Waiting,
+    failing: testing.FailingAllocator,
+    fake: FakeBrowser,
+
+    fn init(self: *Stand) !void {
+        self.waiting.init(.{}, 1);
+        self.failing = .init(testing.allocator, .{});
+        const gpa = self.failing.allocator();
+        const d = &self.waiting.daemon;
+        d.gpa = gpa;
+        try self.fake.start();
+        const owner = try gpa.create(BrowserEntry);
+        owner.* = .{ .browser = .{
+            .gpa = gpa,
+            .io = testing.io,
+            .process = undefined,
+            .profile = &.{},
+            .stderr = null,
+            .control = try .create(gpa, testing.io, .{ .pipe = .init(gpa, testing.io, self.fake.loop.client.from, self.fake.loop.client.to) }),
+            .timeout_ms = 10_000,
+        } };
+        try d.browsers.reserve(gpa);
+        d.browsers.add(owner);
+        const context = try gpa.create(ContextEntry);
+        context.* = .{ .owner = owner, .context = try owner.browser.defaultContext() };
+        try d.contexts.reserve(gpa);
+        d.contexts.add(context);
+    }
+
+    fn deinit(self: *Stand) void {
+        self.waiting.deinit();
+        self.fake.finish();
+    }
+
+    /// Looks after the pages for some time, or until `has_come` of the fake is more than 0.
+    fn pump(self: *Stand, has_come: *std.atomic.Value(u32)) !void {
+        const end = milliseconds(testing.io, 10_000);
+        while (has_come.load(.acquire) == 0) {
+            if (isOver(testing.io, end)) return error.TestNothingCame;
+            _ = try self.waiting.daemon.pumpPages();
+            try testing.io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+};
+
+test "a page that the client never hears of is closed again" {
+    // Only its name finds no memory.
+    {
+        var stand: Stand = undefined;
+        try stand.init();
+        defer stand.deinit();
+        const d = &stand.waiting.daemon;
+        try testing.expectError(error.OutOfMemory, methods.@"context.newPage"(d, testing.failing_allocator, .{ .context = "c1" }));
+        try testing.expectEqual(0, d.pages.list.items.len);
+        try testing.expectEqual(1, stand.fake.closed.load(.acquire));
+        try testing.expect(!try d.pumpPages());
+    }
+    // Every single allocation on the way.
+    var count: usize = 0;
+    while (true) : (count += 1) {
+        errdefer std.debug.print("after {d} allocations\n", .{count});
+        var stand: Stand = undefined;
+        try stand.init();
+        defer stand.deinit();
+        const d = &stand.waiting.daemon;
+        stand.failing.fail_index = stand.failing.alloc_index + count;
+        var arena_state: std.heap.ArenaAllocator = .init(d.gpa);
+        defer arena_state.deinit();
+        const made = methods.@"context.newPage"(d, arena_state.allocator(), .{ .context = "c1" });
+        stand.failing.fail_index = std.math.maxInt(usize);
+        try testing.expectEqual(@intFromBool(!std.meta.isError(made)), d.pages.list.items.len);
+        if (!std.meta.isError(made)) break;
+    }
+    try testing.expect(count > 10);
+}
+
+test "a browser that the client never hears of is closed again" {
+    var waiting: Waiting = undefined;
+    waiting.init(.{}, 1);
+    defer waiting.deinit();
+    var peer: websocket.Peer = try .init("");
+    defer peer.listener.deinit(testing.io);
+    var task = try testing.io.concurrent(websocket.Peer.run, .{&peer});
+    defer _ = task.cancel(testing.io) catch {};
+    var buffer: [64]u8 = undefined;
+    const endpoint = try std.mem.print(&buffer, "ws://127.0.0.1:{d}/x", .{peer.port()});
+    try testing.expectError(error.OutOfMemory, methods.@"browser.connectOverCDP"(&waiting.daemon, testing.failing_allocator, .{ .endpoint = endpoint }));
+    try testing.expectEqual(0, waiting.daemon.browsers.list.items.len);
+    // It hears the goodbye.
+    try testing.expect((try task.await(testing.io)).len > 0);
+
+    if (@import("builtin").os.tag == .windows) return;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "profiles", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "browser", .data = "#!/bin/sh\nprintf '{\"id\":1,\"result\":{}}\\000' >&4\nexec cat <&3 >/dev/null\n", .flags = .{ .permissions = .executable_file } });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const paths = [_][]const u8{ try std.fs.path.join(testing.allocator, &.{ root, "browser" }), try std.fs.path.join(testing.allocator, &.{ root, "profiles" }) };
+    defer for (paths) |path| testing.allocator.free(path);
+    try testing.expectError(error.OutOfMemory, methods.@"browser.launch"(&waiting.daemon, testing.failing_allocator, .{ .executable = paths[0], .transport = .pipe, .profileParent = paths[1] }));
+    try testing.expectEqual(0, waiting.daemon.browsers.list.items.len);
+    var profiles = try tmp.dir.openDir(testing.io, "profiles", .{ .iterate = true });
+    defer profiles.close(testing.io);
+    var entries = profiles.iterate();
+    try testing.expectEqual(null, try entries.next(testing.io));
+}
+
+test "a page that failed many times is still looked after, until it is gone" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const d = &stand.waiting.daemon;
+    _ = try methods.@"context.newPage"(d, arena_state.allocator(), .{ .context = "c1" });
+    const entry = d.pages.list.items[0];
+    for (0..10) |_| try stand.fake.loop.write("{\"method\":\"E.e\",,\"sessionId\":\"S1\"}\x00");
+    try stand.fake.loop.write("{\"method\":\"Page.javascriptDialogOpening\",\"sessionId\":\"S1\"}\x00");
+    // It is left alone for longer each time, and not looked at all the time.
+    for ([_]u32{ 10, 20, 40, 80 }) |pause_ms| {
+        try testing.expect(!try d.pumpPages());
+        try testing.expectEqual(pause_ms, entry.pause_ms);
+        try testing.expect(!try d.pumpPages());
+        try testing.expectEqual(pause_ms, entry.pause_ms);
+        try testing.io.sleep(.fromMilliseconds(pause_ms + 1), .awake);
+    }
+    try stand.pump(&stand.fake.dialogs);
+    try testing.expectEqual(0, entry.pause_ms);
+
+    // A request for the page ends the pause.
+    entry.pause(testing.io);
+    _ = try d.use("p1", null);
+    try testing.expectEqual(null, entry.paused_until);
+
+    try stand.fake.loop.write("{\"method\":\"Inspector.targetCrashed\",\"sessionId\":\"S1\"}\x00");
+    for (0..1000) |_| {
+        _ = try d.pumpPages();
+        if (entry.is_gone) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestPageStillThere;
+}
+
+test "a context does without its pages that crashed, and hides no other error" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const d = &stand.waiting.daemon;
+    _ = try methods.@"context.newPage"(d, arena, .{ .context = "c1" });
+    _ = try methods.@"context.storageState"(d, arena, .{ .context = "c1" });
+    try testing.expectEqual(1, stand.fake.opened.load(.acquire));
+
+    // The second page refuses to say where it is.
+    _ = try methods.@"context.newPage"(d, arena, .{ .context = "c1" });
+    try testing.expectError(error.BrowserRefused, methods.@"context.storageState"(d, arena, .{ .context = "c1" }));
+    try testing.expectEqualStrings("not this one", d.detail);
+
+    // Nobody knows yet that both have crashed.
+    for ([_][]const u8{ "S1", "S2" }) |session| {
+        var buffer: [96]u8 = undefined;
+        try stand.fake.loop.write(try std.mem.print(&buffer, "{{\"method\":\"Inspector.targetCrashed\",\"sessionId\":\"{s}\"}}\x00", .{session}));
+    }
+    for (0..2) |_| {
+        try testing.expectEqual(0, (try methods.@"context.cookies"(d, arena, .{ .context = "c1" })).cookies.len);
+        _ = try methods.@"context.storageState"(d, arena, .{ .context = "c1" });
+    }
+    // A tab of its own each time, which is closed again.
+    try testing.expectEqual(2 + 4, stand.fake.opened.load(.acquire));
+    try testing.expectEqual(4, stand.fake.closed.load(.acquire));
+}
+
+test "a page that never stops talking does not hold up a request for longer than its limit" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const d = &stand.waiting.daemon;
+    _ = try methods.@"context.newPage"(d, arena_state.allocator(), .{ .context = "c1" });
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectError(error.Timeout, methods.@"page.goto"(d, arena_state.allocator(), .{ .page = "p1", .url = "http://a/", .timeoutMs = 200 }));
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 2_500);
 }
 
 test "nobody is asked about a page that is being closed" {

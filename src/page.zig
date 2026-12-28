@@ -12,6 +12,7 @@ const Locator = locators.Locator;
 const member = connections.member;
 const string = connections.string;
 const milliseconds = @import("websocket.zig").milliseconds;
+const isOver = @import("websocket.zig").isOver;
 
 /// Most errors kept. Later ones are only counted.
 pub const MAX_ERRORS: usize = 256;
@@ -105,9 +106,9 @@ pub const Page = struct {
 
         const session = self.session;
         var ids: [6]u32 = undefined;
-        for (ids[0..4], [_][]const u8{ "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable" }) |*id, method| id.* = try session.send(method, struct {}{});
-        ids[4] = try session.send("Page.setLifecycleEventsEnabled", .{ .enabled = true });
-        ids[5] = try session.send("Page.getFrameTree", struct {}{});
+        for (ids[0..4], [_][]const u8{ "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable" }) |*id, method| id.* = try session.send(method, struct {}{}, timeout);
+        ids[4] = try session.send("Page.setLifecycleEventsEnabled", .{ .enabled = true }, timeout);
+        ids[5] = try session.send("Page.getFrameTree", struct {}{}, timeout);
         var tree: Value = .null;
         for (ids) |id| tree = try session.wait(arena, id, timeout, &self);
         const main_frame = string(member(member(member(tree, "frameTree"), "frame"), "id")) orelse return error.UnexpectedReply;
@@ -142,6 +143,11 @@ pub const Page = struct {
     fn assertInvariants(self: *const Page) void {
         std.debug.assert(self.error_list.items.len <= MAX_ERRORS);
         std.debug.assert(self.errors_dropped == 0 or self.error_list.items.len == MAX_ERRORS);
+    }
+
+    /// Whether it crashed or was closed, as far as that was read already.
+    pub fn isGone(self: *const Page) bool {
+        return self.is_crashed or self.session.state != .open;
     }
 
     /// What the page or the browser said about the last call that failed. Valid
@@ -187,7 +193,12 @@ pub const Page = struct {
         };
         // A move within the same document has no loader.
         const loader = string(member(result, "loaderId")) orelse return;
-        while (!self.isReady(loader, ready)) try self.session.step(timeout, self);
+        var has_waited = false;
+        while (!self.isReady(loader, ready)) : (has_waited = true) {
+            // The page may have something to say all the time.
+            if (has_waited and isOver(self.io, timeout)) return error.Timeout;
+            try self.session.step(timeout, self);
+        }
     }
 
     fn isReady(self: *const Page, loader: []const u8, ready: Ready) bool {
@@ -365,6 +376,13 @@ pub const Page = struct {
         }
     }
 
+    /// Sends a command as `post` does. If the browser refuses it, another one is sent
+    /// instead.
+    pub fn postOr(self: *Page, method: []const u8, params: anytype, comptime other_method: []const u8, other_params: anytype) !void {
+        if (self.is_crashed) return error.PageCrashed;
+        try self.session.postOr(method, params, other_method, other_params);
+    }
+
     /// Sets what `problem` returns, before returning an error.
     pub fn setProblem(self: *Page, text: []const u8) Allocator.Error!void {
         try self.session.setProblem(text);
@@ -448,6 +466,7 @@ pub const Page = struct {
             .@"Runtime.consoleAPICalled" => {
                 const kind = string(member(params, "type")) orelse return;
                 if (!std.mem.eql(u8, kind, "error") and !std.mem.eql(u8, kind, "assert")) return;
+                if (!self.hasRoomForError()) return;
                 const arena = self.error_arena.allocator();
                 const frames = member(member(params, "stackTrace"), "callFrames");
                 const top = if (frames != null and frames.? == .array and frames.?.array.items.len > 0) frames.?.array.items[0] else null;
@@ -455,11 +474,13 @@ pub const Page = struct {
             },
             .@"Runtime.exceptionThrown" => {
                 const details = member(params, "exceptionDetails") orelse return;
+                if (!self.hasRoomForError()) return;
                 try self.addError(.page_error, try describeException(self.error_arena.allocator(), details), string(member(details, "url")) orelse "");
             },
             .@"Log.entryAdded" => {
                 const entry = member(params, "entry");
                 if (!std.mem.eql(u8, string(member(entry, "level")) orelse return, "error")) return;
+                if (!self.hasRoomForError()) return;
                 try self.addError(.browser, string(member(entry, "text")) orelse "", string(member(entry, "url")) orelse "");
             },
         }
@@ -476,12 +497,17 @@ pub const Page = struct {
         self.documents.clearRetainingCapacity();
     }
 
+    /// Counts the error when there is not. Asked before its text is made, which would
+    /// stay in the arena.
+    fn hasRoomForError(self: *Page) bool {
+        defer self.assertInvariants();
+        if (self.error_list.items.len < MAX_ERRORS) return true;
+        self.errors_dropped += 1;
+        return false;
+    }
+
     fn addError(self: *Page, kind: PageError.Kind, text: []const u8, url: []const u8) Allocator.Error!void {
         defer self.assertInvariants();
-        if (self.error_list.items.len == MAX_ERRORS) {
-            self.errors_dropped += 1;
-            return;
-        }
         const arena = self.error_arena.allocator();
         try self.error_list.append(arena, .{ .kind = kind, .text = try arena.dupe(u8, text), .url = try arena.dupe(u8, url) });
     }
@@ -590,6 +616,24 @@ test "only single characters and Enter type something" {
     try testing.expectEqualStrings("é", typedText("é").?);
     try testing.expectEqualStrings("\r", typedText("Enter").?);
     for ([_][]const u8{ "", "Escape", "ab", "F1" }) |key| try testing.expectEqual(null, typedText(key));
+}
+
+test "errors that are only counted take no memory" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var page: Page = .{ .gpa = testing.allocator, .io = testing.io, .session = undefined, .timeout_ms = 1, .error_arena = .init(testing.allocator) };
+    defer page.error_arena.deinit();
+    const events = [_]struct { []const u8, Value }{
+        .{ "Runtime.consoleAPICalled", try std.json.parseFromSliceLeaky(Value, arena, "{\"type\":\"error\",\"args\":[{\"value\":\"some words\"},{\"value\":{\"a\":[1,2,3]}}]}", .{}) },
+        .{ "Runtime.exceptionThrown", try std.json.parseFromSliceLeaky(Value, arena, "{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"value\":\"some words\"}}}", .{}) },
+        .{ "Log.entryAdded", try std.json.parseFromSliceLeaky(Value, arena, "{\"entry\":{\"level\":\"error\",\"text\":\"some words\"}}", .{}) },
+    };
+    while (page.error_list.items.len < MAX_ERRORS) try page.handleEvent(events[0][0], events[0][1]);
+    const capacity = page.error_arena.queryCapacity();
+    for (0..10_000) |index| try page.handleEvent(events[index % events.len][0], events[index % events.len][1]);
+    try testing.expectEqual(capacity, page.error_arena.queryCapacity());
+    try testing.expectEqual(10_000, page.errors_dropped);
 }
 
 test "console arguments and exceptions become text" {

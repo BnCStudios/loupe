@@ -12,9 +12,34 @@ pub const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Longest answer to the handshake.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const READ_BYTES: usize = 64 * 1024;
+/// Longest wait for the peer to take what nobody gave a limit for, such as the
+/// answer to a ping.
+pub const REPLY_MS: u32 = 5_000;
+/// The same for the goodbye, which it does not miss.
+const GOODBYE_MS: u32 = 1_000;
+/// Least time for the rest of a message of which a part is out. Without the rest the
+/// connection is lost, and that takes more than one caller in a hurry.
+const REST_MS: u32 = 1_000;
+/// What a socket has room for when the system says that it has any.
+const LEAST_ROOM: usize = 1024;
+/// Most that one write gives to Windows, which takes any size at once as long as there
+/// is room for some of it, and then nobody sees that the peer does not read.
+const WRITE_BYTES: usize = 64 * 1024;
 
 pub fn milliseconds(io: Io, count: u32) Io.Timeout {
     return .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(count), .clock = .awake }) };
+}
+
+/// Whether the time is up. A wait that always finds something has to ask.
+pub fn isOver(io: Io, deadline: Io.Timeout) bool {
+    const left = deadline.toDurationFromNow(io) orelse return false;
+    return left.raw.nanoseconds <= 0;
+}
+
+/// `deadline`, or a later one if that is too soon for the rest of a message.
+pub fn withRest(io: Io, deadline: Io.Timeout) Io.Timeout {
+    const left = deadline.toDurationFromNow(io) orelse return deadline;
+    return if (left.raw.toMilliseconds() < REST_MS) milliseconds(io, REST_MS) else deadline;
 }
 
 pub const Client = struct {
@@ -42,7 +67,7 @@ pub const Client = struct {
 
     /// Says goodbye if the connection is still up, and closes it.
     pub fn deinit(self: *Client) void {
-        if (!self.is_closed) self.send(.close, &.{ 0x03, 0xe8 }) catch {};
+        if (!self.is_closed) self.send(.close, &.{ 0x03, 0xe8 }, milliseconds(self.io, GOODBYE_MS)) catch {};
         self.destroy();
     }
 
@@ -69,7 +94,7 @@ pub const Client = struct {
             "Sec-WebSocket-Key: {s}\r\n" ++
             "Sec-WebSocket-Version: 13\r\n\r\n", .{ path, Authority{ .host = host, .port = port }, &key });
         defer self.gpa.free(request);
-        try self.write(request);
+        try self.write(request, timeout);
 
         const end = while (true) {
             if (std.mem.find(u8, self.incoming.items, "\r\n\r\n")) |found| break found + 4;
@@ -80,19 +105,33 @@ pub const Client = struct {
         self.consumed = end;
     }
 
-    /// Sends one message, or one control frame.
-    pub fn send(self: *Client, opcode: frame.Opcode, payload: []const u8) !void {
+    /// Sends one message, or one control frame. When the time is up in the middle of
+    /// it, there is a little more for the rest, and then the connection is closed,
+    /// because nothing can follow half a frame. When nothing was sent by then, the
+    /// connection is still good.
+    pub fn send(self: *Client, opcode: frame.Opcode, payload: []const u8, timeout: Io.Timeout) !void {
         if (self.is_closed) return error.ConnectionClosed;
         var mask: frame.Mask = undefined;
         self.io.random(&mask);
         const bytes = try frame.encodeMasked(self.gpa, opcode, mask, payload);
         defer self.gpa.free(bytes);
-        try self.write(bytes);
+        try self.write(bytes, timeout);
     }
 
-    fn write(self: *Client, bytes: []const u8) !void {
-        var writer = self.stream.writer(self.io, &.{});
-        writer.interface.writeAll(bytes) catch return writer.err orelse error.ConnectionClosed;
+    fn write(self: *Client, bytes: []const u8, timeout: Io.Timeout) !void {
+        var deadline = timeout.toDeadline(self.io);
+        if (!isWholeAfter(error.Timeout)) deadline = withRest(self.io, deadline);
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            // A peer that takes a little at a time always has room.
+            const is_late = sent > 0 and isOver(self.io, deadline);
+            const count = (if (is_late) error.Timeout else writeSome(self.stream, self.io, bytes[sent..], deadline)) catch |err| {
+                if (sent > 0 or !isWholeAfter(err)) self.is_closed = true;
+                return err;
+            };
+            if (sent == 0) deadline = withRest(self.io, deadline);
+            sent += count;
+        }
     }
 
     pub const Message = struct {
@@ -113,12 +152,12 @@ pub const Client = struct {
             switch (event) {
                 .text => |bytes| return .{ .bytes = bytes, .is_text = true },
                 .binary => |bytes| return .{ .bytes = bytes, .is_text = false },
-                .ping => |bytes| try self.send(.pong, bytes),
+                .ping => |bytes| try self.send(.pong, bytes, milliseconds(self.io, REPLY_MS)),
                 .pong => {},
                 .close => |code| {
                     var payload: [2]u8 = undefined;
                     std.mem.writeInt(u16, &payload, code orelse 1000, .big);
-                    self.send(.close, &payload) catch {};
+                    self.send(.close, &payload, milliseconds(self.io, GOODBYE_MS)) catch {};
                     self.is_closed = true;
                 },
             }
@@ -218,6 +257,64 @@ pub fn readSome(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !
     return (try result.net_read).data_len;
 }
 
+/// Whether nothing at all was sent by a write that ended with this. Windows does not
+/// tell how much of a write was done before its time was up.
+pub fn isWholeAfter(err: anyerror) bool {
+    return err == error.Timeout and builtin.os.tag != .windows;
+}
+
+/// Sends as much as there is room for, and waits when there is none.
+fn writeSome(stream: net.Stream, io: Io, bytes: []const u8, timeout: Io.Timeout) !usize {
+    if (builtin.os.tag == .windows) return writeSomeWindows(stream, io, bytes, timeout);
+    if (sendNow(stream.socket.handle, bytes)) |count| return count;
+    // Nothing went out. With more than there is room for, this one would wait without
+    // a limit. It also says what else is wrong.
+    const data = [1][]const u8{bytes[0..@min(bytes.len, LEAST_ROOM)]};
+    const result = try operateWithin(io, .{ .net_write = .{ .socket_handle = stream.socket.handle, .data = &data } }, timeout);
+    return result.net_write;
+}
+
+/// Null when nothing could be sent without waiting, for whatever reason.
+fn sendNow(handle: net.Socket.Handle, bytes: []const u8) ?usize {
+    const posix = std.posix;
+    // Only Linux heeds the flag when it sends, and macOS waits in spite of it. There the
+    // whole socket has to be told, but not for longer than this, because the standard
+    // library takes it for a bug when a socket does not wait. Nobody else uses it now.
+    const has_flag = builtin.os.tag == .linux;
+    const nonblock = @as(u32, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
+    const before = if (has_flag) 0 else posix.system.fcntl(handle, posix.F.GETFL, @as(usize, 0));
+    if (before < 0) return null;
+    if (!has_flag and posix.errno(posix.system.fcntl(handle, posix.F.SETFL, @as(usize, @intCast(before)) | nonblock)) != .SUCCESS) return null;
+    defer if (!has_flag) {
+        _ = posix.system.fcntl(handle, posix.F.SETFL, @as(usize, @intCast(before)));
+    };
+    const count = posix.system.sendto(handle, bytes.ptr, bytes.len, posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL, null, 0);
+    return if (posix.errno(count) == .SUCCESS) @intCast(count) else null;
+}
+
+/// As `readSomeWindows`.
+fn writeSomeWindows(stream: net.Stream, io: Io, bytes: []const u8, timeout: Io.Timeout) !usize {
+    const windows = std.os.windows;
+    const buffers = [1]windows.AFD.WSABUF(.@"const"){.{ .buf = bytes.ptr, .len = @intCast(@min(bytes.len, WRITE_BYTES)) }};
+    const info: windows.AFD.SEND_INFO = .{
+        .BufferArray = &buffers,
+        .BufferCount = buffers.len,
+        .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
+        .TdiFlags = .{},
+    };
+    const result = try operateWithin(io, .{ .device_io_control = .{
+        .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
+        .code = windows.IOCTL.AFD.SEND,
+        .in = @ptrCast(&info),
+    } }, timeout);
+    return switch (result.device_io_control.u.Status) {
+        .SUCCESS => result.device_io_control.Information,
+        .CONNECTION_RESET, .REMOTE_DISCONNECT, .LOCAL_DISCONNECT => error.ConnectionResetByPeer,
+        .INSUFFICIENT_RESOURCES => error.SystemResources,
+        else => |status| windows.unexpectedStatus(status),
+    };
+}
+
 /// The standard library does not wait for sockets with a time limit here. It does
 /// for the request to the driver that such a read amounts to.
 fn readSomeWindows(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !usize {
@@ -242,8 +339,9 @@ fn readSomeWindows(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout
     };
 }
 
-/// As `Io.operateTimeout`, for reads. But nothing goes on in the background after a timeout,
-/// and what was done just before it is not lost.
+/// As `Io.operateTimeout`, for reads and writes. But nothing goes on in the background
+/// after a timeout, and what was done just before it is not lost, except for a part of a
+/// write on Windows.
 pub fn operateWithin(io: Io, operation: Io.Operation, timeout: Io.Timeout) Io.OperateTimeoutError!Io.Operation.Result {
     if (timeout == .none) return io.operate(operation);
     var storage: [1]Io.Operation.Storage = undefined;
@@ -258,6 +356,7 @@ pub fn operateWithin(io: Io, operation: Io.Operation, timeout: Io.Timeout) Io.Op
             _ = std.os.windows.ntdll.NtCancelIoFile(switch (operation) {
                 .device_io_control => |own| own.file.handle,
                 .file_read_streaming => |own| own.file.handle,
+                .file_write_streaming => |own| own.file.handle,
                 else => unreachable,
             }, &status);
         }
@@ -292,24 +391,26 @@ fn readInTask(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !us
 const testing = std.testing;
 
 /// A server that takes one connection, answers the handshake, and then sends
-/// `script` as it is.
-const Peer = struct {
+/// `script` as it is. For tests here and in `daemon.zig`.
+pub const Peer = struct {
     listener: net.Server,
     script: []const u8,
     accept: enum { right, wrong } = .right,
     /// What the client sent after the handshake.
     heard: [256]u8 = undefined,
+    /// When it goes on to read after the handshake.
+    reads: ?*Io.Event = null,
 
-    fn port(self: *const Peer) u16 {
+    pub fn port(self: *const Peer) u16 {
         return self.listener.socket.address.getPort();
     }
 
-    fn init(script: []const u8) !Peer {
+    pub fn init(script: []const u8) !Peer {
         const address: net.IpAddress = .{ .ip4 = .loopback(0) };
         return .{ .listener = try address.listen(testing.io, .{}), .script = script };
     }
 
-    fn run(self: *Peer) anyerror![]const u8 {
+    pub fn run(self: *Peer) anyerror![]const u8 {
         const io = testing.io;
         const stream = try self.listener.accept(io);
         defer stream.close(io);
@@ -324,6 +425,7 @@ const Peer = struct {
         if (self.accept == .wrong) key[0] ^= 1;
         var writer = stream.writer(io, &.{});
         try writer.interface.print("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n{s}", .{ &frame.acceptKey(&key), self.script });
+        if (self.reads) |event| try event.wait(io);
         const count = try reader.interface.readSliceShort(&self.heard);
         return self.heard[0..count];
     }
@@ -343,7 +445,7 @@ test "a client reads fragments, answers a ping and closes" {
         try testing.expectEqualStrings("Hello", text.bytes);
         try testing.expectEqualStrings("\xff", (try client.receive(timeout)).bytes);
         try testing.expectError(error.ConnectionClosed, client.receive(timeout));
-        try testing.expectError(error.ConnectionClosed, client.send(.text, "late"));
+        try testing.expectError(error.ConnectionClosed, client.send(.text, "late", timeout));
     }
     var heard: []const u8 = try task.await(testing.io);
     for ([_]struct { frame.Opcode, []const u8 }{ .{ .pong, "hi" }, .{ .close, "\x03\xe9" } }) |expected| {
@@ -374,7 +476,31 @@ test "silence ends in a timeout, after which the client still works" {
     var client: Client = try .connect(testing.allocator, testing.io, peer.port(), "/", milliseconds(testing.io, 10_000));
     defer client.deinit();
     for (0..2) |_| try testing.expectError(error.Timeout, client.receive(milliseconds(testing.io, 20)));
-    try client.send(.text, "still here");
+    try client.send(.text, "still here", milliseconds(testing.io, 10_000));
+}
+
+test "a peer that does not read ends a write in time, and nothing follows half a frame" {
+    var is_reading: Io.Event = .unset;
+    var peer: Peer = try .init("\x81\x02hi");
+    peer.reads = &is_reading;
+    defer peer.listener.deinit(testing.io);
+    var task = try testing.io.concurrent(Peer.run, .{&peer});
+    defer _ = task.cancel(testing.io) catch {};
+    // More than all buffers on the way have room for.
+    const large = try testing.allocator.alloc(u8, 32 * 1024 * 1024);
+    defer testing.allocator.free(large);
+    @memset(large, 'x');
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    {
+        var client: Client = try .connect(testing.allocator, testing.io, peer.port(), "/", milliseconds(testing.io, 10_000));
+        defer client.deinit();
+        try testing.expectError(error.Timeout, client.send(.text, large, milliseconds(testing.io, 200)));
+        try testing.expect(client.is_closed);
+        for ([_]frame.Opcode{ .text, .close }) |opcode| try testing.expectError(error.ConnectionClosed, client.send(opcode, "", milliseconds(testing.io, 200)));
+    }
+    // It did not wait to say goodbye either.
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 5_000);
+    is_reading.set(testing.io);
 }
 
 test "reading in a task gives the same bytes and the same timeout" {

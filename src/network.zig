@@ -72,7 +72,7 @@ pub const Decision = union(enum) {
         }
     }
 
-    fn dupe(self: Decision, arena: Allocator) Allocator.Error!Decision {
+    pub fn dupe(self: Decision, arena: Allocator) Allocator.Error!Decision {
         return switch (self) {
             .fulfill => |own| .{ .fulfill = .{
                 .status = own.status,
@@ -302,19 +302,21 @@ fn answer(page: *Page, arena: Allocator, id: []const u8, decision: Decision) !vo
             .responseHeaders = try responseHeaders(arena, own),
             .body = try base64(arena, own.body),
         }),
-        .@"continue" => |own| try page.post("Fetch.continueRequest", .{
-            .requestId = id,
-            .url = own.url,
-            .method = own.method,
-            .headers = own.headers,
-            .postData = if (own.post_data) |bytes| try base64(arena, bytes) else null,
-        }),
-        .abort => |reason| return page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = @tagName(reason) }),
+        .@"continue" => |own| {
+            const params = .{
+                .requestId = id,
+                .url = own.url,
+                .method = own.method,
+                .headers = own.headers,
+                .postData = if (own.post_data) |bytes| try base64(arena, bytes) else null,
+            };
+            if (own.headers == null) return page.post("Fetch.continueRequest", params);
+            // The browser refuses headers that are its own business, such as `Host`, and
+            // the request would wait for ever.
+            try page.postOr("Fetch.continueRequest", params, "Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" });
+        },
+        .abort => |reason| try page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = @tagName(reason) }),
     }
-    // The browser refuses headers that are its own business, such as `Host`, and the
-    // request would wait for ever. When it did not refuse, it refuses this one instead.
-    if (decision == .@"continue" and decision.@"continue".headers != null)
-        try page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" });
 }
 
 fn responseHeaders(arena: Allocator, own: Fulfill) Allocator.Error![]const Header {
