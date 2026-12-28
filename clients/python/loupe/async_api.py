@@ -192,11 +192,18 @@ class Browser(_Closeable):
         self._handle = ""
         self._takes_pictures = False
         self._contexts: List[BrowserContext] = []
-        connection.on_end = self._forget_all
+        connection.on_end = self._on_end
 
     def _forget_all(self) -> None:
         for context in self.contexts:
             context._forget()
+
+    def _on_end(self) -> None:
+        """Also when nobody waits for `close` any more."""
+        self._forget_all()
+        # One with something left to tell stays for `stop`.
+        if self._connection.is_closing and not self._connection.failures and self in self._browsers:
+            self._browsers.remove(self)
 
     @property
     def contexts(self) -> List[BrowserContext]:
@@ -334,17 +341,22 @@ class BrowserContext(_Closeable):
         connection = self._connection
         pages = [page._handle for page in self._pages]
         if self._closing is None:
-            self._closing = connection.send("context.close", {"context": self._handle})
+            self._closing = connection.send("context.close", {"context": self._handle}, self._on_closed)
             for page in pages:
                 connection.let_go(page)
         _, error = await connection.wait(self._closing)
-        if error is None:
-            self._forget()
-        else:
-            self._closing = None
         connection.check("", error)
         for page in pages:
             connection.check(page)
+
+    def _on_closed(self, _: Any, error: Optional[Error]) -> None:
+        """Also when nobody waits for `close` any more."""
+        self._closing = None
+        if error is None:
+            self._forget()
+        else:
+            for page in self._pages:
+                page._stay()
 
     def _forget(self) -> None:
         self._closed = True
@@ -372,8 +384,11 @@ class Route:
         self.connection = connection
         self.is_decided = False
         self._is_lost = False
+        self._is_dropped = False
         self.request = Request(params)
         self._handle = params["request"]
+        #: The answer to the last decision.
+        self._reply: Any = None
 
     async def fulfill(
         self,
@@ -405,7 +420,8 @@ class Route:
         await self._decide(protocol.to_abort(error_code))
 
     def drop(self) -> None:
-        """The page is being closed, and no decision is waited for any more."""
+        """No decision is waited for any more, also not after one that is refused later."""
+        self._is_dropped = True
         if not self.is_decided:
             self.connection.post("route.decide", {"request": self._handle, "decision": protocol.to_abort("aborted")})
             self.is_decided = self._is_lost = True
@@ -415,12 +431,25 @@ class Route:
             raise Error("the page of the route has been closed", "UnknownRouteRequest")
         if self.is_decided:
             raise Error("Route is already handled!", "RouteHandled")
-        reply = self.connection.send("route.decide", {"request": self._handle, "decision": decision})
-        self.is_decided = True
+        reply = self.connection.send("route.decide", {"request": self._handle, "decision": decision}, self._on_decided)
+        self.is_decided, self._reply = True, reply
         _, error = await self.connection.wait(reply)
         if error is not None:
-            self.is_decided = error.kind != "InvalidParams"  # Then the request still waits.
             raise error
+
+    def _on_decided(self, _: Any, error: Optional[Error]) -> None:
+        """Also when the handler does not wait for it."""
+        if error is not None and error.kind == "InvalidParams":
+            self.is_decided = False  # The request still waits.
+            if self._is_dropped:
+                self.drop()
+
+    async def settle(self) -> Optional[Error]:
+        """Waits for a decision that the handler did not wait for, and gives the error of it."""
+        error = None
+        while self._reply is not None and not self._reply.done():
+            _, error = await self.connection.wait(self._reply)
+        return error
 
 
 async def _answer_route(connection: AsyncConnection, params: Mapping[str, Any]) -> None:
@@ -429,6 +458,7 @@ async def _answer_route(connection: AsyncConnection, params: Mapping[str, Any]) 
     connection.asked[params["page"]] = route
     handlers = connection.routes.get((params["page"], params["pattern"]))
     token = handled_route.set(route)
+    failure: Optional[Exception] = None
     try:
         if params["page"] in connection.closing:
             await route.abort("aborted")
@@ -437,25 +467,32 @@ async def _answer_route(connection: AsyncConnection, params: Mapping[str, Any]) 
             await route.continue_()  # It was removed a moment ago.
             return
         handler = handlers[-1]
-        await connection.settle(handler(route, route.request) if protocol.wants_request(handler) else handler(route))
+        try:
+            await connection.settle(handler(route, route.request) if protocol.wants_request(handler) else handler(route))
+        except Exception as error:
+            failure = error
+        refusal = await route.settle()
+        if failure is not None and failure.__cause__ is None and getattr(failure, "kind", "") == "RouteHandled":
+            failure.__cause__ = refusal  # Explains more than that there was a second decision.
+        failure = failure or refusal
         if not route.is_decided and not connection.is_closing:
-            raise Error(f"the route handler returned without fulfill, continue_ or abort for {route.request.url}", "RouteUndecided")
-    except BaseException as error:
-        if not route.is_decided and not connection.is_closing:
+            text = f"the route handler returned without fulfill, continue_ or abort for {route.request.url}"
+            failure = failure or Error(text, "RouteUndecided")
             try:
                 await route.abort()
             except Error:
                 pass
-        if not isinstance(error, Exception):
-            raise
-        # The daemon has already told when it did not wait any longer.
-        if getattr(error, "kind", "") in protocol.GONE:
-            return
-        if connection.gone.done():
-            raise  # No call is left to tell it, but asyncio logs it.
-        connection.failures.append((params["page"], error))
+    except Error as error:
+        failure = error
     finally:
+        route.drop()  # Whatever ended this, nobody decides any more.
         handled_route.reset(token)
+    # The daemon has already told when it did not wait any longer.
+    if failure is None or getattr(failure, "kind", "") in protocol.GONE:
+        return
+    if connection.gone.done() and not connection.tells_any:
+        raise failure  # No call is left to tell it, but asyncio logs it.
+    connection.failures.append((params["page"], failure))
 
 
 # Pages
@@ -735,14 +772,23 @@ class Page(_Closeable):
         connection = self._connection
         if self._closing is None:
             limit = to_ms(self._timeout, self._context._timeout)
-            self._closing = connection.send("page.close", {"page": self._handle, "timeoutMs": limit})
+            self._closing = connection.send("page.close", {"page": self._handle, "timeoutMs": limit}, self._on_closed)
             connection.let_go(self._handle)
         _, error = await connection.wait(self._closing)
+        connection.check(self._handle, error)
+
+    def _on_closed(self, _: Any, error: Optional[Error]) -> None:
+        """Also when nobody waits for `close` any more."""
+        self._closing = None
         if error is None:
             self._forget()
         else:
-            self._closing = None
-        connection.check(self._handle, error)
+            self._stay()
+
+    def _stay(self) -> None:
+        """It could not be closed. Its handlers are asked again, unless another `close` is still on its way."""
+        if self._closing is None and self._context._closing is None:
+            self._connection.closing.discard(self._handle)
 
     def _forget(self) -> None:
         self._closed = True

@@ -126,6 +126,144 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(errors, ["UnknownRouteRequest"])
             await self.browser.close()  # Nothing is left to tell.
 
+    def decisions(self):
+        with open(self.log, encoding="utf-8") as file:
+            return [own["params"]["decision"] for own in map(json.loads, file) if own.get("method") == "route.decide"]
+
+    async def test_a_refused_decision_that_the_handler_does_not_wait_for(self):
+        refused, late = {"fulfill": {"status": 9999}}, []
+
+        async def nothing(route):
+            pass
+
+        async def throws(route):
+            raise RangeError("oops")
+
+        async def cancels(route):
+            late[-1].cancel()
+
+        async def second(route):
+            await route.continue_()
+
+        class RangeError(Exception):
+            pass
+
+        for then, expected in ((nothing, "InvalidParams"), (throws, "oops"), (cancels, "InvalidParams"), (second, "already handled")):
+            page = await self.start(page_goto=[{"routes": [{}]}])
+
+            async def handler(route):
+                late.append(asyncio.ensure_future(route.fulfill(status=9999)))
+                await asyncio.sleep(0)
+                await then(route)
+
+            await page.route("**", handler)
+            with self.assertRaisesRegex(Exception, expected) as caught:
+                await asyncio.wait_for(page.goto("http://x.test/"), 4)
+            if then is second:
+                self.assertEqual(caught.exception.__cause__.kind, "InvalidParams")
+            self.assertEqual(self.decisions(), [refused, {"abort": "Failed"}])
+            await page.title()  # It is told once.
+        await asyncio.gather(*late, return_exceptions=True)
+
+    async def test_another_decision_after_a_refused_one_that_the_handler_does_not_wait_for(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+        late = []
+
+        async def decide(route):
+            try:
+                await route.fulfill(status=9999)
+            except protocol.Error:
+                await route.continue_()
+
+        async def handler(route):
+            late.append(asyncio.ensure_future(decide(route)))
+            await asyncio.sleep(0)
+
+        await page.route("**", handler)
+        await asyncio.wait_for(page.goto("http://x.test/"), 4)
+        await asyncio.gather(*late)
+        await page.title()
+        self.assertEqual(self.decisions(), [{"fulfill": {"status": 9999}}, {"continue": {}}])
+
+    async def test_a_decision_that_is_refused_while_the_page_is_closed(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+        page = await page.context.new_page()
+        closing = []
+
+        async def handler(route):
+            decision = asyncio.ensure_future(route.fulfill(status=9999))
+            closing.append(asyncio.ensure_future(page.close()))  # Before the refusal can come.
+            await asyncio.gather(decision, return_exceptions=True)
+            await asyncio.Event().wait()
+
+        await page.route("**", handler)
+        await asyncio.wait_for(page.goto("http://x.test/"), 4)
+        await asyncio.wait_for(closing[0], 4)
+        self.assertEqual(self.decisions(), [{"fulfill": {"status": 9999}}, {"abort": "Aborted"}])
+
+    async def test_a_refusal_is_told_although_the_page_is_closed_meanwhile(self):
+        page = await self.start(page_goto=[{"routes": [{}]}])
+        late = []
+
+        async def handler(route):
+            late.extend(map(asyncio.ensure_future, (route.fulfill(status=9999), page.close())))
+            await asyncio.sleep(0)
+
+        await page.route("**", handler)
+        loaded = await asyncio.gather(page.goto("http://x.test/"), return_exceptions=True)
+        refusal, closed = await asyncio.gather(*late, return_exceptions=True)
+        self.assertEqual({*loaded, closed}, {refusal, None})  # Whichever comes first tells it.
+        self.assertEqual(self.decisions(), [{"fulfill": {"status": 9999}}, {"abort": "Aborted"}])
+
+    async def test_a_close_that_is_canceled_still_closes(self):
+        page = await self.start(page_close=[{"sleep": 0.3}], context_close=[{"sleep": 0.3}], shutdown=[{"sleep": 0.3}])
+        browser, context, connection = self.browser, page.context, self.browser._connection
+        page = await context.new_page()  # One that does not take its context with it.
+        await page.route("**", print)
+        for own, is_gone in (
+            (page, lambda: page not in context.pages),
+            (context, lambda: not browser.contexts),
+            (browser, lambda: not browser._browsers),
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(own.close(), 0.1)
+            self.assertFalse(is_gone())
+            await self.until(is_gone)  # Nobody else asks for anything meanwhile.
+            self.assertEqual((connection.routes, connection.closing, connection.asked), ({}, set(), {}))
+            self.assertTrue(page.is_closed())
+            await own.close()
+        self.assertEqual([own for own in self.methods() if own and own.endswith(".close")], ["page.close", "context.close", "browser.close"])
+
+    async def test_a_close_that_fails_leaves_the_page_open(self):
+        failure = {"sleep": 0.3, "error": ["Timeout", "busy"]}
+        page = await self.start(page_close=[failure] * 2, context_close=[failure] * 2)
+        context, closing = page.context, self.browser._connection.closing
+        page = await context.new_page()
+        for own in (page, context):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(own.close(), 0.1)
+            self.assertEqual(closing, {"p1"})
+            await self.until(lambda: not closing)
+            self.assertIsNone(own._closing)
+            both_of = await asyncio.gather(own.close(), own.close(), return_exceptions=True)
+            self.assertEqual([error.detail for error in both_of], ["busy"] * 2)
+            self.assertEqual((page.is_closed(), closing), (False, set()))
+        self.assertEqual(await page.title(), "the title")
+        await asyncio.gather(page.close(), page.close())
+        await asyncio.gather(context.close(), context.close())
+        self.assertEqual((page.is_closed(), self.browser.contexts), (True, []))
+
+    async def test_a_context_that_stays_open_while_its_page_is_closed(self):
+        page = await self.start(context_close=[{"error": ["Timeout", "busy"]}], page_close=[{"sleep": 0.3}])
+        context, closing = await self.browser.new_context(), self.browser._connection.closing
+        page = await context.new_page()
+        failing, closed = asyncio.ensure_future(context.close()), asyncio.ensure_future(page.close())
+        with self.assertRaisesRegex(protocol.TimeoutError, "busy"):
+            await failing
+        self.assertEqual(closing, {"p1"})
+        await closed
+        self.assertEqual((page.is_closed(), closing), (True, set()))
+
     async def test_the_loop_goes_on_while_a_call_waits(self):
         page = await self.start(page_title=[{"sleep": 0.5}])
         task = asyncio.ensure_future(page.title())
@@ -161,6 +299,22 @@ class OnlySyncTest(unittest.TestCase):
 
             page.route("**", handler)
             with self.assertRaisesRegex(sync_api.Error, "cannot be async"):
+                page.goto("http://x.test/")
+
+    def test_a_handler_that_fails_after_the_daemon_has_died(self):
+        script = json.dumps({"page.goto": [{"routes": [{}]}]})
+        with sync_api.sync_playwright() as p:
+            page = p.chromium.launch(loupe_path=[sys.executable, MOCK, os.devnull, script]).new_page()
+
+            def handler(route):
+                page._connection.process.kill()
+                with self.assertRaises(sync_api.Error):
+                    while True:
+                        route.fulfill(status=99)
+                raise ValueError("mine")
+
+            page.route("**", handler)
+            with self.assertRaisesRegex(ValueError, "mine"):
                 page.goto("http://x.test/")
 
     def test_an_error_from_elsewhere_loses_nothing(self):
