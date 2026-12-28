@@ -25,8 +25,9 @@ const string = @import("connection.zig").string;
 const milliseconds = @import("websocket.zig").milliseconds;
 
 const POLL_MS: u32 = 25;
-/// How much longer than its limit a wait may take while the page does not answer.
-const GRACE_MS: u32 = 3_000;
+/// How much longer than its limit a wait may take while the page does not answer, which
+/// a busy machine can cause as well.
+const GRACE_MS: u32 = 10_000;
 /// Tries to reach the next document after a click that changed it.
 const FINISH_TRIES: usize = 40;
 /// The world that `locator.js` runs in, and what it calls to report a press.

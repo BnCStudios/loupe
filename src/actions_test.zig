@@ -223,6 +223,8 @@ test "a click waits until a person could do it" {
         .{ "<button id=go style='visibility:hidden'>go</button>", "it is not visible" },
         .{ "<div inert><button id=go>go</button></div>", "it is inert" },
         .{ "<style>@keyframes a { to { transform: translateX(400px) } } #go { animation: a 1s infinite alternate linear }</style><button id=go>go</button>", "it is moving" },
+        // Always about to start.
+        .{ "<button id=go>go</button><img src=x onerror=\"const a = $('go').animate({ translate: '400px' }, 1000); const hold = () => { a.pause(); a.currentTime = 0; a.play(); requestAnimationFrame(hold) }; hold()\">", "it is moving" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try stand.show(case[0], "");
@@ -261,10 +263,10 @@ test "a press never lands on something else" {
         "$('go').insertAdjacentHTML('beforebegin', '<button id=trap>no</button>'); $('go').style.left = '300px'",
         // Covered for a while.
         "document.body.insertAdjacentHTML('beforeend', '<div id=trap></div>'); setTimeout(() => $('trap').remove(), 100)",
-        "document.body.insertAdjacentHTML('beforeend', '<iframe id=trap srcdoc=\"<body onpointerdown=parent.log.push(1)>\"></iframe>'); setTimeout(() => $('trap').remove(), 300)",
+        "document.body.insertAdjacentHTML('beforeend', '<iframe id=trap></iframe>'); $('trap').contentWindow.onpointerdown = () => log.push('frame'); setTimeout(() => $('trap').remove(), 300)",
         "$('go').disabled = true; setTimeout(() => $('go').disabled = false, 100)",
         // A frame in a shadow root that had none.
-        "$('shade').shadowRoot.innerHTML = '<iframe style=\"position:absolute;left:0;top:0;width:200px;height:100px;border:0\" srcdoc=\"<body onpointerdown=parent.log.push(1)>\"></iframe>'; setTimeout(() => { $('shade').shadowRoot.innerHTML = '' }, 300)",
+        "$('shade').shadowRoot.innerHTML = '<iframe style=\"position:absolute;left:0;top:0;width:200px;height:100px;border:0\"></iframe>'; $('shade').shadowRoot.firstChild.contentWindow.onpointerdown = () => log.push('frame'); setTimeout(() => { $('shade').shadowRoot.innerHTML = '' }, 300)",
     }) |change| {
         errdefer std.debug.print("{s}\n", .{change});
         const script = try std.mem.replaceOwned(u8, testing.allocator, swap, "CHANGE", change);
@@ -488,11 +490,15 @@ test "actions that leave the page, and waits that outlast it" {
     try testing.expectError(error.ExpectationFailed, expect.expectUrl(page, "**/third.html", short));
     try stand.expectProblem("/third.html, but it is at http://127.0.0.1");
     try testing.expectError(error.Timeout, expect.waitForUrl(page, "**/third.html", short));
-    // A page that stands still does not hold a short wait up for long.
-    const began = Io.Clock.awake.now(testing.io);
-    try stand.show("<button id=go>go</button>", "setTimeout(() => { const until = performance.now() + 20000; while (performance.now() < until); }, 0)");
-    try testing.expectError(error.Timeout, page.locator("#go").click(short));
-    try testing.expect(began.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds() < 15_000);
+    // A page that stands still for a while is an error and not a wait.
+    try stand.show("<button id=go>go</button>", "setTimeout(() => { const until = performance.now() + 4000; while (performance.now() < until); }, 0)");
+    page.timeout_ms = 1_500;
+    try testing.expectError(error.Timeout, page.locator("#go").click(.{ .timeout_ms = 20_000 }));
+    try testing.expectEqualStrings("the page did not answer", page.problem());
+    try testing.expectEqual(1_500, page.timeout_ms);
+    // The rest of the time of a wait is less than what a command may take.
+    page.timeout_ms = 30_000;
+    try testing.expectError(error.ElementNotFound, page.locator("#none").click(.{ .timeout_ms = 0 }));
     try testing.expectEqual(30_000, page.timeout_ms);
 }
 

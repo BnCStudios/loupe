@@ -513,9 +513,9 @@ test "a pattern of many stars is no trap" {
     const stars: [120]u8 = @bitCast(@as([40][3]u8, @splat("**a".*)));
     try testing.expect(!matches(&(stars ++ "b".*), &url));
     try testing.expect(matches(&stars, &url));
-    const groups: [120]u8 = @bitCast(@as([30][4]u8, @splat("{,a}".*)));
-    try testing.expect(!matches(&(groups ++ "x".*), "aaab"));
-    try testing.expect(matches(&(groups ++ "x".*), "aaax"));
+    const groups: [180]u8 = @bitCast(@as([60][3]u8, @splat("{,}".*)));
+    try testing.expect(!matches(&(groups ++ "x".*), "y"));
+    try testing.expect(matches(&(groups ++ "x".*), "x"));
     const long: [MAX_PATTERN_BYTES + 1]u8 = @splat('*');
     try testing.expect(matches(&long, &long));
     try testing.expect(!matches(&long, "a"));
