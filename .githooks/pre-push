@@ -26,5 +26,10 @@ while read -r local_ref local_oid _; do
 done
 [ "$has_commits" -eq 1 ] || exit 0
 
+# The audit reads the working tree, so a file that is not pushed can make it pass.
+untracked="$(git ls-files --others --exclude-standard)"
+[ -z "$untracked" ] || fail "these files are not tracked, commit, ignore or remove them:
+$untracked"
+
 command -v "$ZIG" >/dev/null 2>&1 || fail "zig is not on PATH"
 "$ZIG" build audit -j2 --summary all </dev/null
