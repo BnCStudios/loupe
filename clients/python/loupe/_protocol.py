@@ -108,12 +108,15 @@ def encode(id: int, method: str, params: Mapping[str, Any], limits: Mapping[str,
 
 def _depth(text: str) -> int:
     """How deep a JSON text is nested."""
+    # Without its escapes, a string needs no group that repeats, for which `re` would keep a hundred bytes each time.
+    text = text.replace("\\\\", "").replace('\\"', "")
     depth = deepest = 0
-    for part in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[{]|[\]}]', text):
-        if part[0] in "[{":
+    for part in re.finditer(r'"[^"]*"|[\[{]|[\]}]', text):
+        char = text[part.start()]
+        if char in "[{":
             depth += 1
             deepest = max(deepest, depth)
-        elif part[0] in "]}":
+        elif char in "]}":
             depth -= 1
     return deepest
 

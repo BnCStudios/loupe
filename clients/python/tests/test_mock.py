@@ -201,6 +201,39 @@ class PureTest(unittest.TestCase):
         made = __import__("make_sync").make_sync((package / "async_api.py").read_text("utf-8"))
         self.assertEqual((package / "sync_api.py").read_text("utf-8"), made)
 
+    def test_how_deep_a_value_is(self):
+        for value, depth in (
+            (1, 0), ([], 1), ([[], {"a": [1]}, []], 3), ("[[", 0), (['"[['], 1), (["\\", [], '\\"[', "\n\\"], 2), (["\\\\\"[", {"\\": "]\\"}], 2),
+        ):  # fmt: skip
+            self.assertEqual(protocol._depth(json.dumps(value)), depth, value)
+
+    def test_the_memory_for_a_large_body(self):
+        program = """if True:
+            import sys
+            from loupe import _protocol as protocol
+
+            def peak():
+                if sys.platform == "win32":
+                    import ctypes
+                    from ctypes import wintypes
+                    sizes = (ctypes.c_size_t * 10)()  # PROCESS_MEMORY_COUNTERS, whose first two fields share one of these.
+                    kernel = ctypes.WinDLL("kernel32")
+                    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+                    kernel.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+                    assert kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), sizes, 72)
+                    return sizes[1]
+                import resource
+                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+            before = peak()
+            for char in ("x", "\\n", '"', "\\\\"):
+                protocol.encode(1, "route.decide", {"body": char * 3_000_000}, {"depth": 128})
+            print((peak() - before) >> 20)
+        """
+        done = subprocess.run([sys.executable, "-c", program], cwd=str(both.HERE.parent), capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertLess(int(done.stdout), 80)  # Megabytes. A hundred bytes for each character would be 300.
+
     def test_functions(self):
         for source in (
             "() => 5", "x => x", "async x => x", "async () => 1", "(a, b) => a", "function () {}", "async function f() {}", "({ a, b }) => a", "(a = ')') => a",
