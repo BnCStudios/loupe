@@ -4,6 +4,7 @@
   "use strict";
   const world = (globalThis.loupe ??= { target: null, guard: null });
   const FRAME_MS = 100;
+  const STALLED_TRIES = 10;
   const PREVIEWS = 3;
 
   const normalize = (text) => text.replace(/\s+/g, " ").trim();
@@ -307,13 +308,14 @@
     return { reason };
   };
 
-  /// The next animation frame. They can stop in a tab that is not in front.
+  /// Waits for the next animation frame, and says whether there was one. They can stop in
+  /// a tab that is not in front.
   const frame = () =>
     new Promise((done) => {
-      const timer = setTimeout(done, FRAME_MS);
+      const timer = setTimeout(done, FRAME_MS, false);
       requestAnimationFrame(() => {
         clearTimeout(timer);
-        done();
+        done(true);
       });
     });
   const isStill = async (element) => {
@@ -323,8 +325,13 @@
     };
     const first = box();
     for (let count = 0; count < 2; count++) {
-      await frame();
+      const isShowing = await frame();
       if (box() !== first) return false;
+      // An animation stands where it is for some frames before it runs, and as long as
+      // there are none. If they never come, that is not waited for without end.
+      const isUnsure = someAbove(element, (node) =>
+        node.getAnimations().some(({ pending, playState }) => pending || (!isShowing && playState === "running")));
+      if (isUnsure && (isShowing || request.attempt < STALLED_TRIES)) return false;
     }
     return true;
   };

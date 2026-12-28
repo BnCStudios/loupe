@@ -566,13 +566,17 @@ test "requests are answered, changed and stopped" {
     try page.waitForFunction("window.has_failed", 10_000);
     try testing.expectEqual(0, stand.server.requestCount("/fails"));
 
-    const entries = try router.requests(arena);
+    var entries: std.ArrayList(network.Entry) = .empty;
+    for (try router.requests(arena)) |entry| {
+        // Comes when Chrome likes.
+        if (!std.mem.endsWith(u8, entry.url, "/favicon.ico")) try entries.append(arena, entry);
+    }
     try testing.expectEqual(0, router.dropped);
-    try testing.expectStringEndsWith(entries[0].url, "/api.json");
-    try testing.expectEqual(network.Outcome.fulfilled, entries[0].outcome);
-    try testing.expectEqualStrings("XHR", entries[0].resource_type);
-    try testing.expectEqual(network.Outcome.aborted, entries[1].outcome);
-    try testing.expectEqual(network.Outcome.continued, entries[3].outcome);
+    try testing.expectStringEndsWith(entries.items[0].url, "/api.json");
+    try testing.expectEqual(network.Outcome.fulfilled, entries.items[0].outcome);
+    try testing.expectEqualStrings("XHR", entries.items[0].resource_type);
+    try testing.expectEqual(network.Outcome.aborted, entries.items[1].outcome);
+    try testing.expectEqual(network.Outcome.continued, entries.items[3].outcome);
 
     // Those that wait when the router ends are answered, and so is what comes after.
     stand.server.clearRequests();
