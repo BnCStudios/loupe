@@ -23,8 +23,9 @@ test "the page counts clicks" {
     try page.navigate(url);
     try page.waitForFunction("window.ready", 5_000);
 
-    try page.clickSelector("#add");
-    try page.dispatchKey("Enter", "Enter"); // The button has the focus now.
+    const add = page.getByRole("button", .{ .name = "+" });
+    try add.click(.{});
+    try add.press("Enter", .{});
     const count = try page.eval(u32, "window.count");
     defer count.deinit();
     try std.testing.expectEqual(2, count.value);
