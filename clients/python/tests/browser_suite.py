@@ -10,14 +10,14 @@ import time
 import unittest
 from pathlib import Path
 
-from both import run
+from both import flags, run
 from fixture_server import serve
 
 from loupe.async_api import Error, TimeoutError, async_playwright, expect
 
 
 
-@unittest.skipUnless(os.environ.get("LOUPE_BIN"), "LOUPE_BIN does not name a loupe")
+@unittest.skipUnless(flags.loupe_bin, "--loupe-bin does not name a loupe")
 class BrowserTest(unittest.TestCase):
     """All tests share a browser, and those that end one start their own."""
 
@@ -42,7 +42,7 @@ class BrowserTest(unittest.TestCase):
 
     @staticmethod
     async def launch(p, **options):
-        return await p.chromium.launch(chromium_sandbox=False if os.environ.get("LOUPE_NO_SANDBOX") else None, **options)
+        return await p.chromium.launch(loupe_path=flags.loupe_bin, chromium_sandbox=False if flags.no_sandbox else None, **options)
 
     async def start(self, path="/", **options):
         """A page at a path of the server."""
@@ -93,7 +93,7 @@ class BrowserTest(unittest.TestCase):
     async def test_a_browser_that_does_not_exist(self):
         async with async_playwright() as p:
             with self.assertRaisesRegex(Error, "BrowserNotFound") as caught:
-                await p.chromium.launch(executable_path=self.folder / "no-chrome", timeout=5000)
+                await p.chromium.launch(loupe_path=flags.loupe_bin, executable_path=self.folder / "no-chrome", timeout=5000)
             self.assertEqual(caught.exception.kind, "BrowserNotFound")
 
     async def test_a_browser_that_already_runs(self):
@@ -101,7 +101,7 @@ class BrowserTest(unittest.TestCase):
         ports = list(self.profiles.glob("**/DevToolsActivePort"))
         self.assertEqual(len(ports), 1, ports)
         port, path = ports[0].read_text("utf-8").split()
-        other = await self.playwright.chromium.connect_over_cdp(f"ws://127.0.0.1:{port}{path}", timeout=5000)
+        other = await self.playwright.chromium.connect_over_cdp(f"ws://127.0.0.1:{port}{path}", loupe_path=flags.loupe_bin, timeout=5000)
         self.assertEqual(len(other.contexts), 1)
         its = await other.contexts[0].new_page()
         self.assertNotEqual(await its.evaluate("[innerWidth, innerHeight]"), [1280, 720])

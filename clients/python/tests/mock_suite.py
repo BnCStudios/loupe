@@ -555,19 +555,11 @@ class ErrorTest(MockTest):
             ):
                 with self.assertRaisesRegex(Error, message):
                     await p.chromium.launch(loupe_path=command)
-            old = {name: os.environ.pop(name, None) for name in ("LOUPE_BIN", "PATH")}
-            try:
-                os.environ["PATH"] = str(self.folder)
-                with self.assertRaisesRegex(Error, "there is no loupe: .*LOUPE_BIN"):
+            with mock.patch.dict(os.environ, {"PATH": str(self.folder)}):
+                with self.assertRaisesRegex(Error, "there is no loupe: .*loupe_path.*PATH"):
                     await p.chromium.launch()
-                os.environ["LOUPE_BIN"] = str(self.folder / "not-here")
                 with self.assertRaisesRegex(Error, "not-here"):
-                    await p.chromium.launch()
-            finally:
-                for name, value in old.items():
-                    os.environ.pop(name, None)
-                    if value is not None:
-                        os.environ[name] = value
+                    await p.chromium.launch(loupe_path=self.folder / "not-here")
 
     async def test_a_daemon_that_does_not_answer_is_ended(self):
         silent = [sys.executable, "-c", "import time; time.sleep(60)"]

@@ -28,7 +28,7 @@ async with async_playwright() as p:
 
     pip install ./clients/python
 
-The `loupe` program is not part of it. `launch(loupe_path=...)` names it, or else the variable `LOUPE_BIN`, or else it is
+The `loupe` program is not part of it. `launch(loupe_path=...)` names it, or else it is
 looked for in `PATH`. Each browser has a daemon of its own, which ends with the browser, and also when the program ends
 without closing it.
 
@@ -113,7 +113,7 @@ The tests need nothing but Python, and the second ones a loupe and a Chromium to
 run in both flavours. In `clients/python`:
 
     python -m unittest discover -s tests -p "test_mock.py"
-    LOUPE_BIN=../../zig-out/bin/loupe python -m unittest discover -s tests -p "test_browser.py"
+    python tests/test_browser.py --loupe-bin ../../zig-out/bin/loupe
 
-On Windows the program is `loupe.exe`. `CHROME` names the Chromium. Set `LOUPE_NO_SANDBOX=1` where its sandbox cannot
-work. Without `LOUPE_BIN` the second ones are skipped.
+On Windows the program is `loupe.exe`. `CHROME` names the Chromium. Pass `--no-sandbox` where its sandbox cannot
+work. Without `--loupe-bin` the second ones are skipped.

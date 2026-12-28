@@ -18,7 +18,7 @@ export interface LaunchOptions extends TimeoutOptions {
   headless?: true;
   /** How loupe talks to the browser. With `pipe` no port is open, but not every system has it. */
   transport?: "websocket" | "pipe";
-  /** The loupe program, or an array of a program and its first arguments. Otherwise `LOUPE_BIN`, or `loupe` in `PATH`. */
+  /** The loupe program, or an array of a program and its first arguments. Otherwise `loupe` in `PATH`. */
   loupePath?: string | readonly string[];
   /** Whether errors of locators and of `expect` get a `screenshot`. */
   failureScreenshots?: boolean;

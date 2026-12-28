@@ -17,7 +17,7 @@ await expect(page.getByTestId("greeting")).toContainText(/ada/i);
 await browser.close();
 ```
 
-Each `launch()` starts a loupe of its own, and `browser.close()` ends it. It takes `loupePath` from the options, or else `LOUPE_BIN`, or
+Each `launch()` starts a loupe of its own, and `browser.close()` ends it. It takes `loupePath` from the options, or
 else `loupe` from `PATH`. A loupe that does not answer is ended five seconds after the `timeout` of the launch. When your program ends without `close()`, loupe and the browser end as well.
 
 ## What there is
@@ -79,7 +79,7 @@ await page.click("#save").catch((error) => {
 
     npm test                  # against a made-up daemon, runs anywhere
     npm run test:types        # fetches TypeScript with npx
-    LOUPE_BIN=../../zig-out/bin/loupe npm run test:parity
+    npm run test:parity -- --loupe-bin ../../zig-out/bin/loupe
 
-The last one needs loupe and a Chromium or Chrome, which `CHROME` can name, and is skipped without `LOUPE_BIN`. With `LOUPE_NO_SANDBOX=1` it turns the sandbox
+The last one needs loupe and a Chromium or Chrome, which `CHROME` can name, and is skipped without `--loupe-bin`. With `--no-sandbox` it turns the sandbox
 off, for systems that do not let Chromium have one.

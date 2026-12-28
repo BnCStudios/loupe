@@ -11,8 +11,7 @@ const usage =
     \\loupe-mcp: an MCP server on stdin and stdout that gives agents a headless Chromium.
     \\
     \\  --chrome PATH       the Chromium to start; else CHROME, or the first one found
-    \\  --no-sandbox        needed as root and in containers; only for pages that you trust.
-    \\                      LOUPE_NO_SANDBOX=1 does the same
+    \\  --no-sandbox        needed as root and in containers; only for pages that you trust
     \\  --profile-dir DIR   where profiles are made, and removed again; else the temporary directory
     \\  --pipe              talk to Chromium over pipes, so that no port is open
     \\  --version           print the version
@@ -31,7 +30,6 @@ pub fn main(init: std.process.Init) !u8 {
     const errors = &stderr.interface;
 
     var launch: loupe.LaunchOptions = .{
-        .has_no_sandbox = std.mem.eql(u8, init.environ_map.get("LOUPE_NO_SANDBOX") orelse "", "1"),
         .profile_parent = try std.fs.path.join(arena, &.{ temporary(init.environ_map), "loupe-mcp" }),
         .log = errors,
     };

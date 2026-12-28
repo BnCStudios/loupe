@@ -1,5 +1,6 @@
 """Runs a suite that is written for asyncio a second time without its `async` and `await`, against loupe.sync_api."""
 
+import argparse
 import asyncio
 import atexit
 import functools
@@ -20,6 +21,8 @@ RULES = (
     (r"\basyncio\.sleep\b", "time.sleep"),
 )
 
+#: What `test_browser.py` was started with. Under `unittest discover` there is no loupe.
+flags = argparse.Namespace(loupe_bin=None, no_sandbox=False)
 
 loop = asyncio.new_event_loop()  # The same one for all tests, which can share a browser that way.
 atexit.register(loop.close)

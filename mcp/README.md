@@ -34,7 +34,7 @@ How the browser is started is for the command line, and not for scripts:
 | Option | |
 |---|---|
 | `--chrome PATH` | the Chromium to start; else `CHROME`, or the first one found |
-| `--no-sandbox`, or `LOUPE_NO_SANDBOX=1` | as root and in containers, and only for pages that you trust |
+| `--no-sandbox` | as root and in containers, and only for pages that you trust |
 | `--profile-dir DIR` | where profiles are made and removed again; else the temporary directory |
 | `--pipe` | talk to Chromium over pipes, so that no port is open |
 
