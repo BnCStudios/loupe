@@ -497,6 +497,7 @@ const Daemon = struct {
         self.browser = null;
         defer if (self.page) |entry| {
             entry.page.timeout_ms = self.page_timeout_ms;
+            entry.page.session.deadline = .none;
             self.page = null;
         };
         if (!self.is_initialized and !std.mem.eql(u8, request.method, "initialize")) {
@@ -588,6 +589,7 @@ const Daemon = struct {
         entry.unpause();
         self.page_timeout_ms = entry.page.timeout_ms;
         if (timeout_ms) |limit| entry.page.timeout_ms = limit;
+        entry.page.session.deadline = milliseconds(self.io, entry.page.timeout_ms);
         if (entry.unheard) |err| {
             entry.unheard = null;
             return err;
@@ -670,7 +672,8 @@ const Daemon = struct {
             .postData = if (is_text) request.post_data else null,
             .postDataBase64 = if (is_text) null else try encodeBase64(arena, body),
         });
-        const timeout = milliseconds(self.io, route.timeout_ms);
+        // The request that is worked on may have less time than the route.
+        const timeout = websocket.atMost(self.io, route.page.page.session.deadline, route.timeout_ms);
         var is_first = true;
         const reason: network.AbortReason, const kind: []const u8 = while (true) : (is_first = false) {
             // With a full inbox nothing below ever waits.
@@ -701,22 +704,22 @@ const Daemon = struct {
     /// everything else is set aside. Only the decision itself is kept in `result_arena`,
     /// because any number of items may come before it.
     fn takeDecision(self: *Daemon, result_arena: Allocator, id: []const u8, item: Item) !?network.Decision {
+        // Without memory for it the line has no answer, and the client would wait in vain.
+        errdefer self.is_over = true;
+        var is_kept = false;
+        defer if (!is_kept) item.deinit(self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const request = request: {
             if (!isDecision(arena, item)) break :request null;
-            break :request try self.parse(arena, item) orelse {
-                item.deinit(self.gpa);
-                return null;
-            };
+            break :request try self.parse(arena, item) orelse return null;
         } orelse {
-            errdefer item.deinit(self.gpa);
             try self.deferred.pushBack(self.gpa, item);
+            is_kept = true;
             self.deferred_bytes += item.size();
             return null;
         };
-        defer item.deinit(self.gpa);
         var decoder: Decoder = .{ .arena = arena };
         try decoder.path.appendSlice(arena, "params");
         const outcome = decoder.decode(DecideParams, request.params);
@@ -1448,12 +1451,14 @@ const Waiting = struct {
     out: Io.Writer.Allocating,
     is_stopping: std.atomic.Value(bool) = .init(false),
     entry: PageEntry = .{ .number = 4, .page = undefined, .owner = undefined },
+    session: connection.Session = .{ .connection = undefined },
     daemon: Daemon = undefined,
     route: Route = undefined,
 
     fn init(self: *Waiting, options: Options, timeout_ms: u32) void {
         self.* = .{ .environ = .init(testing.allocator), .out = .init(testing.allocator) };
         self.daemon = .{ .gpa = testing.allocator, .io = testing.io, .environ_map = &self.environ, .inbox = &self.inbox, .out = &self.out.writer, .options = options, .is_stopping = &self.is_stopping, .is_initialized = true };
+        self.entry.page = .{ .gpa = testing.allocator, .io = testing.io, .session = &self.session, .timeout_ms = 1, .error_arena = .init(testing.allocator) };
         self.route = .{ .daemon = &self.daemon, .page = &self.entry, .pattern = @constCast("**/api"), .timeout_ms = timeout_ms };
     }
 
@@ -1520,6 +1525,7 @@ test "a route without a decision is aborted and reported" {
     const arena = arena_state.allocator();
     for ([_]struct { usize, bool, network.AbortReason, []const u8 }{
         .{ 0, false, .TimedOut, "Timeout" },
+        .{ 1, false, .TimedOut, "Timeout" },
         .{ 0, true, .Aborted, "InputEnded" },
         .{ 4, false, .Aborted, "TooManyRequests" },
     }) |case| {
@@ -1578,6 +1584,35 @@ test "a route ends in time, however much the client has to say" {
     const start: Io.Clock.Timestamp = .now(testing.io, .awake);
     try testing.expectEqual(.TimedOut, (try waiting.decide(arena_state.allocator())).abort);
     try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 2_500);
+}
+
+test "a route waits no longer than the request that is worked on" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var waiting: Waiting = undefined;
+    waiting.init(.{}, 10_000);
+    defer waiting.deinit();
+    waiting.session.deadline = milliseconds(testing.io, 50);
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectEqual(.TimedOut, (try waiting.decide(arena_state.allocator())).abort);
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 5_000);
+}
+
+test "a line that finds no memory while a route waits ends the daemon" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ "page.other", "route.decide" }) |method| {
+        var waiting: Waiting = undefined;
+        waiting.init(.{}, 10_000);
+        defer waiting.deinit();
+        try waiting.say(try std.fmt.allocPrint(arena_state.allocator(), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\"}}", .{method}));
+        const gpa = waiting.daemon.gpa;
+        defer waiting.daemon.gpa = gpa;
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        waiting.daemon.gpa = failing.allocator();
+        try testing.expectError(error.OutOfMemory, waiting.decide(arena_state.allocator()));
+        try testing.expect(waiting.daemon.is_over);
+    }
 }
 
 /// A browser that is only the other end of two pipes, and has an answer to everything.

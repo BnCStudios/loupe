@@ -302,19 +302,15 @@ fn answer(page: *Page, arena: Allocator, id: []const u8, decision: Decision) !vo
             .responseHeaders = try responseHeaders(arena, own),
             .body = try base64(arena, own.body),
         }),
-        .@"continue" => |own| {
-            const params = .{
-                .requestId = id,
-                .url = own.url,
-                .method = own.method,
-                .headers = own.headers,
-                .postData = if (own.post_data) |bytes| try base64(arena, bytes) else null,
-            };
-            if (own.headers == null) return page.post("Fetch.continueRequest", params);
-            // The browser refuses headers that are its own business, such as `Host`, and
-            // the request would wait for ever.
-            try page.postOr("Fetch.continueRequest", params, "Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" });
-        },
+        // The browser refuses headers that are its own business, such as `Host`, and some
+        // addresses, and the request would wait for ever.
+        .@"continue" => |own| try page.postOr("Fetch.continueRequest", .{
+            .requestId = id,
+            .url = own.url,
+            .method = own.method,
+            .headers = own.headers,
+            .postData = if (own.post_data) |bytes| try base64(arena, bytes) else null,
+        }, "Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" }),
         .abort => |reason| try page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = @tagName(reason) }),
     }
 }

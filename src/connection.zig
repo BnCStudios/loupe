@@ -68,6 +68,9 @@ pub const Transport = union(enum) {
     }
 };
 
+/// The code of the browser for a session that it does not know, or not any more.
+const SESSION_NOT_FOUND = -32001;
+
 /// Something that a command makes in the browser. When the reply comes after
 /// nobody waits any more, it is removed again.
 pub const Made = enum { context, target };
@@ -310,7 +313,9 @@ pub const Connection = struct {
         if (pending.session != session) {
             // It is the answer to something else, unless the browser itself says that it
             // does not know the session any more.
-            if (session != &self.root or member(try parse(Value, arena, bytes), "error") == null) return;
+            const refusal = member(try parse(Value, arena, bytes), "error");
+            if (session != &self.root or integer(member(refusal, "code")) != SESSION_NOT_FOUND) return;
+            pending.session.end(.closed);
         }
         switch (pending.state) {
             .waiting => {
@@ -379,6 +384,9 @@ pub const Session = struct {
     id: []u8 = &.{},
     target: []u8 = &.{},
     state: enum { open, crashed, closed } = .open,
+    /// When whatever the session is used for has to be done. Events that were kept go on
+    /// waiting from then on, so that those that take long do not add up.
+    deadline: Io.Timeout = .none,
     /// What was said about the last call that failed.
     problem: []u8 = &.{},
     /// The number that the browser gave for that, if it was the browser.
@@ -512,13 +520,16 @@ pub const Session = struct {
         const deadline = timeout.toDeadline(self.connection.io);
         var has_read = false;
         while (true) : (has_read = true) {
-            _ = try self.deliver(listener);
+            _ = try self.deliver(deadline, listener);
+            // The reply came after them.
+            if (self.queue.len > 0) return error.Timeout;
             if (self.connection.takeReply(id)) |bytes| {
                 defer self.connection.gpa.free(bytes);
                 const reply = try parse(Value, arena, bytes);
                 if (member(reply, "error")) |refusal| {
                     try self.setProblem(string(member(refusal, "message")) orelse "no reason given");
                     self.problem_code = integer(member(refusal, "code"));
+                    try self.check();
                     return error.BrowserRefused;
                 }
                 return member(reply, "result") orelse error.UnexpectedReply;
@@ -533,24 +544,29 @@ pub const Session = struct {
     /// Sends a command and waits for its result, as `wait` does. Events that were
     /// kept come first, and nothing is sent when one of them is an error.
     pub fn call(self: *Session, arena: Allocator, method: []const u8, params: anytype, timeout: Io.Timeout, listener: anytype) !Value {
-        _ = try self.deliver(listener);
         const deadline = timeout.toDeadline(self.connection.io);
+        _ = try self.deliver(deadline, listener);
+        if (self.queue.len > 0) return error.Timeout;
         return self.wait(arena, try self.send(method, params, deadline), deadline, listener);
     }
 
     /// Hands events to `listener`, and waits for some if there are none. There may be
     /// some each time, so that who calls it again and again has to look at the time.
     pub fn step(self: *Session, timeout: Io.Timeout, listener: anytype) !void {
-        if (try self.deliver(listener) > 0) return;
+        const deadline = timeout.toDeadline(self.connection.io);
+        if (try self.deliver(deadline, listener) > 0) return;
+        if (self.queue.len > 0) return error.Timeout;
         try self.check();
-        _ = try self.connection.receive(self, timeout, listener);
+        _ = try self.connection.receive(self, deadline, listener);
     }
 
     /// Hands what is already there to `listener`. Only if that is no event of this
     /// session, waits for one until the time is up. Returns whether there was any.
     pub fn pump(self: *Session, timeout: Io.Timeout, listener: anytype) !bool {
         const deadline = timeout.toDeadline(self.connection.io);
-        var count = try self.deliver(listener);
+        var count = try self.deliver(.none, listener);
+        // Those that are left come before any new one.
+        if (self.queue.len > 0) return true;
         var reads: usize = 0;
         while (true) : (reads += 1) {
             try self.check();
@@ -568,12 +584,15 @@ pub const Session = struct {
         return count > 0;
     }
 
-    /// Hands over the events that were kept, and returns how many there were.
-    fn deliver(self: *Session, listener: anytype) !usize {
+    /// Hands over the events that were kept, and returns how many. The rest stays when the
+    /// time is up.
+    fn deliver(self: *Session, timeout: Io.Timeout, listener: anytype) !usize {
         defer self.assertInvariants();
-        const gpa = self.connection.gpa;
+        const connection = self.connection;
+        const gpa = connection.gpa;
         var count: usize = 0;
         while (self.queue.front()) |bytes| : (count += 1) {
+            if (isOver(connection.io, timeout) or isOver(connection.io, self.deadline)) return count;
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
             const message: Value = if (@TypeOf(listener) == void) .null else parse(Value, arena_state.allocator(), bytes) catch |err| message: {
@@ -991,14 +1010,16 @@ test "a reply only counts for the session that was asked" {
     const one = try rig.connection.addSession("S1", "T1");
     _ = try rig.connection.addSession("S2", "T2");
     try rig.loop.write("{\"id\":1,\"result\":{\"v\":\"other\"},\"sessionId\":\"S2\"}\x00" ++
+        "{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"browser\"}}\x00" ++
         "{\"id\":1,\"error\":{\"message\":\"other\"},\"sessionId\":\"S2\"}\x00" ++
         "{\"id\":1,\"result\":{\"v\":\"browser\"}}\x00" ++
         "{\"id\":1,\"result\":{\"v\":\"own\"},\"sessionId\":\"S1\"}\x00");
     try testing.expectEqualStrings("own", string(member(try one.call(arena, "A.a", struct {}{}, soon(), {}), "v")).?);
     // The browser says without a session that it does not know that one.
     try rig.loop.write("{\"id\":2,\"error\":{\"code\":-32001,\"message\":\"Session with given id not found.\"}}\x00");
-    try testing.expectError(error.BrowserRefused, one.call(arena, "A.a", struct {}{}, soon(), {}));
+    try testing.expectError(error.PageClosed, one.call(arena, "A.a", struct {}{}, soon(), {}));
     try testing.expectEqualStrings("Session with given id not found.", one.problem);
+    try testing.expectError(error.PageClosed, one.post("A.a", struct {}{}));
 }
 
 test "another command is sent if the first is refused, and only then" {
@@ -1138,6 +1159,38 @@ test "a wait ends in time, however much is already there" {
     // All of them would take 4 seconds.
     const last = session.connection.transport.pipe.incoming.items;
     try testing.expect(last.len > 0);
+}
+
+test "events that take long do not add up, and none of them is lost" {
+    var rig: Rig = try .init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const session = try rig.connection.addSession("S", "T");
+    const Slow = struct {
+        count: usize = 0,
+
+        pub fn onEvent(self: *@This(), _: []const u8, _: ?Value) !void {
+            self.count += 1;
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+        }
+    };
+    var slow: Slow = .{};
+    for (0..100) |_| session.keepEvent("E.e", "{\"method\":\"E.e\",\"sessionId\":\"S\"}");
+    // Neither those before the command, nor those before its reply.
+    try testing.expectError(error.Timeout, session.call(arena_state.allocator(), "A.a", struct {}{}, milliseconds(testing.io, 10), &slow));
+    const id = try session.send("A.a", struct {}{}, soon());
+    try testing.expectError(error.Timeout, session.wait(arena_state.allocator(), id, milliseconds(testing.io, 10), &slow));
+    try testing.expect(slow.count < 10);
+    // Nor what pumps, once whoever uses the session has no time left.
+    const count = slow.count;
+    session.deadline = milliseconds(testing.io, 10);
+    for (0..10) |_| try testing.expect(try session.pump(milliseconds(testing.io, 1), &slow));
+    try testing.expect(slow.count < count + 5);
+    try testing.expectEqual(100, slow.count + session.queue.len);
+    session.deadline = .none;
+    try testing.expect(try session.pump(milliseconds(testing.io, 1), &slow));
+    try testing.expectEqual(100, slow.count);
 }
 
 test "an event that finds no memory is not lost without a word" {

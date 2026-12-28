@@ -447,10 +447,20 @@
   };
 
   const selectionIn = (element) => (element.getRootNode().getSelection ? element.getRootNode() : document).getSelection();
-  /// Whether what is typed now goes into `element`, and not next to it in the same editor.
+  /// Whether what is typed now replaces the text of `element`, and is not added to it or
+  /// goes next to it in the same editor. An empty element has nothing that could stay.
   const isSelected = (element) => {
-    const { anchorNode, focusNode } = selectionIn(element);
-    return anchorNode !== null && element.contains(anchorNode) && element.contains(focusNode);
+    const selection = selectionIn(element);
+    if (selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    if (!element.contains(range.commonAncestorContainer)) return false;
+    const before = document.createRange();
+    before.selectNodeContents(element);
+    const after = before.cloneRange();
+    before.setEnd(range.startContainer, range.startOffset);
+    after.setStart(range.endContainer, range.endOffset);
+    // An editor may leave out the space between its blocks.
+    return `${before}${after}`.trim() === "";
   };
 
   /// `target` is null in a document that came after the check, where every press is wrong.
