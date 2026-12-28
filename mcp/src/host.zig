@@ -379,8 +379,10 @@ pub const Host = struct {
             return error.Timeout;
         }
         try tab.page.setProblem("");
-        const where = try wait.condition.reach(arena, tab, @min(leftOf(self.io, wait.deadline), self.options.resume_ms));
-        if (isOver(self.io, wait.deadline)) {
+        const left = leftOf(self.io, wait.deadline);
+        const where = try wait.condition.reach(arena, tab, @min(left, self.options.resume_ms));
+        // Reading can end a part of a millisecond early, and the last part of a wait is its end.
+        if ((where == null and left <= self.options.resume_ms) or isOver(self.io, wait.deadline)) {
             if (where != null) try tab.page.setProblem("it took longer than `timeout_ms`");
             return error.Timeout;
         }
@@ -393,8 +395,7 @@ pub const Host = struct {
     }
 };
 
-/// Milliseconds up to `deadline`, or 0 when it is over, and only then. Otherwise who asks again
-/// and again would do so without a pause in the last millisecond.
+/// Milliseconds up to `deadline`, or 0 when it is over, and only then.
 fn leftOf(io: Io, deadline: Io.Timeout) u32 {
     const nanoseconds = @max(deadline.toDurationFromNow(io).?.raw.nanoseconds, 0);
     return @intCast(@min(@divFloor(nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms), MAX_WAIT_MS));

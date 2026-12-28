@@ -112,6 +112,8 @@ const Stand = struct {
     /// Resumes the script until it ends, and returns what it gives, or why it failed.
     fn finish(self: *Stand, suspended: Suspended) ![]const u8 {
         const waiter = self.host.waiter();
+        const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+        errdefer std.debug.print("{d} ms, {s}\n", .{ start.untilNow(testing.io).raw.toMilliseconds(), self.host.tabs.items[0].page.problem() });
         for (0..40) |_| {
             const answer = try waiter.poll(waiter.context, self.arena(), suspended.capability.name, suspended.wait_key) orelse continue;
             const report = try self.engine.@"resume"(self.arena(), suspended.snapshot, suspended.wait_key, answer);
