@@ -107,7 +107,7 @@ pub const Node = struct {
     }
 
     /// How a state is written, or that it is not there.
-    fn state(self: Node, name: []const u8) []const u8 {
+    pub fn state(self: Node, name: []const u8) []const u8 {
         for (self.states) |own| if (std.mem.startsWith(u8, own, name)) {
             if (own.len == name.len or own[name.len] == '=') return own;
         };

@@ -457,7 +457,7 @@ test "the client decides about requests while a page loads, and other pages wait
     _ = try session.ask("page.unroute", .{ .page = "p1", .pattern = "**/api/*" });
     _ = try session.ask("page.route", .{ .page = "p1", .pattern = "**/api/*", .callback = true, .timeoutMs = 20_000 });
     const start: Io.Clock.Timestamp = .now(testing.io, .awake);
-    const brief = try session.send("page.goto", .{ .page = "p1", .url = try session.url("/asking.html"), .timeoutMs = 1_000 });
+    const brief = try session.send("page.goto", .{ .page = "p1", .url = try session.url("/asking.html"), .timeoutMs = 4_000 });
     _ = try session.receiveRequest("p1", "/api/script.js");
     try testing.expectEqualStrings("Timeout", string(member(member(try session.receive(), "params"), "kind")).?);
     const late = try session.receive();

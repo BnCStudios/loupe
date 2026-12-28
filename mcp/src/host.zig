@@ -11,11 +11,13 @@ const Data = turret.data.Data;
 const Outcome = turret.registry.Outcome;
 const member = loupe.connection.member;
 const string = loupe.connection.string;
+const isOver = loupe.websocket.isOver;
 const milliseconds = loupe.websocket.milliseconds;
 const observe = @import("observe.zig");
 const views = @import("snapshot.zig");
 const Ref = views.Ref;
 const Page = loupe.Page;
+const Patience = loupe.locator.Wait;
 
 pub const MAX_SESSIONS: usize = 8;
 /// Of all sessions together.
@@ -31,6 +33,8 @@ const MAX_WAIT_MS: u32 = 10 * 60_000;
 const MAX_VALUE_BYTES: usize = 256 * 1024;
 const MAX_MESSAGE_BYTES: usize = 2_000;
 const MAX_ERROR_BYTES: usize = 300;
+/// Most memory kept from one try of an action to the next.
+const SCRATCH_BYTES: usize = 1 << 20;
 const VIEWPORT = .{ 1280, 720 };
 
 const Session = struct {
@@ -63,11 +67,9 @@ const Tab = struct {
 
     /// Reads the page, and makes a revision of it if it is not as the last one.
     fn look(self: *Tab, gpa: Allocator) !*const views.History.Revision {
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
-        defer scratch.deinit();
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
-        const seen = try observe.all(&self.page, arena.allocator(), scratch.allocator());
+        const seen = try observe.all(&self.page, arena.allocator());
         const document = self.documentNumber(seen.frame.loader) orelse new: {
             const own = try gpa.dupe(u8, seen.frame.loader);
             errdefer gpa.free(own);
@@ -77,20 +79,28 @@ const Tab = struct {
         const view: views.View = .{ .document = document, .url = seen.frame.url, .title = seen.title, .nodes = seen.nodes, .cut = seen.cut };
         return self.history.add(arena, view);
     }
-
-    /// Whether the document of the last `navigateUntil` is loaded.
-    fn isLoaded(self: *const Tab) bool {
-        const documents = self.page.documents.items;
-        return documents.len > 0 and documents[documents.len - 1].ready == .load;
-    }
 };
 
 /// What a script waits for.
 const Condition = union(enum) {
-    loaded,
+    /// The document of this navigation, and of no other one.
+    loaded: loupe.page.Navigation,
     url: []const u8,
     expression: []const u8,
     element: struct { target: Target, state: loupe.locator.State },
+
+    /// Where the page is once it is so, or null when it was not so within `limit_ms`.
+    fn reach(self: Condition, arena: Allocator, tab: *Tab, limit_ms: u32) !?Where {
+        const patience: Patience = .init(&tab.page, .{ .timeout_ms = limit_ms });
+        tab.page.cutoff = patience.last;
+        defer tab.page.cutoff = .none;
+        while (try self.waitFor(tab, patience.left())) {
+            const where = try whereIs(arena, tab);
+            // The page can have gone on before it said where it is.
+            if (self != .loaded or try self.waitFor(tab, 0)) return where;
+        }
+        return null;
+    }
 
     /// Returns false when it was not so within `limit_ms`, and then `Page.problem` has the
     /// reason.
@@ -102,20 +112,14 @@ const Condition = union(enum) {
     fn expect(self: Condition, tab: *Tab, limit_ms: u32) !void {
         const page = &tab.page;
         switch (self) {
-            .loaded => {
-                const patience: loupe.locator.Wait = .init(page, .{ .timeout_ms = limit_ms });
-                while (!tab.isLoaded()) {
-                    if (patience.isOver()) {
-                        try page.setProblem("the page is still loading");
-                        return error.Timeout;
-                    }
-                    try patience.pause();
-                }
-            },
+            .loaded => |navigation| try page.waitForNavigation(navigation, .load, limit_ms),
             .url => |pattern| try loupe.expect.waitForUrl(page, pattern, .{ .timeout_ms = limit_ms }),
-            .expression => |expression| page.waitForFunction(expression, limit_ms) catch |err| {
-                if (err == error.Timeout) try page.setProblem("the expression is not true");
-                return err;
+            .expression => |expression| {
+                page.endRedirects();
+                page.waitForFunction(expression, limit_ms) catch |err| {
+                    if (err == error.Timeout) try page.setProblem("the expression is not true");
+                    return err;
+                };
             },
             .element => |own| try (try own.target.locator(page)).waitFor(own.state, .{ .timeout_ms = limit_ms }),
         }
@@ -129,7 +133,10 @@ const Wait = struct {
     /// The name of the page, which may be closed meanwhile.
     page: []const u8,
     condition: Condition,
+    /// Counted from the call of the tool.
     deadline: Io.Timeout,
+    /// Why it was not so when it was last looked at.
+    problem: []const u8,
     answer: ?turret.engine.Answer = null,
 };
 
@@ -256,6 +263,16 @@ pub const Host = struct {
         for (self.tabs.items) |tab| _ = tab.page.pump(0) catch false;
     }
 
+    /// Forgets a browser that has gone, with all that was open in it.
+    fn dropDeadBrowser(self: *Host) void {
+        const browser = if (self.browser) |*own| own else return;
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        // It is only noticed when something is asked. Any other error is for who comes next.
+        _ = browser.control.call(scratch.allocator(), "Browser.getVersion", struct {}{}, milliseconds(self.io, COMMAND_MS), {}) catch {};
+        if (browser.control.is_closed) self.closeAll();
+    }
+
     pub fn context(self: *Host) turret.registry.Context {
         return .of(self);
     }
@@ -270,7 +287,6 @@ pub const Host = struct {
     }
 
     fn openSession(self: *Host) !*Session {
-        if (self.browser) |*browser| if (browser.control.is_closed) self.closeAll();
         if (self.browser == null) self.browser = try loupe.Browser.launch(self.gpa, self.io, self.environ_map, self.options.launch);
         try self.sessions.ensureUnusedCapacity(self.gpa, 1);
         const session = try self.gpa.create(Session);
@@ -302,7 +318,7 @@ pub const Host = struct {
     }
 
     /// Remembers what to wait for, and returns its key.
-    fn addWait(self: *Host, tab: *Tab, condition: Condition, left_ms: u32) Allocator.Error![]const u8 {
+    fn addWait(self: *Host, tab: *Tab, condition: Condition, deadline: Io.Timeout) Allocator.Error![]const u8 {
         try self.waits.ensureUnusedCapacity(self.gpa, 1);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer arena_state.deinit();
@@ -311,16 +327,17 @@ pub const Host = struct {
         const key = try std.fmt.allocPrint(arena, "w{d}{s}", .{ self.last_name, &self.nonce });
         const page = try arena.dupe(u8, tab.name);
         const own: Condition = switch (condition) {
-            .loaded => .loaded,
+            .loaded => condition,
             .url => |text| .{ .url = try arena.dupe(u8, text) },
             .expression => |text| .{ .expression = try arena.dupe(u8, text) },
             .element => |element| .{ .element = .{ .target = try element.target.dupe(arena), .state = element.state } },
         };
+        const problem = try arena.dupe(u8, tab.page.problem());
         if (self.waits.items.len == MAX_WAITS) {
             var oldest = self.waits.orderedRemove(0);
             oldest.arena.deinit();
         }
-        self.waits.appendAssumeCapacity(.{ .key = key, .arena = arena_state, .page = page, .condition = own, .deadline = milliseconds(self.io, left_ms) });
+        self.waits.appendAssumeCapacity(.{ .key = key, .arena = arena_state, .page = page, .condition = own, .deadline = deadline, .problem = problem });
         return key;
     }
 
@@ -342,7 +359,7 @@ pub const Host = struct {
         return wait.answer;
     }
 
-    fn settle(self: *Host, arena: Allocator, wait: *const Wait) error{OutOfMemory}!?turret.engine.Answer {
+    fn settle(self: *Host, arena: Allocator, wait: *Wait) error{OutOfMemory}!?turret.engine.Answer {
         const tab = self.findTab(wait.page) orelse return .{ .raised = .{ .code = "UnknownPage", .message = "the page was closed while the script waited for it" } };
         const where = self.waitOnce(arena, tab, wait) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
@@ -354,18 +371,35 @@ pub const Host = struct {
         } };
     }
 
-    fn waitOnce(self: *Host, arena: Allocator, tab: *Tab, wait: *const Wait) !?Where {
+    fn waitOnce(self: *Host, arena: Allocator, tab: *Tab, wait: *Wait) !?Where {
         try self.checkStop();
+        // What came after the end does not count, although it is there now.
+        if (isOver(self.io, wait.deadline)) {
+            try tab.page.setProblem(wait.problem);
+            return error.Timeout;
+        }
         try tab.page.setProblem("");
-        const left: u32 = @intCast(std.math.clamp(wait.deadline.toDurationFromNow(self.io).?.raw.toMilliseconds(), 0, self.options.resume_ms));
-        if (try wait.condition.waitFor(tab, left)) return try whereIs(arena, tab);
-        return if (loupe.websocket.isOver(self.io, wait.deadline)) error.Timeout else null;
+        const left = leftOf(self.io, wait.deadline);
+        const where = try wait.condition.reach(arena, tab, @min(left, self.options.resume_ms));
+        // Reading can end a part of a millisecond early, and the last part of a wait is its end.
+        if ((where == null and left <= self.options.resume_ms) or isOver(self.io, wait.deadline)) {
+            if (where != null) try tab.page.setProblem("it took longer than `timeout_ms`");
+            return error.Timeout;
+        }
+        if (where == null) wait.problem = try wait.arena.allocator().dupe(u8, tab.page.problem());
+        return where;
     }
 
     fn checkStop(self: *const Host) error{Stopping}!void {
         if (self.options.stop) |stop| if (stop.load(.acquire)) return error.Stopping;
     }
 };
+
+/// Milliseconds up to `deadline`, or 0 when it is over, and only then.
+fn leftOf(io: Io, deadline: Io.Timeout) u32 {
+    const nanoseconds = @max(deadline.toDurationFromNow(io).?.raw.nanoseconds, 0);
+    return @intCast(@min(@divFloor(nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms), MAX_WAIT_MS));
+}
 
 const Where = struct { url: []const u8 };
 
@@ -387,13 +421,19 @@ fn adviceOf(err: anyerror) []const u8 {
         error.ConnectionClosed => "the browser is gone; open a new session",
         error.Timeout => "the page did not answer in time",
         error.Stopping => "the server is stopping",
+        error.NavigationSuperseded => "the page went to another address before this one was loaded; look at it with page.snapshot, or call page.goto again",
         error.BrowserNotFound => "there is no Chromium; start the server with --chrome or with CHROME set",
         else => @errorName(err),
     };
 }
 
 fn problemOf(arena: Allocator, tab: *const Tab, err: anyerror) Allocator.Error![]const u8 {
-    const problem = tab.page.problem();
+    const problem = switch (err) {
+        // These are the words for an agent.
+        error.NavigationSuperseded => "",
+        error.PressInterrupted => try std.fmt.allocPrint(arena, "{s}. It may have been pressed already. Look at the page before you try again", .{tab.page.problem()}),
+        else => tab.page.problem(),
+    };
     return views.clip(arena, if (problem.len > 0) problem else adviceOf(err), MAX_MESSAGE_BYTES);
 }
 
@@ -440,6 +480,7 @@ pub const SessionTools = struct {
 
     pub fn open(call: *Call) !struct { session: []const u8, page: []const u8 } {
         const host = try hostOf(call);
+        host.dropDeadBrowser();
         if (host.sessions.items.len == MAX_SESSIONS) return call.raise(error.TooManySessions, "{d} sessions are open already; close one", .{MAX_SESSIONS});
         const session = host.openSession() catch |err| return call.raise(err, "the browser did not start: {s}", .{adviceOf(err)});
         const tab = openTab(call, session) catch |err| {
@@ -455,6 +496,7 @@ pub const SessionTools = struct {
 
     pub fn list(call: *Call) ![]const Row {
         const host = try hostOf(call);
+        host.dropDeadBrowser();
         const arena = call.arena;
         // The browser knows it, even of a page that does not answer.
         const targets = if (host.browser) |*browser| (browser.control.call(arena, "Target.getTargets", struct {}{}, milliseconds(host.io, COMMAND_MS), {}) catch |err|
@@ -547,15 +589,19 @@ pub const PageTools = struct {
     pub fn goto(call: *Call, args: struct { page: []const u8, url: []const u8, timeout_ms: u32 = 30_000 }) !Outcome(Where) {
         const tab = try tabOf(call, args.page);
         if (!isAllowed(args.url)) return call.raise(error.UrlDenied, "only http, https, data and about addresses can be opened, not `{s}`", .{try views.clip(call.arena, args.url, views.MAX_TEXT_BYTES)});
-        const limit = @min(args.timeout_ms, MAX_WAIT_MS);
-        const inline_ms = call.context(Host).options.inline_ms;
-        tab.page.timeout_ms = @min(limit, inline_ms);
-        defer tab.page.timeout_ms = COMMAND_MS;
-        tab.page.navigate(args.url) catch |err| {
-            if (err != error.Timeout or limit <= inline_ms) return failed(call, tab, err);
-            return .{ .@"suspend" = try call.context(Host).addWait(tab, .loaded, limit - inline_ms) };
-        };
-        return .{ .value = whereIs(call.arena, tab) catch |err| return failed(call, tab, err) };
+        const deadline = milliseconds(tab.page.io, @min(args.timeout_ms, MAX_WAIT_MS));
+        const navigation = tab.page.startNavigation(args.url) catch |err| return failed(call, tab, err);
+        return waitOrSuspend(call, tab, .{ .loaded = navigation }, deadline);
+    }
+
+    /// Waits a while itself, and for the rest of the time the script is suspended.
+    fn waitOrSuspend(call: *Call, tab: *Tab, condition: Condition, deadline: Io.Timeout) !Outcome(Where) {
+        const host = call.context(Host);
+        const left = leftOf(host.io, deadline);
+        const where = condition.reach(call.arena, tab, @min(left, host.options.inline_ms)) catch |err| return failed(call, tab, err);
+        if (where) |own| return .{ .value = own };
+        if (left <= host.options.inline_ms or isOver(host.io, deadline)) return failed(call, tab, error.Timeout);
+        return .{ .@"suspend" = try host.addWait(tab, condition, deadline) };
     }
 
     /// A script comes from a model that reads pages, and files of this machine are not for
@@ -647,7 +693,7 @@ pub const PageTools = struct {
         }
 
         /// Looks once whether the element could be acted on now, and scrolls to it.
-        fn isReady(self: Action, arena: Allocator, locator: loupe.Locator, patience: loupe.locator.Wait, attempt: u32) !bool {
+        fn isReady(self: Action, arena: Allocator, locator: loupe.Locator, patience: Patience, attempt: u32) !bool {
             var request: loupe.locator.Request = .{ .op = .ready, .attempt = attempt };
             switch (self.action) {
                 .click => request.action = .click,
@@ -670,8 +716,7 @@ pub const PageTools = struct {
             };
         }
 
-        fn run(self: Action, locator: loupe.Locator, limit_ms: u32) !void {
-            const options: loupe.locator.WaitOptions = .{ .timeout_ms = limit_ms };
+        fn run(self: Action, locator: loupe.Locator, options: loupe.locator.WaitOptions) !void {
             switch (self.action) {
                 .click => try locator.click(options),
                 .fill => try locator.fill(self.value.?, options),
@@ -692,6 +737,7 @@ pub const PageTools = struct {
             const mistake = mistakeIn(tab, action, args.revision) orelse continue;
             return call.raise(error.InvalidArguments, "actions[{d}] {s}; nothing was done", .{ index, mistake });
         }
+        tab.page.endRedirects();
         const limit = @min(args.timeout_ms, MAX_ACTION_MS);
         for (args.actions, 0..) |action, index| {
             perform(call.context(Host), arena, tab, action, args.revision, limit) catch |err| {
@@ -718,41 +764,50 @@ pub const PageTools = struct {
     fn perform(host: *Host, arena: Allocator, tab: *Tab, action: Action, revision: ?u32, limit_ms: u32) !void {
         try tab.page.setProblem("");
         try host.checkStop();
-        const text = action.ref orelse return action.run(try Target.of(action).locator(&tab.page), limit_ms);
+        const text = action.ref orelse return action.run(try Target.of(action).locator(&tab.page), .{ .timeout_ms = limit_ms });
         const ref = Ref.parse(text).?;
         const was = switch (try tab.history.judge(arena, ref, revision.?)) {
             .node => |node| node,
             .stale => |why| return stale(arena, tab, text, why, NOT_DONE),
         };
-        const locator = tab.page.locatorForNode(ref.node);
+        var sighting: Sighting = .{ .tab = tab, .text = text, .ref = ref, .was = was, .action = action.action };
+        const locator = tab.page.locatorForNodeOf(ref.node, tab.documents.items[ref.document - 1]);
+        // Many tries of a page with much to say would fill the memory.
+        var scratch_state: std.heap.ArenaAllocator = .init(host.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
         // A key is not waited for, it needs neither rest nor a way for the mouse.
         const needs_look = action.action != .press;
         var is_ready = !needs_look;
         var attempt: u32 = 0;
-        const patience: loupe.locator.Wait = .init(&tab.page, .{ .timeout_ms = limit_ms });
+        const patience: Patience = .init(&tab.page, .{ .timeout_ms = limit_ms });
+        // Each try asks the page several times, and any answer can be late.
+        tab.page.cutoff = patience.last;
+        defer tab.page.cutoff = .none;
         while (true) {
+            _ = scratch_state.reset(.{ .retain_with_limit = SCRATCH_BYTES });
             // Each time, and last of all when it is ready, because it can become something
             // else while it is waited for.
-            if (try staleness(arena, tab, ref, was, action.action == .click)) |why| return stale(arena, tab, text, why, NOT_DONE);
+            _ = try sighting.again(scratch);
             if (std.mem.eql(u8, was.role, "text") or std.mem.eql(u8, was.role, "document")) {
-                try tab.page.setProblem(try std.fmt.allocPrint(arena, "{s} is a {s}, which is only there to be read", .{ text, was.role }));
+                try tab.page.setProblem(try std.fmt.allocPrint(scratch, "{s} is a {s}, which is only there to be read", .{ text, was.role }));
                 return error.WrongElement;
             }
             if (!is_ready) {
-                const is_there = action.isReady(arena, locator, patience, attempt) catch |err| switch (err) {
-                    error.StaleNode => return stale(arena, tab, text, try arena.dupe(u8, tab.page.problem()), NOT_DONE),
+                const is_there = action.isReady(scratch, locator, patience, attempt) catch |err| switch (err) {
+                    error.StaleNode => return stale(scratch, tab, text, tab.page.problem(), NOT_DONE),
                     else => return err,
                 };
                 // When the time is up, the action itself says what is in the way.
                 is_ready = is_there or patience.isOver();
                 if (is_ready) continue;
-            } else if (action.run(locator, 0)) |_| {
+            } else if (action.run(locator, .{ .timeout_ms = 0, .check = .{ .context = &sighting, .look = Sighting.look } })) |_| {
                 return;
             } else |err| switch (err) {
                 // Checking looks at the element after its click as well.
-                error.StaleNode => return stale(arena, tab, text, try arena.dupe(u8, tab.page.problem()), if (action.action == .check or action.action == .uncheck) "It may have been clicked before that" else NOT_DONE),
+                error.StaleNode => return stale(scratch, tab, text, tab.page.problem(), if (action.action == .check or action.action == .uncheck) "It may have been clicked before that" else NOT_DONE),
                 // It was clicked, and is not clicked again.
-                error.StateNotReached => return awaitChecked(arena, locator, action.action == .check, patience),
+                error.StateNotReached => return awaitChecked(&scratch_state, locator, action.action == .check, patience),
                 // Nothing was pressed yet.
                 error.ElementNotClickable, error.ElementNotReady, error.OptionNotFound => if (patience.isOver()) return err,
                 else => return err,
@@ -766,10 +821,11 @@ pub const PageTools = struct {
 
     /// Waits for the effect of a click that did not show at once. `problem` says already
     /// what it is if there is none.
-    fn awaitChecked(arena: Allocator, locator: loupe.Locator, is_on: bool, patience: loupe.locator.Wait) !void {
+    fn awaitChecked(scratch_state: *std.heap.ArenaAllocator, locator: loupe.Locator, is_on: bool, patience: Patience) !void {
         while (!patience.isOver()) {
             try patience.pause();
-            const reply = locator.look(arena, patience, .{ .op = .look, .want = .checked }) catch |err| switch (err) {
+            _ = scratch_state.reset(.{ .retain_with_limit = SCRATCH_BYTES });
+            const reply = locator.look(scratch_state.allocator(), patience, .{ .op = .look, .want = .checked }) catch |err| switch (err) {
                 error.StaleNode => break,
                 else => return err,
             };
@@ -785,13 +841,48 @@ pub const PageTools = struct {
         return error.StaleRef;
     }
 
-    /// Why the page does not have the node any more as it `was`, or null if it does.
-    fn staleness(arena: Allocator, tab: *Tab, ref: Ref, was: *const views.Node, is_click: bool) !?[]const u8 {
-        const now = try observe.frame(&tab.page, arena);
-        if (tab.documentNumber(now.loader) != ref.document) return "the page shows another document";
-        const is = try observe.one(&tab.page, arena, ref.node) orelse return "it is not on the page any more, or hidden";
-        return views.difference(arena, was.*, is, is_click);
-    }
+    /// The node that somebody saw, to which an action is held until the press.
+    const Sighting = struct {
+        tab: *Tab,
+        text: []const u8,
+        ref: Ref,
+        was: *const views.Node,
+        action: @FieldType(Action, "action"),
+
+        /// The node as it is now, or `error.StaleRef` if it is not the one that was seen.
+        fn again(self: *const Sighting, arena: Allocator) !observe.Detail {
+            const now = try observe.frame(&self.tab.page, arena);
+            if (self.tab.documentNumber(now.loader) != self.ref.document) return self.refuse(arena, "the page shows another document");
+            const is = try observe.one(&self.tab.page, arena, self.ref.node) orelse return self.refuse(arena, "it is not on the page any more, or hidden");
+            if (try views.difference(arena, self.was.*, is.node, self.action == .click)) |why| return self.refuse(arena, why);
+            return is;
+        }
+
+        fn refuse(self: *const Sighting, arena: Allocator, why: []const u8) anyerror {
+            return stale(arena, self.tab, self.text, why, NOT_DONE);
+        }
+
+        /// The last look, with the mouse there already. What it finds holds up to the
+        /// press, because the page is asked for it again inside of the event.
+        fn look(context: *anyopaque, arena: Allocator) anyerror!loupe.locator.Expected {
+            const self: *const Sighting = @ptrCast(@alignCast(context));
+            const is = try self.again(arena);
+            const is_right = switch (self.action) {
+                .check => is.isChecked() == true,
+                .uncheck => is.isChecked() == false,
+                else => false,
+            };
+            if (is_right) {
+                // A click would undo it. The next try finds nothing to do.
+                try self.tab.page.setProblem("it changed right before the press");
+                return error.ElementNotClickable;
+            }
+            return is.expected(arena, switch (self.action) {
+                .click, .check, .uncheck => true,
+                .fill, .press, .select => false,
+            });
+        }
+    };
 
     pub fn wait(call: *Call, args: struct {
         page: []const u8,
@@ -809,22 +900,19 @@ pub const PageTools = struct {
         timeout_ms: u32 = 30_000,
     }) !Outcome(Where) {
         const tab = try tabOf(call, args.page);
+        const deadline = milliseconds(tab.page.io, @min(args.timeout_ms, MAX_WAIT_MS));
         const target: Target = .of(args);
         const given = target.count() + @intFromBool(args.url != null) + @intFromBool(args.expression != null);
         if (given != 1 or (target.name != null and target.role == null)) {
             return call.raise(error.InvalidArguments, "give one of `url`, `expression`, `role` (with `name`), `text`, `label`, `test_id` and `css`", .{});
         }
         const condition: Condition = if (args.url) |url| .{ .url = url } else if (args.expression) |text| .{ .expression = text } else .{ .element = .{ .target = target, .state = args.state } };
-        const limit = @min(args.timeout_ms, MAX_WAIT_MS);
-        const inline_ms = call.context(Host).options.inline_ms;
-        const is_met = condition.waitFor(tab, @min(limit, inline_ms)) catch |err| return failed(call, tab, err);
-        if (is_met) return .{ .value = whereIs(call.arena, tab) catch |err| return failed(call, tab, err) };
-        if (limit <= inline_ms) return failed(call, tab, error.Timeout);
-        return .{ .@"suspend" = try call.context(Host).addWait(tab, condition, limit - inline_ms) };
+        return waitOrSuspend(call, tab, condition, deadline);
     }
 
     pub fn eval(call: *Call, args: struct { page: []const u8, expression: []const u8, timeout_ms: u32 = COMMAND_MS }) !Data {
         const tab = try tabOf(call, args.page);
+        tab.page.endRedirects();
         tab.page.timeout_ms = @min(args.timeout_ms, MAX_ACTION_MS);
         defer tab.page.timeout_ms = COMMAND_MS;
         const json = tab.page.evalJson(args.expression) catch |err| return failed(call, tab, err);
@@ -887,3 +975,11 @@ pub const StorageTools = struct {
         loupe.storage.clearCookies(&tab.page) catch |err| return failed(call, tab, err);
     }
 };
+
+test "a wait has time left until it is over" {
+    const io = std.testing.io;
+    const deadline = milliseconds(io, 3);
+    while (leftOf(io, deadline) > 0) {}
+    try std.testing.expect(isOver(io, deadline));
+    try std.testing.expectEqual(MAX_WAIT_MS, leftOf(io, milliseconds(io, MAX_WAIT_MS + 1000)));
+}

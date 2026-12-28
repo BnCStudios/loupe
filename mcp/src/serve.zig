@@ -28,9 +28,8 @@ pub fn serve(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, in
     var inbox: Inbox = .{};
     defer inbox.deinit(gpa);
     var done: Io.Event = .unset;
-    var is_broken = false;
-    var worker = try io.concurrent(work, .{ gpa, io, server, host, &inbox, out, &done, &is_broken });
-    defer worker.cancel(io);
+    var worker = try io.concurrent(work, .{ gpa, io, server, host, &inbox, out, &done });
+    defer _ = worker.cancel(io);
     var reader = io.concurrent(read, .{ gpa, io, in, &inbox }) catch |err| {
         inbox.close(io);
         return err;
@@ -44,10 +43,15 @@ pub fn serve(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, in
         if (limit == null and inbox.isClosed(io)) limit = milliseconds(io, options.grace_ms);
         if (limit) |own| if (loupe.websocket.isOver(io, own)) break;
     }
-    return !is_broken;
+    options.stop.store(true, .release);
+    // Closes the inbox, without which the worker would go on.
+    reader.cancel(io);
+    // It may still be writing, and only knows at its end how that went.
+    return worker.cancel(io);
 }
 
-fn work(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, inbox: *Inbox, out: *Io.Writer, done: *Io.Event, is_broken: *bool) void {
+/// Returns false if an answer could not be written.
+fn work(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, inbox: *Inbox, out: *Io.Writer, done: *Io.Event) bool {
     defer done.set(io);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -58,7 +62,7 @@ fn work(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, inbox: 
                 host.pump();
                 continue;
             },
-            error.Closed, error.Canceled => return,
+            error.Closed, error.Canceled => return true,
         };
         defer line.deinit(gpa);
         const answer: []const u8 = switch (line) {
@@ -67,10 +71,9 @@ fn work(gpa: Allocator, io: Io, server: *turret.mcp.Server, host: *Host, inbox: 
             .oversized => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"the line is too long\"}}",
         };
         if (answer.len == 0) continue;
-        write(out, answer) catch {
-            is_broken.* = true;
-            return;
-        };
+        // Its time was up before it had an answer, so that nobody waits for this one.
+        io.checkCancel() catch return true;
+        write(out, answer) catch return false;
     }
 }
 
@@ -165,3 +168,42 @@ const Inbox = struct {
         return self.is_closed;
     }
 };
+
+const testing = std.testing;
+
+/// Is told to stop in the middle of an answer, which then fails.
+const LateWriter = struct {
+    interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    stop: *std.atomic.Value(bool),
+
+    fn drain(writer: *Io.Writer, _: []const []const u8, _: usize) Io.Writer.Error!usize {
+        const self: *LateWriter = @fieldParentPtr("interface", writer);
+        self.stop.store(true, .release);
+        testing.io.sleep(.fromMilliseconds(5 * STOP_CHECK_MS), .awake) catch {};
+        return error.WriteFailed;
+    }
+};
+
+test "an answer that fails while the server stops is told" {
+    const gpa = testing.allocator;
+    var stop: std.atomic.Value(bool) = .init(false);
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var host: Host = .init(gpa, testing.io, &environ, .{ .stop = &stop });
+    defer host.deinit();
+    var blobs: turret.blobs.Blobs = .{ .gpa = gpa };
+    defer blobs.deinit();
+    var server: turret.mcp.Server = .{
+        .engine = .{ .gpa = gpa, .registry = .init(.{}), .context = host.context(), .blobs = &blobs },
+        .store = .{ .gpa = gpa },
+        .name = "test",
+        .version = "0",
+        .instructions = "",
+        .example = "",
+        .waiter = host.waiter(),
+    };
+    defer server.store.deinit();
+    var in: Io.Reader = .fixed("no request\n");
+    var out: LateWriter = .{ .stop = &stop };
+    try testing.expect(!try serve(gpa, testing.io, &server, &host, &in, &out.interface, .{ .stop = &stop }));
+}
