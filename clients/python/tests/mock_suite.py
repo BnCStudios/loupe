@@ -196,7 +196,8 @@ class ProtocolTest(MockTest):
             *first, (method, params) = self.sent()
             self.assertEqual(first, [("page.waitForURL", {"page": "p1", "url": url, "timeoutMs": 5000})] if isinstance(url, str) else [])
             self.assertEqual((method, params["expression"]), ("page.waitForFunction", ready))
-            self.assertTrue(0 < params["timeoutMs"] <= (4801 if first else 5000), params)
+            # The clock of Python 3.9 goes on in steps of 16 ms on Windows.
+            self.assertTrue(0 < params["timeoutMs"] <= (4850 if first else 5000), params)
         with self.assertRaisesRegex(TimeoutError, "page.wait_for_url: about:blank was not loaded in time"):
             await page.wait_for_url("**/a")
 
