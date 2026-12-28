@@ -18,7 +18,11 @@ class Assertions {
   }
 
   /** Fails unless `test` holds for what `read` gives, or does not hold after `not`, before the time is up. */
-  async _retry(name, subject, expected, timeout, read, test) {
+  _retry(...how) {
+    return this._target._withPicture(this.#retry(...how));
+  }
+
+  async #retry(name, subject, expected, timeout, read, test) {
     const timeoutMs = toTimeoutMs(timeout, DEFAULT_EXPECT_TIMEOUT);
     const { holds, seen, problem } = await poll(timeoutMs, read, (value) => test(value) !== this._isNot);
     if (holds) return;
@@ -30,7 +34,12 @@ class Assertions {
 class LocatorAssertions extends Assertions {
   async #native(method, options, params) {
     const { timeout } = toOptions(method, options, ["timeout"]);
-    await this._target._call(method, { timeout: timeout ?? DEFAULT_EXPECT_TIMEOUT }, params);
+    await this._target._act(method, { timeout: timeout ?? DEFAULT_EXPECT_TIMEOUT }, params);
+  }
+
+  /** Once of many times, so that an error is not the end yet. */
+  #read(what, timeout) {
+    return this._target._call(`locator.${what}`, { timeout });
   }
 
   toBeVisible(options) {
@@ -49,7 +58,7 @@ class LocatorAssertions extends Assertions {
     const { timeout } = toOptions(`expect.${name}`, options, ["timeout"]);
     const wanted = isPattern ? null : normalize(expected);
     const test = (text) => (isPattern ? matches(expected, text) : isPart ? normalize(text).includes(wanted) : normalize(text) === wanted);
-    return this._retry(name, this._target, expected, timeout, (left) => this._target.textContent({ timeout: left }), test);
+    return this._retry(name, this._target, expected, timeout, (left) => this.#read("textContent", left).then(({ text }) => text), test);
   }
 
   toHaveText(expected, options) {
@@ -66,7 +75,7 @@ class LocatorAssertions extends Assertions {
     if (!isPattern && !this._isNot) return this.#native("expect.value", options, { expected });
     const { timeout } = toOptions("expect.toHaveValue", options, ["timeout"]);
     const test = (value) => (isPattern ? matches(expected, value) : value === expected);
-    return this._retry("toHaveValue", this._target, expected, timeout, (left) => this._target.inputValue({ timeout: left }), test);
+    return this._retry("toHaveValue", this._target, expected, timeout, (left) => this.#read("inputValue", left).then(({ value }) => value), test);
   }
 }
 refuse(LocatorAssertions.prototype, "expect(locator)", "toBeAttached toBeChecked toBeDisabled toBeEditable toBeEmpty toBeEnabled toBeFocused toBeInViewport toContainClass " +
@@ -82,7 +91,7 @@ class PageAssertions extends Assertions {
       const pattern = url instanceof RegExp ? url : toRegExp(url);
       return this._retry("toHaveURL", "page", expected, timeout, (left) => page._readUrl(left), (own) => matches(pattern, own));
     }
-    await page._call("expect.url", { url, timeoutMs: toTimeoutMs(timeout, DEFAULT_EXPECT_TIMEOUT) });
+    await page._withPicture(page._call("expect.url", { url, timeoutMs: toTimeoutMs(timeout, DEFAULT_EXPECT_TIMEOUT) }));
   }
 }
 refuse(PageAssertions.prototype, "expect(page)", "toHaveTitle toHaveScreenshot toMatchAriaSnapshot");

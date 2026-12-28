@@ -48,6 +48,54 @@ const isAlive = (pid) => {
 const failure = (kind, detail = "") => ({ error: { kind, detail } });
 const isUnsupported = (error) => error instanceof LoupeError && error.kind === "Unsupported" && /not supported by the loupe client/.test(error.message);
 
+describe("pictures of failures", { concurrency: true, timeout: 60_000 }, () => {
+  const fails = failure("ElementNotFound", "nothing matches");
+  const PNG = Buffer.from("89504e47", "hex");
+
+  for (const isOn of [true, false]) {
+    test(isOn ? "an error of a locator or an expectation gets one" : "there are none unless they are asked for", async (t) => {
+      const steps = {
+        "locator.click": [fails, fails], "locator.waitFor": [fails], "locator.textContent": Array(50).fill(fails), "page.evaluate": [fails],
+        "expect.visible": [failure("ExpectationFailed", "it is not visible"), failure("AmbiguousLocator", "two")], "expect.url": [failure("ExpectationFailed", "it is at b")],
+      };
+      const { page, sent } = await mockPage(t, steps, { options: isOn ? { failureScreenshots: true } : {} });
+      const locator = page.locator("a");
+      const css = { css: "a" };
+      for (const [call, type, reason, target] of [
+        [() => locator.click(), TimeoutError, "nothing matches", css],
+        [() => page.click("a"), TimeoutError, "nothing matches", { ...css, first: true }],
+        [() => page.waitForSelector("a"), TimeoutError, "nothing matches", { ...css, first: true }],
+        [() => expect(locator).toBeVisible(), ExpectationError, "it is not visible", css],
+        [() => expect(locator).toBeVisible(), LoupeError, "two", css],
+        [() => expect(locator).not.toHaveText("x", { timeout: 150 }), ExpectationError, "nothing matches", css],
+        [() => expect(page).toHaveURL("a"), ExpectationError, "it is at b", undefined],
+      ]) {
+        sent();
+        const error = await call().then(() => assert.fail("nothing was thrown"), (own) => own);
+        assert.ok(error instanceof type, String(error));
+        assert.deepEqual(error.screenshot, isOn ? PNG : undefined);
+        // Not one for each time that it was tried.
+        const asked = sent().filter(([method]) => method === "page.failureScreenshot");
+        assert.equal(asked.length, isOn ? 1 : 0);
+        for (const [, params] of asked) {
+          assert.deepEqual([params.page, params.locator], ["p1", target]);
+          assert.ok(params.reason.includes(reason), params.reason);
+        }
+      }
+      await assert.rejects(page.evaluate("1"), (error) => error.screenshot === undefined);
+    });
+  }
+
+  test("one that cannot be had hides no error", async (t) => {
+    const why = failure("WrongElement", "why");
+    const steps = { "locator.click": [why, why], "page.failureScreenshot": [failure("PageCrashed"), { exit: 3 }] };
+    const { page } = await mockPage(t, steps, { options: { failureScreenshots: true } });
+    for (let index = 0; index < 2; index++) {
+      await assert.rejects(page.locator("a").click(), (error) => error.kind === "WrongElement" && /why/.test(error.message) && error.screenshot === undefined);
+    }
+  });
+});
+
 describe("starting and ending", { concurrency: true, timeout: 60_000 }, () => {
   test("a launch says hello, starts a browser, and ends both", async (t) => {
     const { browser, sent, all } = await mock(t);

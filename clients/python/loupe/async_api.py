@@ -15,11 +15,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Pattern, Sequen
 
 from . import _protocol as protocol
 from ._connection import AsyncConnection, handled_route
-from ._protocol import Command, Error, Request, StrPath, TimeoutError, UrlMatch, reject, to_ms, unsupported
+from ._protocol import Command, Error, ExpectationError, Request, StrPath, TimeoutError, UrlMatch, reject, to_ms, unsupported
 
 __all__ = [
-    "Browser", "BrowserContext", "BrowserType", "Error", "Locator", "LocatorAssertions", "Page", "PageAssertions",
-    "Playwright", "PlaywrightContextManager", "Request", "Route", "TimeoutError", "async_playwright", "expect",
+    "Browser", "BrowserContext", "BrowserType", "Error", "ExpectationError", "Locator", "LocatorAssertions", "Page",
+    "PageAssertions", "Playwright", "PlaywrightContextManager", "Request", "Route", "TimeoutError", "async_playwright", "expect",
 ]  # fmt: skip
 
 _Self = TypeVar("_Self", bound="_Closeable")
@@ -125,10 +125,12 @@ class BrowserType:
         chromium_sandbox: Optional[bool] = None,
         timeout: Optional[float] = None,
         loupe_path: Optional[Command] = None,
+        failure_screenshots: bool = False,
         **unsupported_options: Any,
     ) -> Browser:
         """`loupe_path` is the program, or a sequence with its arguments. Without it, `LOUPE_BIN` and `PATH` are used.
-        The sandbox of Chromium stays on unless `chromium_sandbox=False`."""
+        The sandbox of Chromium stays on unless `chromium_sandbox=False`. With `failure_screenshots`, errors of locators
+        and expectations have a `screenshot`."""
         reject("launch", unsupported_options)
         if headless is not None and not headless:
             raise unsupported("launch: headless=False")
@@ -137,20 +139,27 @@ class BrowserType:
             params["executable"] = str(executable_path)
         if chromium_sandbox is False:
             params["hasNoSandbox"] = True
-        return await self._open("browser.launch", params, loupe_path)
+        return await self._open("browser.launch", params, loupe_path, failure_screenshots)
 
     async def connect_over_cdp(
-        self, endpoint_url: str, *, timeout: Optional[float] = None, loupe_path: Optional[Command] = None, **unsupported_options: Any
+        self,
+        endpoint_url: str,
+        *,
+        timeout: Optional[float] = None,
+        loupe_path: Optional[Command] = None,
+        failure_screenshots: bool = False,
+        **unsupported_options: Any,
     ) -> Browser:
         """Uses a browser that already runs, and leaves it running. `contexts[0]` is the one of its user."""
         reject("connect_over_cdp", unsupported_options)
         params = {"endpoint": endpoint_url, "timeoutMs": to_ms(timeout, protocol.DEFAULT_MS)}
-        return await self._open("browser.connectOverCDP", params, loupe_path)
+        return await self._open("browser.connectOverCDP", params, loupe_path, failure_screenshots)
 
-    async def _open(self, method: str, params: Dict[str, Any], loupe_path: Optional[Command]) -> Browser:
+    async def _open(self, method: str, params: Dict[str, Any], loupe_path: Optional[Command], takes_pictures: bool) -> Browser:
         until = time.monotonic() + params["timeoutMs"] / 1000 + _LAUNCH_GRACE_S
         connection = AsyncConnection(protocol.to_command(loupe_path), _answer_route)
         browser = Browser(connection, self._browsers)
+        browser._takes_pictures = takes_pictures
         self._browsers.append(browser)
         patience = 30.0
 
@@ -181,6 +190,7 @@ class Browser(_Closeable):
         self._connection = connection
         self._browsers = browsers
         self._handle = ""
+        self._takes_pictures = False
         self._contexts: List[BrowserContext] = []
         connection.on_end = self._forget_all
 
@@ -496,6 +506,19 @@ class Page(_Closeable):
         connection.check(self._handle, error)
         return result
 
+    async def _add_picture(self, error: Union[Error, ExpectationError], locator: Optional[Mapping[str, Any]]) -> None:
+        """If the launch asked for it. The error is what counts, so nobody hears of a picture that cannot be had."""
+        if not self._context._browser._takes_pictures:
+            return
+        reason = error.detail if isinstance(error, Error) else str(error)
+        params = {"page": self._handle, "reason": reason, **({} if locator is None else {"locator": locator})}
+        try:
+            result, problem = await self._connection.wait(self._connection.send("page.failureScreenshot", params))
+        except Error:
+            return
+        if problem is None:
+            error.screenshot = base64.b64decode(result["data"])
+
     def _check_open(self, method: str) -> None:
         lost = self._connection.error
         if lost is not None and not self._connection.is_closing:
@@ -769,7 +792,11 @@ class Locator:
 
     async def _request(self, method: str, timeout: Optional[float], options: Mapping[str, Any] = {}, **params: Any) -> Any:
         reject(method, options)
-        return await self._page._request(method, {"locator": self._params, **params}, timeout)
+        try:
+            return await self._page._request(method, {"locator": self._params, **params}, timeout)
+        except Error as error:
+            await self._page._add_picture(error, self._params)
+            raise
 
     async def click(self, *, timeout: Optional[float] = None, **unsupported_options: Any) -> None:
         await self._request("locator.click", timeout, unsupported_options)
@@ -842,18 +869,33 @@ async def _poll(page: Page, read: Callable[[float], Any], holds: Callable[[Any],
 async def _expect(page: Page, method: str, params: Mapping[str, Any], timeout: Optional[float]) -> None:
     try:
         await page._request(method, params, to_ms(timeout, _EXPECT_MS))
+        return
     except Error as error:
         if error.kind != "ExpectationFailed":
+            await page._add_picture(error, params.get("locator"))
             raise
-        raise AssertionError(error.detail) from None
+        failure = ExpectationError(error.detail)
+    await page._add_picture(failure, params.get("locator"))
+    raise failure
 
 
 async def _expect_poll(
-    page: Page, what: str, read: Callable[[float], Any], holds: Callable[[Any], bool], timeout: Optional[float]
+    page: Page,
+    locator: Optional[Mapping[str, Any]],
+    what: str,
+    read: Callable[[float], Any],
+    holds: Callable[[Any], bool],
+    timeout: Optional[float],
 ) -> None:
-    problem = await _poll(page, read, holds, to_ms(timeout, _EXPECT_MS))
+    try:
+        problem = await _poll(page, read, holds, to_ms(timeout, _EXPECT_MS))
+    except Error as error:
+        await page._add_picture(error, locator)
+        raise
     if problem is not None:
-        raise AssertionError(f"expected {what}, but {problem}")
+        failure = ExpectationError(f"expected {what}, but {problem}")
+        await page._add_picture(failure, locator)
+        raise failure
 
 
 def _show(expected: Any) -> str:
@@ -880,7 +922,7 @@ class PageAssertions:
         if isinstance(expected, str):
             expected = protocol.resolve(self._page._context._base_url, expected)
         what = f"the page {'' if wanted else 'not '}to be at {_show(expected)}"
-        await _expect_poll(self._page, what, self._page._read_url, lambda url: protocol.url_matches(expected, url) is wanted, timeout)
+        await _expect_poll(self._page, None, what, self._page._read_url, lambda url: protocol.url_matches(expected, url) is wanted, timeout)
 
 
 class LocatorAssertions:
@@ -941,23 +983,27 @@ class LocatorAssertions:
             await self._native("expect.text", timeout, expected={"contains" if is_part else "exact": expected})
             return
         self._check_expected(name, expected)
-        read, holds = self._locator.text_content, lambda text: protocol.text_matches(expected, text, is_part) is wanted
-        await self._poll(name, expected, read, holds, timeout)
+        await self._poll(name, expected, "text", lambda text: protocol.text_matches(expected, text, is_part) is wanted, timeout)
 
     async def _value(self, name: str, expected: Any, timeout: Optional[float]) -> None:
         self._check_expected(name, expected)
         wanted = not name.startswith("not_")
         holds = lambda value: bool(value == expected if isinstance(expected, str) else expected.search(value)) is wanted  # noqa: E731
-        await self._poll(name, expected, self._locator.input_value, holds, timeout)
+        await self._poll(name, expected, "value", holds, timeout)
 
     @staticmethod
     def _check_expected(name: str, expected: Any) -> None:
         if not isinstance(expected, (str, re.Pattern)):
             raise unsupported(f"{name}: a {type(expected).__name__} as the expected value")
 
-    async def _poll(self, name: str, expected: Any, read: Any, holds: Callable[[Any], bool], timeout: Optional[float]) -> None:
+    async def _poll(self, name: str, expected: Any, field: str, holds: Callable[[Any], bool], timeout: Optional[float]) -> None:
         what = f"{self._locator!r} {name.replace('_', ' ')} {_show(expected)}"
-        await _expect_poll(self._locator._page, what, lambda left: read(timeout=left), holds, timeout)
+        page, params = self._locator._page, self._locator._params
+
+        async def read(left: float) -> Any:
+            return (await page._request("locator.textContent" if field == "text" else "locator.inputValue", {"locator": params}, left))[field]
+
+        await _expect_poll(page, params, what, read, holds, timeout)
 
 
 @overload

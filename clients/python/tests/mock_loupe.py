@@ -187,6 +187,7 @@ METHODS = {
     "page.goto": (fields(page=text, url=text, waitUntil_=one_of("load", "domcontentloaded"), timeoutMs_=MS), None),
     "page.evaluate": (script(), {"value": 42}),
     "page.screenshot": (on_page, {"format": "png", "data": "iVBORw=="}),
+    "page.failureScreenshot": (fields(page=text, reason=text, locator_=locator, timeoutMs_=MS), {"format": "png", "data": "iVBORw=="}),
     "page.setViewport": (fields(page=text, width=U32, height=U32, deviceScaleFactor_=number, timeoutMs_=MS), None),
     "page.url": (on_page, None),
     "page.title": (on_page, {"title": "the title"}),
