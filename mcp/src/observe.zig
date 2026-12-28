@@ -44,12 +44,15 @@ pub const Seen = struct {
     cut: usize,
 };
 
-/// The nodes that the page shows now. `scratch` may be freed afterwards, `arena` holds
-/// the result.
-pub fn all(page: *Page, arena: Allocator, scratch: Allocator) !Seen {
+/// The nodes that the page shows now, in `arena`.
+pub fn all(page: *Page, arena: Allocator) !Seen {
     const wait: loupe.locator.Wait = .init(page, .{});
+    // Holds what the browser says, which is much more.
+    var scratch: std.heap.ArenaAllocator = .init(page.gpa);
+    defer scratch.deinit();
     while (true) {
-        return allOnce(page, arena, scratch, wait) catch |err| {
+        _ = scratch.reset(.free_all);
+        return allOnce(page, arena, scratch.allocator(), wait) catch |err| {
             // The old document may go in the middle of it.
             if (err != error.BetweenPages and err != error.BrowserRefused) return err;
             if (wait.isOver()) return if (err == error.BetweenPages) error.Timeout else err;
@@ -75,21 +78,50 @@ fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locato
     return .{ .frame = after, .title = listed.title, .nodes = listed.nodes, .cut = listed.cut };
 }
 
-/// One node as the page has it now, without its place, or null if it is not listed any
-/// more: it is gone, or not to be seen.
-pub fn one(page: *Page, arena: Allocator, id: i64) !?Node {
-    const tree = page.call(arena, "Accessibility.getPartialAXTree", .{ .backendNodeId = id, .fetchRelatives = false }) catch |err| return if (err == error.BrowserRefused) null else err;
-    const node = for (items(member(tree, "nodes"))) |node| {
-        if (integer(member(node, "backendDOMNodeId")) == id) break node;
-    } else return null;
-    if (isIgnored(node)) return null;
+/// A node with its element, as the page has it now.
+pub const Detail = struct {
+    /// Without its place.
+    node: Node,
+    element: Element,
+
+    /// Null for what is neither on nor off.
+    pub fn isChecked(self: Detail) ?bool {
+        const state = self.node.state("checked");
+        return if (std.mem.eql(u8, state, "checked")) true else if (std.mem.eql(u8, state, "checked=false")) false else null;
+    }
+
+    /// What decides the meaning of a press and can be asked for inside of its event. For
+    /// a mouse that is also what a click turns around.
+    pub fn expected(self: Detail, arena: Allocator, is_mouse: bool) Allocator.Error!loupe.locator.Expected {
+        const usable = [_][]const u8{ "disabled", "aria-disabled", "aria-label" };
+        const turned = usable ++ [_][]const u8{ "aria-checked", "aria-pressed", "aria-expanded" };
+        const kind = self.element.attribute("type") orelse "";
+        const is_box = self.element.is("input") and (std.ascii.eqlIgnoreCase(kind, "checkbox") or std.ascii.eqlIgnoreCase(kind, "radio"));
+        return .{
+            .attributes = try self.element.pick(arena, &.{ "href", "type", "role" }),
+            .states = try self.element.pick(arena, if (is_mouse) &turned else &usable),
+            .checked = if (is_mouse and is_box) self.isChecked() else null,
+        };
+    }
+};
+
+/// Null if the node is not listed any more: it is gone, or not to be seen.
+pub fn one(page: *Page, arena: Allocator, id: i64) !?Detail {
+    // The attributes first. If they change before the tree is read, then either that has
+    // changed as well, or they are not those that `Detail.expected` says.
     const described = page.call(arena, "DOM.describeNode", .{ .backendNodeId = id, .depth = 0 }) catch |err| return if (err == error.BrowserRefused) null else err;
     const own = member(described, "node");
     var attributes: std.ArrayList([2][]const u8) = .empty;
     const flat = items(member(own, "attributes"));
     var index: usize = 0;
     while (index + 1 < flat.len) : (index += 2) try attributes.append(arena, .{ string(flat[index]) orelse "", string(flat[index + 1]) orelse "" });
-    return try describe(arena, node, id, .{ .tag = string(member(own, "nodeName")) orelse "", .attributes = attributes.items });
+    const element: Element = .{ .tag = string(member(own, "nodeName")) orelse "", .attributes = attributes.items };
+    const tree = page.call(arena, "Accessibility.getPartialAXTree", .{ .backendNodeId = id, .fetchRelatives = false }) catch |err| return if (err == error.BrowserRefused) null else err;
+    const node = for (items(member(tree, "nodes"))) |node| {
+        if (integer(member(node, "backendDOMNodeId")) == id) break node;
+    } else return null;
+    if (isIgnored(node)) return null;
+    return .{ .node = try describe(arena, node, id, element), .element = element };
 }
 
 const Element = struct {
@@ -100,6 +132,12 @@ const Element = struct {
     fn attribute(self: Element, name: []const u8) ?[]const u8 {
         for (self.attributes) |own| if (std.mem.eql(u8, own[0], name)) return own[1];
         return null;
+    }
+
+    fn pick(self: Element, arena: Allocator, names: []const []const u8) Allocator.Error![]const loupe.locator.Attribute {
+        const out = try arena.alloc(loupe.locator.Attribute, names.len);
+        for (out, names) |*own, name| own.* = .{ .name = name, .value = self.attribute(name) };
+        return out;
     }
 
     fn is(self: Element, tag: []const u8) bool {
@@ -368,6 +406,31 @@ test "nodes are joined with their attributes, and passwords stay hidden" {
     try testing.expectEqual(4, listed.nodes[3].parent.?);
     // Its element is not known.
     try testing.expectEqual(null, listed.nodes[4].value);
+}
+
+test "what a press is held to is what the element had, and a click also to what it turns around" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name: Text = try .of(arena, "Wrap");
+    const box: Detail = .{
+        .node = .{ .id = 3, .role = "checkbox", .name = name, .states = &.{ "disabled", "checked=false" } },
+        // The attribute only says how the box began.
+        .element = .{ .tag = "INPUT", .attributes = &.{ .{ "type", "CheckBox" }, .{ "checked", "" }, .{ "disabled", "" }, .{ "aria-pressed", "false" } } },
+    };
+    const click = try box.expected(arena, true);
+    try testing.expectEqualStrings(
+        \\{"attributes":[{"name":"href","value":null},{"name":"type","value":"CheckBox"},{"name":"role","value":null}],"states":[{"name":"disabled","value":""},{"name":"aria-disabled","value":null},{"name":"aria-label","value":null},{"name":"aria-checked","value":null},{"name":"aria-pressed","value":"false"},{"name":"aria-expanded","value":null}],"checked":false}
+    , try std.json.Stringify.valueAlloc(arena, click, .{}));
+    const key = try box.expected(arena, false);
+    try testing.expectEqual(3, key.states.len);
+    try testing.expectEqual(null, key.checked);
+    // Only a real box has the state that the page can be asked for.
+    const other: Detail = .{ .node = .{ .id = 4, .role = "switch", .name = name, .states = &.{"checked"} }, .element = .{ .tag = "DIV", .attributes = &.{.{ "aria-checked", "true" }} } };
+    try testing.expectEqual(true, other.isChecked());
+    try testing.expectEqual(null, (try other.expected(arena, true)).checked);
+    const mixed: Detail = .{ .node = .{ .id = 5, .role = "checkbox", .name = name, .states = &.{"checked=mixed"} }, .element = box.element };
+    try testing.expectEqual(null, (try mixed.expected(arena, true)).checked);
 }
 
 test "a page that is too long is cut at its end" {

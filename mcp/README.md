@@ -71,8 +71,8 @@ may change.
 change has the same number again. The last 16 are kept.
 
 `page.act` takes refs together with the revision. The live page is asked about the node
-again and again while the action waits for the element to be ready, and once more right before the action. It is refused
-with `StaleRef`, and nothing is done, when
+again and again while the action waits for the element to be ready, and a last time right before the press, when the mouse is
+over it already. It is refused with `StaleRef`, and nothing is done, when
 
 - the page shows another document,
 - the node is gone or hidden,
@@ -80,6 +80,17 @@ with `StaleRef`, and nothing is done, when
 - the node means something else: another role or name, `href` or `type`, or it is disabled now and was not, or the other way
   round. For a click also when it was checked, pressed or expanded and is not now, or the other way round, because the same
   click would do the opposite.
+
+As the press arrives, the page itself compares the attributes once more, before any code of its own runs: `href`, `type`,
+`role`, `aria-label`, whether it is disabled, and for the mouse whether it is checked, pressed or expanded. If one is not as
+in the last look, nothing is pressed.
+
+Two cases are not that simple, and their messages say that the element may have been clicked or pressed already. Then look
+before you try again:
+
+- `PressInterrupted`: the press had begun, and the element was replaced, or got another `href`, `type`, `role` or check
+  mark, before its end. The rest of the press was kept from the page. Also actions without a ref can end like this.
+- `StaleRef` of `check` and `uncheck`, which look at the element after their click as well.
 
 Values, focus and places do not count, and neither does what happens to other nodes. Nothing similar is looked for instead.
 The roles `text` and `document` are not elements. They are there to be read, and an action on one is `WrongElement`.
@@ -98,17 +109,25 @@ When there is nothing to compare with, `full` is true, `why` says the reason, an
 
 `page.goto` and `page.wait` wait for five seconds themselves. After that the script is suspended, and `exec` answers with a
 snapshot of the script and a wait key. `resume` with both goes on waiting, for up to twenty seconds each time, and then runs
-the rest of the script. `timeout_ms` counts for all of it. When it is over, the script gets `Timeout`, and can catch it.
+the rest of the script. `timeout_ms` counts from the call of the tool, for all of it, and also while nobody resumes. When it is
+over, the script gets `Timeout`, and can catch it. What came only after that does not count.
+
+`page.goto` waits for the page that it went to, and for those that this one moves on to by itself. If something else takes
+the page to another address meanwhile, such as another script, a click or `page.eval`, it is `NavigationSuperseded`.
+
+Requests are answered one after the other. So one that comes while a script runs has to wait, also a cancellation, which
+stops nothing.
 
 ## Limits
 
 - A snapshot has at most 2000 nodes and 256 KiB of text. `cut` says how many nodes at the end are missing. A text is cut
-  after 300 bytes, but compared as a whole. A page of more than 30000 elements is `PageTooLarge`.
+  after 300 bytes, but compared as a whole. A page of more than 30000 elements is `PageTooLarge`; those
+  in shadow roots are not counted.
 - What is in frames is not listed, only the frame itself. New windows are not seen.
 - Values of password fields are left out. That is by `type` or `autocomplete`; a page that turns such a field into a plain
   one, without saying so, shows it.
-- Between the last look at a node and the press there are a few milliseconds. When the node leaves in them, nothing is
-  pressed. When it gets another name in them, it is.
+- Between the last look at a node and the press there are a few milliseconds. When the node leaves in them, or one of the
+  attributes above changes, nothing is pressed. When only its text changes in them, it is.
 - Scripts can read and write the cookies of their sessions, and run JavaScript in pages. Use turret's guards in a program of
   your own if that is too much.
 - What pages say is not to be trusted. The server only bounds its size and tells the model that it is data.

@@ -13,7 +13,18 @@ const files = [_]loupe.MemoryFile{
     .{ .path = "index.html", .body = "<!doctype html><title>blank</title><body>" },
     .{ .path = "second.html", .body = "<!doctype html><title>second</title><button>Save</button>" },
     .{ .path = "mixed.html", .body = @embedFile("mixed.html") },
+    .{ .path = "slow.html", .body = slow_page },
 };
+
+/// Never loaded, because its picture does not come. Can go on to another page by itself.
+const slow_page =
+    \\<!doctype html><title>slow</title><a href="/second.html">Next</a>
+    \\<script>
+    \\const given = new URLSearchParams(location.search);
+    \\document.write(`<img src="${given.get("hang")}">`);
+    \\if (given.has("next")) setTimeout(() => location.replace(given.get("next")), 900);
+    \\</script>
+;
 
 /// What the scripts below have in common.
 const prelude =
@@ -26,6 +37,9 @@ const prelude =
     \\fn at(s, name) { return s.nodes.find(n => n.role != "text" && n.name == name).ref }
     \\fn click(s, ref) { page.act({ page: p, revision: s.revision, timeout_ms: 1000, actions: [{ action: "click", ref }] }) }
     \\fn why(f) { try { f(); return "ok" } catch e { return e.code + ": " + e.message } }
+    \\// Once, while the mouse moves to what is to be pressed. Chromium also moves it by itself,
+    \\// but only while a press is on its way there is a style of its own.
+    \\fn between(change) { js("{ let isDone = false; addEventListener('pointermove', () => { if (isDone || document.adoptedStyleSheets.length === 0) return; isDone = true; " + change + " }) } 0") }
     \\
 ;
 
@@ -84,6 +98,29 @@ const Stand = struct {
             .suspended => |own| std.debug.print("{s}\nsuspended with {s}\n", .{ script, own.wait_key }),
         }
         return error.ScriptDidNotEnd;
+    }
+
+    const Suspended = @FieldType(@FieldType(turret.engine.Report, "outcome"), "suspended");
+
+    fn untilSuspended(self: *Stand, script: []const u8) !Suspended {
+        const report = try self.engine.exec(self.arena(), try std.mem.concat(self.arena(), u8, &.{ self.names, script }), .{});
+        if (report.outcome == .suspended) return report.outcome.suspended;
+        std.debug.print("{s}\nwas not suspended\n", .{script});
+        return error.ScriptWasNotSuspended;
+    }
+
+    /// Resumes the script until it ends, and returns what it gives, or why it failed.
+    fn finish(self: *Stand, suspended: Suspended) ![]const u8 {
+        const waiter = self.host.waiter();
+        for (0..40) |_| {
+            const answer = try waiter.poll(waiter.context, self.arena(), suspended.capability.name, suspended.wait_key) orelse continue;
+            const report = try self.engine.@"resume"(self.arena(), suspended.snapshot, suspended.wait_key, answer);
+            return switch (report.outcome) {
+                .done, .failed => |text| text,
+                .suspended => error.ScriptDidNotEnd,
+            };
+        }
+        return error.WaitDidNotEnd;
     }
 
     fn expect(self: *Stand, script: []const u8, json: []const u8) !void {
@@ -182,7 +219,7 @@ test "a ref is refused when its node is not what the caller saw" {
         "its state expanded was expanded=false and is expanded now",
         "ok [\"Save\"]",
     });
-    try stand.expectParts("let s = show(\"<p>words</p>\")\n[why(() => click(s, s.nodes.find(n => n.role == \"text\").ref)), why(() => click(s, s.nodes[0].ref))]", &.{ "is a text, which is only there to be read", "WrongElement" });
+    try stand.expectParts("let s = show(\"<p>words</p>\")\n[why(() => click(s, s.nodes.find(n => n.role == \"text\").ref)), why(() => click(s, s.nodes[0].ref)), to_json(js(\"log\"))]", &.{ "is a text, which is only there to be read", "WrongElement", "[]" });
     // Nothing else was pressed.
     try stand.expectParts(
         \\let s = show("<button id=a>Save</button><button>Save</button>")
@@ -224,6 +261,120 @@ test "an element that turns into another one while it is waited for is not press
         \\js("document.body.insertAdjacentHTML('beforeend', '<div style=\"position:fixed;inset:0\"></div>'); 0")
         \\return [first, second + to_json(js("log")), why(() => click(s, at(s, "Save")))]
     , &.{ "StaleRef", "ok[\"Save\"]", "ElementNotClickable" });
+}
+
+test "a node that turns into another one right before the press is not pressed" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    try stand.expectParts(
+        \\let out = []
+        \\fn during(html, change, action) {
+        \\  let s = show(html)
+        \\  if change != "" { between(change) }
+        \\  let got = why(() => page.act({ page: p, revision: s.revision, timeout_ms: 2000, actions: [merge(action, { ref: at(s, "Save") })] }))
+        \\  push(out, got + " " + to_json(js("[a.type === 'checkbox' ? a.checked : a.value ?? a.hash, location.hash, log]")))
+        \\}
+        \\let press = { action: "click" }
+        \\during("<a id=a href='#one'>Save</a>", "a.href = '#two'", press)
+        \\during("<button id=a>Save</button>", "a.textContent = 'Delete'", press)
+        \\during("<button id=a aria-pressed=false>Save</button>", "a.setAttribute('aria-pressed', true)", press)
+        \\during("<input type=checkbox id=a aria-label=Save>", "a.checked = true", press)
+        \\during("<input type=checkbox id=a aria-label=Save>", "a.checked = true", { action: "check" })
+        \\during("<input type=checkbox id=a aria-label=Save checked>", "a.checked = false", { action: "uncheck" })
+        \\during("<input id=a aria-label=Save onfocus=\"this.type = 'password'\">", "", { action: "fill", value: "x" })
+        \\during("<select id=a aria-label=Save onfocus=\"this.setAttribute('role', 'listbox')\"><option>S<option>M</select>", "", { action: "select", value: "M" })
+        \\return out
+    , &.{
+        "its href was \"#one\" and is \"#two\" now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [\"#two\",\"\",[]]",
+        "its name was \"Save\" and is \"Delete\" now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [\"\",\"\",[]]",
+        "its state pressed was pressed=false and is pressed now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [\"\",\"\",[]]",
+        "its state checked was checked=false and is checked now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [true,\"\",[]]",
+        "ok [true,\"\",[]]",
+        "ok [false,\"\",[]]",
+        "its type was \"\" and is \"password\" now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [\"\",\"\",[]]",
+        "its role was combobox and is listbox now. Nothing was done to it. Call page.changes or page.snapshot, and choose again [\"S\",\"\",[]]",
+    });
+    // The press itself may turn something around, but not change where it leads.
+    try stand.expectParts(
+        \\let out = []
+        \\fn pressed(html) {
+        \\  let s = show(html)
+        \\  push(out, why(() => click(s, at(s, "Save"))) + " " + to_json(js("[location.hash, log]")))
+        \\}
+        \\pressed("<button aria-expanded=false onpointerdown=\"this.setAttribute('aria-expanded', true)\">Save</button>")
+        \\pressed("<a href='#one' onpointerdown=\"this.href = '#two'\">Save</a>")
+        \\return out
+    , &.{ "ok [\"\",[\"Save\"]]", "It may have been pressed already. Look at the page before you try again [\"\",[]]" });
+    try stand.expectParts("let s = show(\"<a href='#one' onpointerdown=\\\"this.href = '#two'\\\">Save</a>\")\n[why(() => click(s, at(s, \"Save\")))]", &.{"PressInterrupted: "});
+}
+
+/// Counts what is taken from another allocator.
+const Meter = struct {
+    child: Allocator,
+    now: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *Meter) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn count(self: *Meter, old: usize, new: usize) void {
+        // What came before the meter is given back as well.
+        self.now = (self.now + new) -| old;
+        self.peak = @max(self.peak, self.now);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *Meter = @ptrCast(@alignCast(context));
+        const bytes = self.child.rawAlloc(len, alignment, address) orelse return null;
+        self.count(0, len);
+        return bytes;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
+        const self: *Meter = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, len, address)) return false;
+        self.count(memory.len, len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
+        const self: *Meter = @ptrCast(@alignCast(context));
+        const bytes = self.child.rawRemap(memory, alignment, len, address) orelse return null;
+        self.count(memory.len, len);
+        return bytes;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *Meter = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, address);
+        self.count(memory.len, 0);
+    }
+};
+
+test "an action that is tried many times takes no more memory than one that is tried once" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    var meter: Meter = .{ .child = testing.allocator };
+    stand.engine.gpa = meter.allocator();
+    stand.host.gpa = meter.allocator();
+    defer stand.host.gpa = testing.allocator;
+    defer stand.engine.gpa = testing.allocator;
+    var peaks: [2]usize = undefined;
+    for (&peaks, [_]u32{ 0, 3000 }) |*peak, limit| {
+        meter.peak = 0;
+        try stand.expectParts(try std.fmt.allocPrint(stand.arena(),
+            \\let s = show("<button id=a>Save</button><div style='position:fixed;inset:0'></div>")
+            \\js("a.dataset.much = 'x'.repeat(1000000); 0")
+            \\[why(() => page.act({{ page: p, revision: s.revision, timeout_ms: {d}, actions: [{{ action: "click", ref: at(s, "Save") }}] }}))]
+        , .{limit}), &.{"ElementNotClickable"});
+        peak.* = meter.peak;
+    }
+    errdefer std.debug.print("{d} bytes at once, and then {d}\n", .{ peaks[0], peaks[1] });
+    try testing.expect(peaks[0] > 1_000_000);
+    try testing.expect(peaks[1] < 2 * peaks[0]);
 }
 
 test "a batch stops at the first action that fails, and says which" {
@@ -362,11 +513,11 @@ test "each node of a page is found again as it was listed" {
     defer stand.deinit();
     _ = try stand.run("page.goto({ page: p, url: site + \"/mixed.html\" })");
     const page = &stand.host.tabs.items[0].page;
-    const seen = try loupe_mcp.observe.all(page, stand.arena(), stand.arena());
+    const seen = try loupe_mcp.observe.all(page, stand.arena());
     try testing.expect(seen.nodes.len > 20);
     for (seen.nodes) |node| {
         errdefer std.debug.print("{s} '{s}'\n", .{ node.role, node.name.shown });
-        var again = (try loupe_mcp.observe.one(page, stand.arena(), node.id)).?;
+        var again = (try loupe_mcp.observe.one(page, stand.arena(), node.id)).?.node;
         try testing.expectEqual(null, try loupe_mcp.snapshot.difference(stand.arena(), node, again, true));
         again.parent = node.parent;
         again.after = node.after;
@@ -448,6 +599,19 @@ test "sessions are kept apart, and there are only so many" {
     , &.{ "TooManyPages", "TooManySessions", "UnknownSession" });
 }
 
+test "a browser that has gone leaves no sessions behind" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    stand.names = "";
+    _ = try stand.run("for i in 1..8 { session.open() }");
+    for ([_][]const u8{ "let s = session.open()\nreturn len(session.list())", "len(session.list())" }, [_][]const u8{ "1", "0" }) |script, json| {
+        const control = stand.host.browser.?.control;
+        while (!control.is_closed) _ = control.call(stand.arena(), "Browser.close", struct {}{}, loupe.websocket.milliseconds(testing.io, 10_000), {}) catch {};
+        try stand.expect(script, json);
+    }
+}
+
 test "files of this machine cannot be opened, and what fails to load says so" {
     var stand: Stand = undefined;
     try stand.init();
@@ -507,4 +671,70 @@ test "a long wait suspends the script, and the host finds out how it ends" {
     const waiter = stand.host.waiter();
     const unknown = (try waiter.poll(waiter.context, arena, "page.wait", "w1older")).?;
     try testing.expectEqualStrings("WaitForgotten", unknown.raised.code);
+}
+
+test "a script that waits for a page gets that one and no other" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const arena = stand.arena();
+    // Takes connections, and never says anything.
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var silent = try address.listen(testing.io, .{});
+    defer silent.deinit(testing.io);
+    const hang = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{silent.socket.address.getPort()});
+    stand.names = try std.fmt.allocPrint(arena, "{s}let hang = \"{s}\"\nlet slow = site + \"/slow.html?hang=\" + hang\n", .{ stand.names, hang });
+    stand.host.options.resume_ms = 300;
+    const go = "try { return page.goto({ page: p, url: URL }).url } catch e { return e.code + \": \" + e.message }";
+    const superseded = "NavigationSuperseded: the page went to another address";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "slow", "js(\"location.href = '/second.html'; 0\")", superseded },
+        .{ "slow", "page.act({ page: p, actions: [{ action: \"click\", css: \"a\" }] })", superseded },
+        .{ "slow", "page.goto({ page: p, url: site + \"/second.html\" })", superseded },
+        // Chromium has not even answered.
+        .{ "hang", "page.goto({ page: p, url: site + \"/second.html\" })", superseded },
+        // The page itself goes on, which is still what was asked for.
+        .{ "slow + \"&next=/second.html\"", "", "/second.html\"" },
+    }) |case| {
+        const url, const other, const end = case;
+        errdefer std.debug.print("{s}, and then {s}\n", .{ url, other });
+        _ = try stand.run("page.goto({ page: p, url: site + \"/\" })");
+        stand.host.options.inline_ms = 400;
+        const suspended = try stand.untilSuspended(try std.mem.replaceOwned(u8, arena, go, "URL", url));
+        stand.host.options.inline_ms = 5000;
+        if (other.len > 0) {
+            _ = try stand.run(other);
+            _ = try stand.run("page.wait({ page: p, expression: \"document.title === 'second' && document.readyState === 'complete'\" })");
+        }
+        const got = try stand.finish(suspended);
+        errdefer std.debug.print("got {s}\n", .{got});
+        try testing.expect(std.mem.find(u8, got, end) != null);
+        try testing.expect(other.len == 0 or std.mem.find(u8, got, "/second.html") == null);
+    }
+    // Nobody else came, but the time is up.
+    stand.host.options.inline_ms = 200;
+    for ([_][]const u8{ "slow", "hang" }, [_][]const u8{ "Timeout: the page is still loading", "Timeout: the server has not answered yet" }) |url, end| {
+        const script = try std.mem.replaceOwned(u8, arena, go, "URL", try std.mem.concat(arena, u8, &.{ url, ", timeout_ms: 900" }));
+        const got = try stand.finish(try stand.untilSuspended(script));
+        errdefer std.debug.print("got {s}\n", .{got});
+        try testing.expect(std.mem.find(u8, got, end) != null);
+    }
+}
+
+test "what comes after the time of a wait does not count" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    _ = try stand.run("show(\"<p>x</p>\")");
+    stand.host.options.inline_ms = 100;
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    const suspended = try stand.untilSuspended("try { return page.wait({ page: p, css: \"#late\", timeout_ms: 600 }) } catch e { return e.code + \": \" + e.message }");
+    const rest = 700 - start.untilNow(testing.io).raw.toMilliseconds();
+    if (rest > 0) try testing.io.sleep(.fromMilliseconds(rest), .awake);
+    _ = try stand.run("js(\"document.body.innerHTML = '<p id=late>y</p>'; 0\")");
+    const got = try stand.finish(suspended);
+    errdefer std.debug.print("got {s}\n", .{got});
+    try testing.expect(std.mem.find(u8, got, "Timeout: ") != null);
+    // It says still what was missing.
+    try testing.expect(std.mem.find(u8, got, "#late") != null);
 }
