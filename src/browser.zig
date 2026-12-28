@@ -27,7 +27,8 @@ const WIPE_PAUSE_MS: i64 = 50;
 pub const env_name = "CHROME";
 
 pub const Options = struct {
-    /// Chromium to start. Null looks for one with `findExecutable`.
+    /// Chromium to start, as a path or as a name in `PATH`. Null looks for one with
+    /// `findExecutable`.
     executable: ?[]const u8 = null,
     /// Needed as root and in containers without user namespaces. Only for pages
     /// that you trust.
@@ -94,7 +95,7 @@ pub const Browser = struct {
 
     /// Starts Chromium, which gets the environment `environ_map` as well.
     pub fn launch(gpa: Allocator, io: Io, environ_map: *const Environ.Map, options: Options) !Browser {
-        const executable = if (options.executable) |path| try gpa.dupe(u8, path) else try findExecutable(gpa, io, environ_map);
+        const executable = if (options.executable) |named| try findNamed(gpa, io, environ_map, named) else try findExecutable(gpa, io, environ_map);
         defer gpa.free(executable);
         const profile = try makeProfile(gpa, io, options.profile_parent);
         errdefer gpa.free(profile);
@@ -459,10 +460,7 @@ const places = switch (builtin.os.tag) {
 /// The Chromium that `CHROME` names, or else the first one in `PATH` or in the
 /// usual places. The caller frees the path.
 pub fn findExecutable(gpa: Allocator, io: Io, environ_map: *const Environ.Map) ![]u8 {
-    if (environ_map.get(env_name)) |named| if (named.len > 0) {
-        if (std.mem.findAny(u8, named, "/\\") != null) return if (isExecutable(io, named)) gpa.dupe(u8, named) else error.BrowserNotFound;
-        return try inPath(gpa, io, environ_map, named) orelse error.BrowserNotFound;
-    };
+    if (environ_map.get(env_name)) |named| if (named.len > 0) return findNamed(gpa, io, environ_map, named);
     for (path_names) |name| if (try inPath(gpa, io, environ_map, name)) |found| return found;
     for (places) |place| {
         const base = if (place[0]) |name| environ_map.get(name) orelse continue else "";
@@ -471,6 +469,13 @@ pub fn findExecutable(gpa: Allocator, io: Io, environ_map: *const Environ.Map) !
         gpa.free(path);
     }
     return error.BrowserNotFound;
+}
+
+/// Looks before anything is started, because on some systems a start that fails
+/// leaves a dead process until this one ends.
+fn findNamed(gpa: Allocator, io: Io, environ_map: *const Environ.Map, named: []const u8) ![]u8 {
+    if (std.mem.findAny(u8, named, "/\\") != null) return if (isExecutable(io, named)) gpa.dupe(u8, named) else error.BrowserNotFound;
+    return try inPath(gpa, io, environ_map, named) orelse error.BrowserNotFound;
 }
 
 fn inPath(gpa: Allocator, io: Io, environ_map: *const Environ.Map, name: []const u8) Allocator.Error!?[]u8 {
@@ -545,6 +550,7 @@ test "CHROME comes first, then PATH, and a wrong CHROME is an error" {
     for ([_][]const u8{ "no-such-browser", "/no/such/browser", fixture.root }) |name| {
         try fixture.environ.put(env_name, name);
         try testing.expectError(error.BrowserNotFound, findExecutable(testing.allocator, testing.io, &fixture.environ));
+        try testing.expectError(error.BrowserNotFound, Browser.launch(testing.allocator, testing.io, &fixture.environ, .{ .executable = name, .profile_parent = fixture.root }));
     }
 }
 
