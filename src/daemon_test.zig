@@ -348,6 +348,11 @@ test "locators find, act and say what is wrong" {
         try testing.expect(std.mem.find(u8, detail, case[3]) != null);
     }
 
+    // A page that is busy for longer than the limit still gives the reason.
+    _ = try session.ask("page.evaluate", .{ .page = "p1", .expression = "void setTimeout(() => { const end = Date.now() + 1000; while (Date.now() < end); }, 50)" });
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    _ = try session.expectKind("ElementNotReady", "locator.fill", .{ .page = "p1", .locator = .{ .label = "Locked" }, .value = "a", .timeoutMs = 100 });
+
     _ = try session.ask("locator.click", .{ .page = "p1", .locator = .{ .role = "link", .name = "Home" } });
     _ = try session.ask("page.waitForURL", .{ .page = "p1", .url = "**/index.html" });
     _ = try session.ask("expect.url", .{ .page = "p1", .url = try std.mem.concat(arena, u8, &.{ try session.url("/"), "index.html" }) });

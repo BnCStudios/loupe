@@ -79,7 +79,8 @@ closed, and then fail with `UnknownHandle`. Closing a browser closes its context
 
 All times are in milliseconds, in fields that end in `Ms`, and have to be more than 0. Every request ends. `timeoutMs`
 of `browser.launch` or `browser.connectOverCDP` is the limit for that and the default for all requests to its pages, 30000
-unless given. Methods of a page or locator take a `timeoutMs` for this one request.
+unless given. Methods of a page or locator take a `timeoutMs` for this one request. A locator, an expectation or a wait for an address or an element
+may take about ten seconds longer when the page is busy and does not answer, so that the error has the reason.
 
 ## Errors
 

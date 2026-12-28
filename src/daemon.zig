@@ -767,7 +767,21 @@ const Daemon = struct {
         };
     }
 
+    /// The page for something that waits by itself for at most `timeout_ms`. The limit of
+    /// the page stays, or else a page that is busy for a moment would be `error.Timeout`
+    /// instead of the reason.
+    fn useToWait(self: *Daemon, handle: []const u8, timeout_ms: ?u32) !*Page {
+        const page = try self.use(handle, timeout_ms);
+        page.timeout_ms = self.page_timeout_ms;
+        return page;
+    }
+
     fn locate(self: *Daemon, params: anytype) !locators.Locator {
+        return self.toLocator(try self.useToWait(params.page, params.timeoutMs), params.locator);
+    }
+
+    /// For what looks once and does not wait.
+    fn locateNow(self: *Daemon, params: OnLocator) !locators.Locator {
         return self.toLocator(try self.use(params.page, params.timeoutMs), params.locator);
     }
 
@@ -997,11 +1011,11 @@ const methods = struct {
     }
 
     pub fn @"page.waitForSelector"(d: *Daemon, _: Allocator, p: struct { page: []const u8, selector: []const u8, state: locators.State = .visible, timeoutMs: ?u32 = null }) !void {
-        try (try d.use(p.page, p.timeoutMs)).locator(p.selector).first().waitFor(p.state, .{ .timeout_ms = p.timeoutMs });
+        try (try d.useToWait(p.page, p.timeoutMs)).locator(p.selector).first().waitFor(p.state, .{ .timeout_ms = p.timeoutMs });
     }
 
     pub fn @"page.waitForURL"(d: *Daemon, _: Allocator, p: struct { page: []const u8, url: []const u8, timeoutMs: ?u32 = null }) !void {
-        try expect.waitForUrl(try d.use(p.page, p.timeoutMs), p.url, .{ .timeout_ms = p.timeoutMs });
+        try expect.waitForUrl(try d.useToWait(p.page, p.timeoutMs), p.url, .{ .timeout_ms = p.timeoutMs });
     }
 
     pub fn @"page.waitForFunction"(d: *Daemon, arena: Allocator, p: struct { page: []const u8, expression: ?[]const u8 = null, function: ?[]const u8 = null, arg: ?Value = null, timeoutMs: ?u32 = null }) !void {
@@ -1068,7 +1082,7 @@ const methods = struct {
     }
 
     pub fn @"locator.count"(d: *Daemon, _: Allocator, p: OnLocator) !struct { count: usize } {
-        return .{ .count = try (try d.locate(p)).count() };
+        return .{ .count = try (try d.locateNow(p)).count() };
     }
 
     pub fn @"locator.click"(d: *Daemon, _: Allocator, p: OnLocator) !void {
@@ -1108,7 +1122,7 @@ const methods = struct {
     }
 
     pub fn @"locator.isVisible"(d: *Daemon, _: Allocator, p: OnLocator) !struct { visible: bool } {
-        return .{ .visible = try (try d.locate(p)).isVisible() };
+        return .{ .visible = try (try d.locateNow(p)).isVisible() };
     }
 
     pub fn @"expect.visible"(d: *Daemon, _: Allocator, p: OnLocator) !void {
@@ -1128,7 +1142,7 @@ const methods = struct {
     }
 
     pub fn @"expect.url"(d: *Daemon, _: Allocator, p: struct { page: []const u8, url: []const u8, timeoutMs: ?u32 = null }) !void {
-        try expect.expectUrl(try d.use(p.page, p.timeoutMs), p.url, .{ .timeout_ms = p.timeoutMs });
+        try expect.expectUrl(try d.useToWait(p.page, p.timeoutMs), p.url, .{ .timeout_ms = p.timeoutMs });
     }
 
     pub fn @"cdp.send"(d: *Daemon, arena: Allocator, p: struct { page: ?[]const u8 = null, browser: ?[]const u8 = null, method: []const u8, params: Value = .{ .object = .empty }, timeoutMs: ?u32 = null }) !struct { result: Value } {
