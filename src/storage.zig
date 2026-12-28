@@ -79,7 +79,7 @@ pub fn exportState(page: *Page, arena: Allocator, options: ExportOptions) !Stora
     for (options.origins) |origin| try validateOrigin(page, origin);
     const all_cookies = try cookies(page, arena);
     var out: std.ArrayList(Origin) = .empty;
-    const shown = try ownOrigin(page, arena, .read);
+    const shown = (try ownOrigin(page, arena, null, .read)).?;
     if (shown.localStorage.len > 0) try out.append(arena, shown);
 
     var others: std.ArrayList([]const u8) = .empty;
@@ -110,14 +110,10 @@ pub fn importState(page: *Page, state: StorageState) !void {
     const arena = arena_state.allocator();
     var tab: ?*Tab = null;
     defer if (tab) |own| own.close();
-    const shown = if (state.origins.len > 0) try ownOrigin(page, arena, .ask) else return;
     for (state.origins) |origin| {
         if (origin.localStorage.len == 0) continue;
         const bare = std.mem.trimEnd(u8, origin.origin, "/");
-        if (std.mem.eql(u8, bare, shown.origin)) {
-            _ = try ownOrigin(page, arena, .{ .write = origin.localStorage });
-            continue;
-        }
+        if (try ownOrigin(page, arena, bare, .{ .write = origin.localStorage }) != null) continue;
         if (tab == null) tab = try .open(page);
         _ = try tab.?.access(arena, bare, .{ .write = origin.localStorage });
     }
@@ -168,11 +164,15 @@ fn readCookies(arena: Allocator, list: Value) ![]const Cookie {
 /// `http` or `https`, a host, and nothing after the port.
 fn isOrigin(origin: []const u8) bool {
     const rest = std.mem.cutPrefix(u8, origin, "http://") orelse std.mem.cutPrefix(u8, origin, "https://") orelse return false;
-    const host = std.mem.cutSuffix(u8, rest, "/") orelse rest;
-    if (host.len == 0) return false;
-    return for (host) |byte| {
-        if (byte <= ' ' or byte >= 0x7f or std.mem.findScalar(u8, "/\\?#@", byte) != null) break false;
-    } else true;
+    const place = std.mem.cutSuffix(u8, rest, "/") orelse rest;
+    for (place) |byte| if (byte <= ' ' or byte >= 0x7f or std.mem.findScalar(u8, "/\\?#@", byte) != null) return false;
+    // The colons of an IPv6 address are in brackets.
+    const end = if (std.mem.startsWith(u8, place, "[")) (std.mem.findScalar(u8, place, ']') orelse return false) + 1 else std.mem.findScalar(u8, place, ':') orelse place.len;
+    if (end == 0) return false;
+    if (end == place.len) return true;
+    if (place[end] != ':') return false;
+    for (place[end + 1 ..]) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return if (std.fmt.parseInt(u16, place[end + 1 ..], 10)) |_| true else |_| false;
 }
 
 fn validateOrigin(page: *Page, origin: []const u8) !void {
@@ -189,12 +189,12 @@ fn addFrameOrigins(arena: Allocator, out: *std.ArrayList([]const u8), tree: ?Val
     if (children == .array) for (children.array.items) |child| try addFrameOrigins(arena, out, child);
 }
 
-const Access = union(enum) { ask, read, write: []const Item };
+const Access = union(enum) { read, write: []const Item };
 
 /// JavaScript that gives an `Origin`, or null in a document of another one than `wanted`.
 fn accessScript(arena: Allocator, wanted: ?[]const u8, access: Access) Allocator.Error![]const u8 {
     const items: []const Item = switch (access) {
-        .ask, .read => &.{},
+        .read => &.{},
         .write => |items| items,
     };
     return std.fmt.allocPrint(arena,
@@ -221,19 +221,21 @@ fn readOrigin(arena: Allocator, value: Value) !Origin {
     };
 }
 
-/// The storage of the document that the page shows.
-fn ownOrigin(page: *Page, arena: Allocator, access: Access) !Origin {
-    const script = try accessScript(arena, null, access);
+/// The storage of the document that the page shows, or null if that is not one of
+/// `wanted`. The page can go somewhere else at any time, so the script itself looks.
+fn ownOrigin(page: *Page, arena: Allocator, wanted: ?[]const u8, access: Access) !?Origin {
+    const script = try accessScript(arena, wanted, access);
     const wait: locators.Wait = .init(page, .{});
     while (true) {
-        return readOrigin(arena, locators.evaluate(page, arena, wait, script) catch |err| switch (err) {
+        const value = locators.evaluate(page, arena, wait, script) catch |err| switch (err) {
             error.BetweenPages => {
                 if (wait.isOver()) return error.Timeout;
                 try wait.pause();
                 continue;
             },
             else => |e| return e,
-        });
+        };
+        return if (value == .null) null else try readOrigin(arena, value);
     }
 }
 
@@ -255,6 +257,7 @@ const Tab = struct {
         errdefer page.gpa.destroy(self);
         self.* = .{ .page = page, .arena = .init(page.gpa), .target = "" };
         errdefer self.arena.deinit();
+        errdefer if (self.answer) |text| page.gpa.free(text);
         const arena = self.arena.allocator();
         const info = member(try page.call(arena, "Target.getTargetInfo", struct {}{}), "targetInfo");
         const context = string(member(info, "browserContextId")) orelse return error.UnexpectedReply;
@@ -285,7 +288,8 @@ const Tab = struct {
     fn closeTarget(self: *Tab) void {
         const params = .{ .targetId = self.target };
         _ = self.page.call(self.arena.allocator(), "Target.closeTarget", params) catch {
-            self.page.post("Target.closeTarget", params) catch {};
+            // The page itself refuses once it has crashed.
+            self.page.session.post("Target.closeTarget", params) catch {};
         };
         if (self.session.len == 0) return;
         const wait: locators.Wait = .init(self.page, .{ .timeout_ms = LEAVE_MS });
@@ -375,7 +379,7 @@ const testing = std.testing;
 
 test "only a scheme and a host make an origin" {
     for ([_][]const u8{ "http://a", "https://a.test:8443", "http://127.0.0.1:1/", "http://[::1]:80" }) |origin| try testing.expect(isOrigin(origin));
-    for ([_][]const u8{ "", "a.test", "http://", "http:///", "file:///a", "null", "https://a/b", "https://a?b", "https://u@a", "http://a b", "http://a//" }) |origin| {
+    for ([_][]const u8{ "", "a.test", "http://", "http:///", "file:///a", "null", "https://a/b", "https://a?b", "https://u@a", "http://a b", "http://a//", "http://a:x", "http://a:65536", "http://a:", "http://:1", "http://[::1", "http://[::1]x" }) |origin| {
         errdefer std.debug.print("{s}\n", .{origin});
         try testing.expect(!isOrigin(origin));
     }

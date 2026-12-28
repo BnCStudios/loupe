@@ -286,7 +286,7 @@ pub const Locator = struct {
                 else => |e| return e,
             };
             if (reply.status == .done) return;
-            if (reply.status == .ok) return self.verify(action == .check, wait);
+            if (reply.status == .ok) return self.verify(action == .check, reply.is_detached, wait);
             if (wait.isOver()) {
                 try self.setProblem(@tagName(action), .{ .reason = reply.reason });
                 return switch (reply.status) {
@@ -327,6 +327,7 @@ pub const Locator = struct {
         request.token = &token;
         request.is_mouse = action.isMouse();
         request.expires_ms = page.timeout_ms;
+        if (action == .press) request.key = action.press.key.name;
         const start = self.look(arena, wait, request) catch |err| {
             // The events of the element took the page away, but it was done before.
             if (err == error.BetweenPages and watch.outcome == .hit) return .{ .status = .done };
@@ -334,34 +335,46 @@ pub const Locator = struct {
         };
         if (start.status != .ready) return start;
 
-        var input: Press = .{ .page = page, .token = &token, .at = .{ .x = start.x, .y = start.y }, .is_mouse = action.isMouse() };
+        var input: Press = .{ .page = page, .at = .{ .x = start.x, .y = start.y }, .request = request };
         errdefer input.abandon();
         try input.guardNextDocument(arena);
-        const is_sent = try input.send(arena, action);
+        const is_sent = sent: {
+            const own_limit = page.timeout_ms;
+            defer page.timeout_ms = own_limit;
+            page.timeout_ms = @min(own_limit, wait.left() +| GRACE_MS);
+            break :sent try input.send(arena, action);
+        };
         const end = try input.finish(arena, wait);
         // What the first press met counts, wherever the page is now.
         const outcome = watch.outcome orelse end.state;
         // A press into a frame is only seen in there.
-        const is_lost = outcome == .missed or (outcome == .gone and !start.is_frame);
+        const is_lost = outcome == .missed or end.state == .missed or (outcome == .gone and !start.is_frame);
         if (!is_sent or (is_lost and !end.is_filled)) return .{ .status = .wait, .reason = "the page changed right before the press" };
         switch (action) {
             .click, .press => {},
-            .fill => if (outcome != .hit and !end.is_filled) return .{ .status = .wait, .reason = "it did not take the text" },
-            .check, .uncheck => if (end.checked) |is_on| if (is_on != (action == .check)) return .{ .status = .ok },
+            .fill => {
+                // Without the document there is nothing left to look at.
+                const is_done = end.is_filled or (outcome == .hit and (end.is_edited or end.state == .gone));
+                if (!is_done) return .{ .status = .wait, .reason = "it did not take the text" };
+            },
+            .check, .uncheck => if (end.checked) |is_on| {
+                const is_right = is_on == (action == .check);
+                if (!is_right or end.is_detached) return .{ .status = .ok, .is_detached = is_right };
+            },
             .select => unreachable,
         }
         return .{ .status = .done };
     }
 
     /// Waits until a click had its effect. It is not repeated, because that could undo
-    /// what comes late.
-    fn verify(self: Locator, is_on: bool, wait: Wait) !void {
+    /// what comes late. `may_be_gone` is for an element that was right when it left.
+    fn verify(self: Locator, is_on: bool, may_be_gone: bool, wait: Wait) !void {
         var arena_state: std.heap.ArenaAllocator = .init(self.page.gpa);
         defer arena_state.deinit();
         while (true) {
             _ = arena_state.reset(.retain_capacity);
             if (self.look(arena_state.allocator(), wait, .{ .op = .look, .want = .checked })) |reply| {
-                if (reply.status == .ok and reply.checked == is_on) return;
+                if (if (reply.status == .ok) reply.checked == is_on else may_be_gone) return;
             } else |err| if (err != error.BetweenPages) return err;
             if (wait.isOver()) {
                 try self.setProblem(if (is_on) "check" else "uncheck", .{ .reason = if (is_on) "it is still off after the click" else "it is still on after the click" });
@@ -454,6 +467,8 @@ pub const Request = struct {
     values: ?[]const []const u8 = null,
     token: ?[]const u8 = null,
     is_mouse: bool = false,
+    /// The one that is pressed, and not only held.
+    key: ?[]const u8 = null,
     point: ?Point = null,
     /// When a guard that nobody took back leaves by itself.
     expires_ms: u32 = 0,
@@ -493,6 +508,8 @@ pub const Reply = struct {
     is_frame: bool = false,
     state: Outcome = .gone,
     is_filled: bool = false,
+    is_edited: bool = false,
+    is_detached: bool = false,
 };
 
 const Outcome = enum {
@@ -581,16 +598,20 @@ const Watch = struct {
 /// Input that the guard of `locator.js` watches, from when it is armed.
 const Press = struct {
     page: *Page,
-    token: []const u8,
     at: Point,
-    is_mouse: bool,
+    /// The one that armed the guard.
+    request: Request,
     /// The script that guards the documents to come.
     script_id: ?[]const u8 = null,
     is_down: bool = false,
 
     /// If the page goes on to another document now, the press must not reach that one.
     fn guardNextDocument(self: *Press, arena: Allocator) !void {
-        const source = try script(arena, .{ .op = .guard, .token = self.token, .is_mouse = self.is_mouse, .point = self.at, .expires_ms = self.page.timeout_ms });
+        var request = self.request;
+        request.op = .guard;
+        request.value = null;
+        request.point = self.at;
+        const source = try script(arena, request);
         const made = try self.page.call(arena, "Page.addScriptToEvaluateOnNewDocument", .{ .source = source, .worldName = world_name });
         self.script_id = string(member(made, "identifier")) orelse return error.UnexpectedReply;
     }
@@ -662,8 +683,10 @@ const Press = struct {
     fn finish(self: *Press, arena: Allocator, wait: Wait) !Reply {
         if (self.script_id) |id| try self.page.post("Page.removeScriptToEvaluateOnNewDocument", .{ .identifier = id });
         self.script_id = null;
+        var request = self.request;
+        request.op = .finish;
         for (0..FINISH_TRIES) |_| {
-            return ask(self.page, arena, wait, .{ .op = .finish, .token = self.token }) catch |err| switch (err) {
+            return ask(self.page, arena, wait, request) catch |err| switch (err) {
                 error.BetweenPages => {
                     try wait.pause();
                     continue;

@@ -112,7 +112,7 @@ pub const Handler = union(enum) {
     decision: Decision,
     /// Called in the middle of whatever call reads from the browser. It may take its
     /// time but must not use the page. When it fails, the request is aborted, and that
-    /// call returns the error. `Router.failure` keeps the first one as well.
+    /// call fails with `error.RouteFailed`. `Router.failure` has the first such error.
     callback: struct {
         context: *anyopaque,
         decide: *const fn (context: *anyopaque, arena: Allocator, request: *const Request) anyerror!Decision,
@@ -141,6 +141,7 @@ pub const Router = struct {
     dropped: usize = 0,
     /// What went wrong first in a callback, or with what it gave.
     failure: ?anyerror = null,
+    is_closing: bool = false,
 
     const Route = struct {
         /// Holds the pattern and the decision.
@@ -165,6 +166,7 @@ pub const Router = struct {
     /// what comes later goes to the network.
     pub fn deinit(self: *Router) void {
         const gpa = self.gpa;
+        self.is_closing = true;
         // Everything that was held before the reply comes before the reply.
         self.enable() catch {};
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -255,13 +257,16 @@ pub const Router = struct {
         errdefer if (!is_answered) page.post("Fetch.failRequest", .{ .requestId = id, .errorReason = "Failed" }) catch {};
         const request = try readRequest(arena, params);
         const decision, const failure = self.decide(arena, &request);
+        if (self.failure == null) self.failure = failure;
         try self.remember(.{ .url = request.url, .method = request.method, .resource_type = request.resource_type, .outcome = decision.outcome() });
         try answer(page, arena, id, decision);
         is_answered = true;
         if (failure) |err| {
-            if (self.failure == null) self.failure = err;
+            // It must not end the reading of the requests that still wait.
+            if (self.is_closing) return;
             try page.setProblem(try std.fmt.allocPrint(arena, "the route of {s} failed: {t}", .{ request.url, err }));
-            return err;
+            // One of its own could be taken for what the call itself does, such as a timeout.
+            return error.RouteFailed;
         }
     }
 
@@ -387,15 +392,17 @@ pub fn matches(pattern: []const u8, url: []const u8) bool {
     var sets: [2]Glob.Set = @splat(.empty);
     var now: *Glob.Set = &sets[0];
     var next: *Glob.Set = &sets[1];
-    glob.enter(now, 0);
+    var seen: Glob.Set = .empty;
+    glob.enter(now, &seen, 0);
     for (url) |byte| {
         next.* = .empty;
+        seen = .empty;
         var places = now.iterator(.{});
         while (places.next()) |at| {
             if (at == pattern.len) continue;
             if (glob.isStar(at)) {
-                if (byte != '/' or glob.isDoubleStar(at)) glob.enter(next, at);
-            } else if (pattern[at] == byte) glob.enter(next, at + 1);
+                if (byte != '/' or glob.isDoubleStar(at)) glob.enter(next, &seen, at);
+            } else if (pattern[at] == byte) glob.enter(next, &seen, at + 1);
         }
         if (next.findFirstSet() == null) return false;
         std.mem.swap(*Glob.Set, &now, &next);
@@ -450,23 +457,25 @@ const Glob = struct {
     }
 
     /// Adds `at`, and all places that are reached from there without a character.
-    fn enter(self: *const Glob, set: *Set, at: usize) void {
-        if (set.isSet(at)) return;
+    /// `seen` has also the brackets that were passed, so that none is passed twice.
+    fn enter(self: *const Glob, set: *Set, seen: *Set, at: usize) void {
+        if (seen.isSet(at)) return;
+        seen.set(at);
         if (at == self.pattern.len) return set.set(at);
         const end = self.ends[at];
         if (end == 0) {
             set.set(at);
-            if (self.isStar(at)) self.enter(set, at + @as(usize, if (self.isDoubleStar(at)) 2 else 1));
+            if (self.isStar(at)) self.enter(set, seen, at + @as(usize, if (self.isDoubleStar(at)) 2 else 1));
             return;
         }
-        if (self.pattern[at] != '{') return self.enter(set, end);
-        self.enter(set, at + 1);
+        if (self.pattern[at] != '{') return self.enter(set, seen, end);
+        self.enter(set, seen, at + 1);
         var inner = at + 1;
         while (inner < end - 1) : (inner += 1) switch (self.pattern[inner]) {
             '{' => if (self.ends[inner] > 0) {
                 inner = self.ends[inner] - 1;
             },
-            ',' => self.enter(set, inner + 1),
+            ',' => self.enter(set, seen, inner + 1),
             else => {},
         };
     }
@@ -504,6 +513,9 @@ test "a pattern of many stars is no trap" {
     const stars: [120]u8 = @bitCast(@as([40][3]u8, @splat("**a".*)));
     try testing.expect(!matches(&(stars ++ "b".*), &url));
     try testing.expect(matches(&stars, &url));
+    const groups: [120]u8 = @bitCast(@as([30][4]u8, @splat("{,a}".*)));
+    try testing.expect(!matches(&(groups ++ "x".*), "aaab"));
+    try testing.expect(matches(&(groups ++ "x".*), "aaax"));
     const long: [MAX_PATTERN_BYTES + 1]u8 = @splat('*');
     try testing.expect(matches(&long, &long));
     try testing.expect(!matches(&long, "a"));

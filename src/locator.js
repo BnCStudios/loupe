@@ -2,7 +2,7 @@
 // shares the document with the page, but none of the page's variables or changed built-ins.
 (request) => {
   "use strict";
-  const world = (globalThis.loupe ??= { target: null, guard: null });
+  const world = (globalThis.loupe ??= { target: null, before: null, guard: null });
   const FRAME_MS = 100;
   const STALLED_TRIES = 10;
   const PREVIEWS = 3;
@@ -421,15 +421,23 @@
   const report = (state) => globalThis.loupeReport?.(JSON.stringify({ token: request.token, state }));
   const FRAMES = "iframe, frame, object, embed";
   const MOUSE_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu"];
-  const KEY_EVENTS = ["keydown", "beforeinput", "keypress", "keyup"];
+  const KEY_EVENTS = ["keydown", "beforeinput", "keypress", "input", "keyup"];
   const FIRST_EVENTS = ["pointerdown", "mousedown", "keydown", "beforeinput"];
+  /// Whether this is what the action is about, and not only a key that is held with it or
+  /// one that is going to change a text.
+  const isDeciding = (event) => {
+    if (request.is_mouse) return true;
+    return request.action === "fill" ? event.type === "beforeinput" : event.type === "keydown" && event.key === request.key;
+  };
 
   /// A press on a frame is not seen from outside of it, so frames let the mouse
-  /// through until the guard has looked.
+  /// through until the guard has looked. Only one whose own style insists on the mouse,
+  /// or in a shadow root that is made in between, still takes it, and then `finish`
+  /// finds that frame there.
   const shieldFrames = () => {
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(`${FRAMES} { pointer-events: none !important }`);
-    const roots = [document, ...everything().flatMap((element) => (element.shadowRoot?.querySelector(FRAMES) ? [element.shadowRoot] : []))];
+    const roots = [document, ...everything().flatMap((element) => element.shadowRoot ?? [])];
     for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
     return () => {
       for (const root of roots) root.adoptedStyleSheets = root.adoptedStyleSheets.filter((own) => own !== sheet);
@@ -454,6 +462,8 @@
       token: request.token,
       state: "armed",
       is_next: target === null,
+      has_input: false,
+      point: at,
       disarm: () => {
         clearTimeout(timer);
         unshield();
@@ -466,9 +476,11 @@
       if (request.is_mouse && Math.hypot(event.clientX - at.x, event.clientY - at.y) > 1.5) return;
       if (guard.state === "armed") {
         if (!FIRST_EVENTS.includes(event.type)) return;
-        guard.state = isRight(event) ? "hit" : "missed";
+        const isGood = isRight(event);
+        if (isGood && !isDeciding(event)) return;
+        guard.state = isGood ? "hit" : "missed";
         report(guard.state);
-      }
+      } else if (guard.state === "hit" && event.type === "input") guard.has_input = true;
       if (guard.state !== "missed") return;
       event.stopImmediatePropagation();
       // Without this one there would be no `mousedown`, whose default is to move the focus.
@@ -496,6 +508,7 @@
     return { status: "done" };
   };
 
+  const textIn = (element) => (isTyped(element) ? element.value : element.textContent);
   const startFill = (element) => {
     const { value } = request;
     if (element.localName === "input" && SET_TYPES.includes(element.type)) {
@@ -512,12 +525,14 @@
     if (!takeFocus(host)) return { status: "wait", reason: "it does not take the focus" };
     if (isField) element.select();
     else (element.getRootNode().getSelection ? element.getRootNode() : document).getSelection().selectAllChildren(element);
-    if (value === "" && (isField ? element.value : element.textContent) === "" && !element.validity?.badInput) return { status: "done" };
+    if (value === "" && textIn(element) === "" && !element.validity?.badInput) return { status: "done" };
+    world.before = textIn(element);
     arm(host, null);
     return { status: "ready" };
   };
 
-  const select = (element) => {
+  /// The options that are meant, or the answer when there is one that cannot be.
+  const choose = (element) => {
     const options = [...element.options];
     const chosen = new Set();
     for (const value of request.values) {
@@ -529,7 +544,17 @@
       if (!option) return { status: "wait", reason: `the option '${value}' is disabled` };
       chosen.add(option);
     }
+    return { status: "ok", options, chosen };
+  };
+  const select = (element) => {
+    const first = choose(element);
+    if (first.status !== "ok") return first;
     element.focus({ preventScroll: true });
+    // The page may have changed them because of the focus.
+    const reason = whyNotReady(element);
+    if (reason) return { status: "wait", reason };
+    const { options, chosen, ...failure } = choose(element);
+    if (failure.status !== "ok") return failure;
     if (options.every((option) => option.selected === chosen.has(option))) return { status: "done" };
     if (element.multiple) for (const option of options) option.selected = chosen.has(option);
     else element.selectedIndex = options.indexOf([...chosen][0]);
@@ -561,12 +586,26 @@
   const finish = () => {
     const { guard, target } = world;
     // In a document that came later, nothing seen means that nothing was pressed.
-    const state = guard?.token !== request.token || (guard.is_next && guard.state === "armed") ? "gone" : guard.state;
+    let state = guard?.token !== request.token || (guard.is_next && guard.state === "armed") ? "gone" : guard.state;
     guard?.disarm();
-    world.target = null;
+    const before = world.before;
+    world.target = world.before = null;
     if (!target) return { status: "ok", state };
-    const isFilled = request.action === "fill" && (isTyped(target) ? target.value : target.textContent) === request.value;
-    return { status: "ok", state, is_filled: isFilled, checked: checkedOf(target) };
+    if (state === "armed" && request.is_mouse) {
+      const top = hitAt(guard.point.x, guard.point.y);
+      if (top?.matches(FRAMES) && !belongs(top, target)) state = "missed";
+    }
+    const isFill = request.action === "fill";
+    const text = isFill && textIn(target);
+    return {
+      status: "ok",
+      state,
+      is_filled: isFill && text === request.value,
+      // Editors of a page often stop the input and change the text themselves.
+      is_edited: isFill && (guard?.has_input || text !== before),
+      is_detached: !target.isConnected,
+      checked: checkedOf(target),
+    };
   };
 
   // Reading.
@@ -581,7 +620,7 @@
       case "visible":
         return { ...answer, is_visible: isVisible(element) };
       case "checked":
-        return { ...answer, checked: checkedOf(element) };
+        return { ...answer, checked: checkedOf(element.localName === "label" && element.control ? element.control : element) };
       case "text":
         return { ...answer, text: element.textContent };
     }
