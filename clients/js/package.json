@@ -1,0 +1,18 @@
+{
+  "name": "loupe-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drive Chromium through loupe, with the names and signatures of Playwright",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/William-BnCRocks/loupe.git", "directory": "clients/js" },
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": { ".": { "types": "./index.d.ts", "default": "./src/index.js" } },
+  "types": "./index.d.ts",
+  "files": ["src", "index.d.ts"],
+  "scripts": {
+    "test": "node --test test/mock.test.js",
+    "test:parity": "node --test test/parity.test.js",
+    "test:types": "npx -y -p typescript@5 tsc -p test"
+  }
+}
