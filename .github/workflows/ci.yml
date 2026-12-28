@@ -35,10 +35,8 @@ jobs:
         run: zig build test -j2 --summary all
       - name: Test with optimizations
         run: zig build test -j2 -Doptimize=ReleaseSafe --summary all
-      # The Ubuntu image comes with Chrome.
+      # All images come with Chrome.
       - name: Test with a browser
-        if: runner.os == 'Linux'
         run: zig build test-browser -j2 --summary all
       - name: Test with a browser and optimizations
-        if: runner.os == 'Linux'
         run: zig build test-browser -j2 -Doptimize=ReleaseSafe --summary all
