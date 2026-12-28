@@ -6,13 +6,20 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Io = std.Io;
 const connection = @import("connection.zig");
+const endpoint = @import("endpoint.zig");
+const pipe = @import("pipe.zig");
+const websocket = @import("websocket.zig");
 const Page = @import("page.zig").Page;
-const milliseconds = @import("websocket.zig").milliseconds;
+const milliseconds = websocket.milliseconds;
 
 /// Most bytes kept of what Chromium writes to stderr.
 const MAX_LOG_BYTES: usize = 64 * 1024;
 /// Longest time to wait for all processes of Chromium to leave.
 const LEAVE_MS: u32 = 5_000;
+/// Longest time to wait for the browser to remove a context.
+const DISPOSE_MS: u32 = 5_000;
+/// Longest time to wait for what a browser that went away still had to say.
+const LAST_WORDS_MS: u32 = 1_000;
 const WIPE_TRIES: usize = 40;
 const WIPE_PAUSE_MS: i64 = 50;
 
@@ -29,6 +36,15 @@ pub const Options = struct {
     extra_args: []const []const u8 = &.{},
     /// Directory for the profile, which is made there and removed in `deinit`.
     profile_parent: []const u8 = ".zig-cache/loupe",
+    /// How to talk to Chromium.
+    transport: enum {
+        /// A port on the loopback interface, which any program of this machine can
+        /// connect to.
+        websocket,
+        /// Two pipes that nobody else has. `error.PipeUnsupported` where the system
+        /// does not give them.
+        pipe,
+    } = .websocket,
     /// Limit for the start, and for each command of a page.
     timeout_ms: u32 = 30_000,
     /// Gets the last words of a Chromium that did not start.
@@ -43,28 +59,37 @@ pub const ConnectOptions = struct {
 /// Cookies and storage that its pages share, and no other page sees.
 pub const Context = struct {
     browser: *Browser,
+    /// Empty for the context that the browser starts with.
     id: []u8,
 
     /// Opens an empty tab. Close it with `Page.deinit` before the context.
     pub fn newPage(self: *Context) !Page {
-        return self.browser.openPageIn(self.id);
+        return .open(self.browser.control, self.id, self.browser.timeout_ms);
     }
 
+    /// Removes the cookies and the storage, unless they are those that the browser
+    /// starts with.
     pub fn deinit(self: *Context) void {
+        self.browser.dispose(self.id);
         self.browser.gpa.free(self.id);
         self.* = undefined;
     }
 };
 
+/// Belongs to one task, as do all its contexts and pages. Pages do not mind when it
+/// is moved, contexts do.
 pub const Browser = struct {
     gpa: Allocator,
     io: Io,
+    /// Without an id if this did not start the browser.
     process: std.process.Child,
-    /// Absolute path of the directory that belongs to this browser alone.
+    /// Absolute path of the directory that belongs to this browser alone. Empty if
+    /// this did not start the browser.
     profile: []u8,
-    stderr: *Stderr,
-    port: u16,
-    control: connection.Connection,
+    /// Null if this did not start the browser.
+    stderr: ?*Stderr,
+    /// Shared by all pages.
+    control: *connection.Connection,
     timeout_ms: u32,
 
     /// Starts Chromium, which gets the environment `environ_map` as well.
@@ -75,11 +100,25 @@ pub const Browser = struct {
         errdefer gpa.free(profile);
         errdefer wipe(io, profile);
 
+        const has_pipe = options.transport == .pipe;
+        const pair: ?pipe.Pair = if (has_pipe and builtin.os.tag == .windows) try .init(io) else null;
+        // Null as soon as others have the files.
+        var unused = pair;
+        var untaken = pair;
+        defer if (untaken) |own| own.closeTheirs(io);
+        errdefer if (unused) |own| own.closeOurs(io);
+        const pipe_arg = if (pair) |own| try own.argument(gpa) else null;
+        defer if (pipe_arg) |arg| gpa.free(arg);
+
         const profile_arg = try std.mem.concat(gpa, u8, &.{ "--user-data-dir=", profile });
         defer gpa.free(profile_arg);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
+        const is_dup = has_pipe and builtin.os.tag != .windows;
+        if (is_dup) try argv.appendSlice(gpa, &pipe.shell_args);
         try argv.append(gpa, executable);
+        try argv.append(gpa, if (has_pipe) "--remote-debugging-pipe" else "--remote-debugging-port=0");
+        if (pipe_arg) |arg| try argv.append(gpa, arg);
         try argv.appendSlice(gpa, &fixed_args);
         try argv.append(gpa, profile_arg);
         if (options.has_no_sandbox) try argv.append(gpa, "--no-sandbox");
@@ -88,11 +127,16 @@ pub const Browser = struct {
         var process = try std.process.spawn(io, .{
             .argv = argv.items,
             .environ_map = environ_map,
-            .stdin = .ignore,
-            .stdout = .ignore,
+            .stdin = if (is_dup) .pipe else .ignore,
+            .stdout = if (is_dup) .pipe else .ignore,
             .stderr = .pipe,
+            .inherit_files = if (pair) |*own| &own.theirs else &.{},
         });
         errdefer end(io, &process);
+        if (pair) |own| {
+            own.closeTheirs(io);
+            untaken = null;
+        }
 
         const stderr = try gpa.create(Stderr);
         errdefer gpa.destroy(stderr);
@@ -102,7 +146,13 @@ pub const Browser = struct {
         errdefer stop(io, &process, stderr);
 
         const timeout = milliseconds(io, options.timeout_ms);
-        const port, const path = stderr.waitForAddress(io, timeout) catch |err| {
+        const ours: ?[2]Io.File = if (pair) |own| .{ own.from, own.to } else if (is_dup) .{ process.stdout.?, process.stdin.? } else null;
+        unused = null;
+        if (is_dup) {
+            process.stdin = null;
+            process.stdout = null;
+        }
+        const control = reach(gpa, io, ours, stderr, timeout) catch |err| {
             if (options.log) |log| try log.print("chromium: {t}: {s}\n{s}\n", .{ err, executable, stderr.text() });
             return err;
         };
@@ -112,66 +162,127 @@ pub const Browser = struct {
             .process = process,
             .profile = profile,
             .stderr = stderr,
-            .port = port,
-            .control = try .open(gpa, io, port, path, timeout),
+            .control = control,
             .timeout_ms = options.timeout_ms,
         };
     }
 
-    /// Uses a browser that already runs. `address` is `http://host:port` or the
-    /// `ws://` address of the browser. `deinit` leaves that browser running.
-    pub fn connectOverCDP(gpa: Allocator, io: Io, address: []const u8, options: ConnectOptions) !Browser {
-        _ = .{ gpa, io, address, options };
-        return error.NotImplemented;
+    /// Takes over the files, which are what Chromium writes to and reads from.
+    fn reach(gpa: Allocator, io: Io, files: ?[2]Io.File, stderr: *Stderr, timeout: Io.Timeout) !*connection.Connection {
+        var transport: connection.Transport = if (files) |own| .{ .pipe = .init(gpa, io, own[0], own[1]) } else socket: {
+            const port, const path = try stderr.waitForAddress(io, timeout);
+            break :socket .{ .websocket = try .connect(gpa, io, port, path, timeout) };
+        };
+        const control = connection.Connection.create(gpa, io, transport) catch |err| {
+            transport.deinit();
+            return err;
+        };
+        if (files == null) return control;
+        errdefer control.destroy();
+        // Only its first reply says that Chromium listens to the pipe.
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        _ = control.call(arena_state.allocator(), "Browser.getVersion", struct {}{}, timeout, {}) catch |err| {
+            if (err != error.ConnectionClosed) return err;
+            // Its last words may still be on their way.
+            stderr.left.waitTimeout(io, milliseconds(io, LAST_WORDS_MS)) catch {};
+            return error.BrowserExited;
+        };
+        return control;
     }
 
-    /// Closes Chromium with all its processes, and removes the profile.
+    /// Uses a browser that already runs. `address` is `http://host:port` or the
+    /// `ws://` address of the browser. `deinit` leaves that browser running.
+    ///
+    /// Encryption is `error.TlsUnsupported`, and any other address that makes no
+    /// sense is `error.InvalidEndpoint`. A host that is given by its name, except for
+    /// `localhost`, is `error.EndpointRefused` by Chromium itself.
+    pub fn connectOverCDP(gpa: Allocator, io: Io, address: []const u8, options: ConnectOptions) !Browser {
+        const timeout = milliseconds(io, options.timeout_ms);
+        const parts = try endpoint.parse(address);
+        const found = if (parts.path == null) try endpoint.findPath(gpa, io, parts, timeout) else null;
+        defer if (found) |path| gpa.free(path);
+        var transport: connection.Transport = .{ .websocket = try .connectTo(gpa, io, parts.host, parts.port, parts.path orelse found.?, timeout) };
+        errdefer transport.deinit();
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .process = .{ .id = null, .thread_handle = undefined, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false },
+            .profile = &.{},
+            .stderr = null,
+            .control = try .create(gpa, io, transport),
+            .timeout_ms = options.timeout_ms,
+        };
+    }
+
+    /// Closes Chromium with all its processes, and removes the profile. A browser
+    /// that this did not start goes on, without the contexts that were made here.
+    /// All pages and contexts must be closed.
     pub fn deinit(self: *Browser) void {
-        // Leaving in good order takes Chromium seconds, and saves a profile that is
-        // about to be removed. Only where it cannot be killed at once is it asked.
-        if (builtin.os.tag == .windows) _ = self.control.post("Browser.close", struct {}{}) catch {};
-        stop(self.io, &self.process, self.stderr);
-        end(self.io, &self.process);
-        self.control.deinit();
-        self.gpa.destroy(self.stderr);
-        dropSocket(self.io, self.profile);
-        wipe(self.io, self.profile);
+        if (self.stderr) |stderr| {
+            // Leaving in good order takes Chromium seconds, and saves a profile that is
+            // about to be removed. Only where it cannot be killed at once is it asked.
+            if (builtin.os.tag == .windows) self.control.root.post("Browser.close", struct {}{}) catch {};
+            stop(self.io, &self.process, stderr);
+            end(self.io, &self.process);
+            self.gpa.destroy(stderr);
+            dropSocket(self.io, self.profile);
+            wipe(self.io, self.profile);
+        } else self.control.settle(milliseconds(self.io, DISPOSE_MS));
+        self.control.destroy();
         self.gpa.free(self.profile);
         self.* = undefined;
     }
 
-    /// Opens an empty tab with cookies and storage of its own. Close it with `Page.deinit` before the browser.
+    /// What the browser said about the last page or context that could not be opened.
+    /// Valid until the next one.
+    pub fn problem(self: *const Browser) []const u8 {
+        return self.control.root.problem;
+    }
+
+    /// Opens an empty tab with cookies and storage of its own, which are gone after
+    /// `Page.deinit`. Close it before the browser.
     pub fn openPage(self: *Browser) !Page {
-        var context = try self.newContext();
-        defer context.deinit();
-        return context.newPage();
+        const id = try self.makeContext();
+        defer self.gpa.free(id);
+        errdefer self.dispose(id);
+        var page: Page = try .open(self.control, id, self.timeout_ms);
+        page.owns_context = true;
+        return page;
     }
 
     /// Makes a context for pages that share cookies and storage. The browser must
     /// not move while it is in use.
     pub fn newContext(self: *Browser) !Context {
+        return .{ .browser = self, .id = try self.makeContext() };
+    }
+
+    /// The context that the browser starts with, which for a browser of a person has
+    /// their cookies. The browser must not move while it is in use.
+    pub fn defaultContext(self: *Browser) !Context {
+        return .{ .browser = self, .id = &.{} };
+    }
+
+    fn makeContext(self: *Browser) ![]u8 {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         // Such a context lives in memory. The databases of a new profile are written
         // through to the disk first, which held up the first request for seconds.
-        const context = try self.control.call(arena_state.allocator(), "Target.createBrowserContext", struct {}{}, milliseconds(self.io, self.timeout_ms), {});
-        const id = connection.string(connection.member(context, "browserContextId")) orelse return error.UnexpectedReply;
-        return .{ .browser = self, .id = try self.gpa.dupe(u8, id) };
+        const made = try self.control.callToMake(arena_state.allocator(), .context, "Target.createBrowserContext", .{ .disposeOnDetach = true }, milliseconds(self.io, self.timeout_ms));
+        const id = connection.string(connection.member(made, "browserContextId")) orelse return error.UnexpectedReply;
+        errdefer self.dispose(id);
+        return self.gpa.dupe(u8, id);
     }
 
-    fn openPageIn(self: *Browser, context_id: []const u8) !Page {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const made = try self.control.call(arena_state.allocator(), "Target.createTarget", .{ .url = "about:blank", .browserContextId = context_id }, milliseconds(self.io, self.timeout_ms), {});
-        const target = connection.string(connection.member(made, "targetId")) orelse return error.UnexpectedReply;
-        return Page.open(self.gpa, self.io, self.port, target, self.timeout_ms);
+    fn dispose(self: *Browser, context_id: []const u8) void {
+        if (context_id.len == 0) return;
+        // It has gone already if the connection has.
+        self.control.remove(.context, context_id, milliseconds(self.io, DISPOSE_MS)) catch {};
     }
 };
 
-/// The debugger listens on a port that the system picks.
 const fixed_args = [_][]const u8{
     "--headless",
-    "--remote-debugging-port=0",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
@@ -468,7 +579,7 @@ test "a browser that does not start says why and leaves nothing behind" {
     defer fixture.deinit();
     const parent = try std.fs.path.join(testing.allocator, &.{ fixture.root, "profiles" });
     defer testing.allocator.free(parent);
-    for ([_]struct { []const u8, u32, anyerror, []const u8 }{
+    for ([_]@FieldType(Options, "transport"){ .websocket, .pipe }) |transport| for ([_]struct { []const u8, u32, anyerror, []const u8 }{
         .{ "#!/bin/sh\necho no usable sandbox >&2\nexit 1\n", 10_000, error.BrowserExited, "no usable sandbox" },
         .{ "#!/bin/sh\necho thinking >&2\nexec sleep 60\n", 300, error.Timeout, "thinking" },
     }) |case| {
@@ -476,12 +587,67 @@ test "a browser that does not start says why and leaves nothing behind" {
         defer testing.allocator.free(path);
         var log: Io.Writer.Allocating = .init(testing.allocator);
         defer log.deinit();
-        const result = Browser.launch(testing.allocator, testing.io, &fixture.environ, .{ .executable = path, .timeout_ms = case[1], .profile_parent = parent, .log = &log.writer });
+        const result = Browser.launch(testing.allocator, testing.io, &fixture.environ, .{ .executable = path, .transport = transport, .timeout_ms = case[1], .profile_parent = parent, .log = &log.writer });
         try testing.expectError(case[2], result);
         try testing.expect(std.mem.find(u8, log.written(), case[3]) != null);
         var profiles = try Io.Dir.cwd().openDir(testing.io, parent, .{ .iterate = true });
         defer profiles.close(testing.io);
         var entries = profiles.iterate();
         try testing.expectEqual(null, try entries.next(testing.io));
+    };
+}
+
+/// A browser that is only the other end of two pipes.
+const FakeBrowser = struct {
+    loop: pipe.Loop,
+    browser: Browser,
+
+    fn init() !FakeBrowser {
+        const loop: pipe.Loop = try .init();
+        return .{ .loop = loop, .browser = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .process = undefined,
+            .profile = &.{},
+            .stderr = null,
+            .control = try .create(testing.allocator, testing.io, .{ .pipe = loop.client }),
+            .timeout_ms = 10_000,
+        } };
+    }
+
+    /// Answers one command after the other, each of which must have the method that
+    /// comes first in its line.
+    fn answer(self: *FakeBrowser, lines: []const [2][]const u8) anyerror!void {
+        for (lines, 1..) |line, id| {
+            const command = try self.loop.hear();
+            errdefer std.debug.print("{s} is not {s}\n", .{ command, line[0] });
+            try testing.expect(std.mem.find(u8, command, line[0]) != null);
+            var buffer: [256]u8 = undefined;
+            try self.loop.write(try std.mem.print(&buffer, "{{\"id\":{d},{s}}}\x00", .{ id, line[1] }));
+        }
+    }
+};
+
+test "a page that cannot be opened leaves neither a tab nor a context" {
+    const context: [2][]const u8 = .{ "Target.createBrowserContext", "\"result\":{\"browserContextId\":\"C\"}" };
+    const target: [2][]const u8 = .{ "Target.createTarget", "\"result\":{\"targetId\":\"T\"}" };
+    const session: [2][]const u8 = .{ "Target.attachToTarget", "\"result\":{\"sessionId\":\"S\"}" };
+    const close: [2][]const u8 = .{ "\"Target.closeTarget\",\"params\":{\"targetId\":\"T\"}", "\"result\":{}" };
+    const dispose: [2][]const u8 = .{ "\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"C\"}", "\"result\":{}" };
+    const refused = "\"error\":{\"message\":\"not now\"}";
+    const enabled = "\"sessionId\":\"S\",\"result\":{}";
+    for ([_][]const [2][]const u8{
+        &.{ context, .{ "Target.createTarget", refused }, dispose },
+        &.{ context, target, .{ "Target.attachToTarget", refused }, close, dispose },
+        &.{ context, target, session, .{ "Page.enable", enabled }, .{ "Runtime.enable", "\"sessionId\":\"S\"," ++ refused }, .{ "Log.enable", enabled }, .{ "Inspector.enable", enabled }, .{ "Page.setLifecycleEventsEnabled", enabled }, .{ "Page.getFrameTree", enabled }, close, dispose },
+    }) |lines| {
+        var fake: FakeBrowser = try .init();
+        defer fake.loop.peer.deinit();
+        defer fake.browser.deinit();
+        var task = try testing.io.concurrent(FakeBrowser.answer, .{ &fake, lines });
+        defer _ = task.cancel(testing.io) catch {};
+        try testing.expectError(error.BrowserRefused, fake.browser.openPage());
+        try testing.expectEqualStrings("not now", fake.browser.problem());
+        try task.await(testing.io);
     }
 }

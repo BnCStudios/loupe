@@ -4,16 +4,20 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const Connection = @import("connection.zig").Connection;
+const connections = @import("connection.zig");
+const Connection = connections.Connection;
+const Session = connections.Session;
 const locators = @import("locator.zig");
 const Locator = locators.Locator;
-const member = @import("connection.zig").member;
-const string = @import("connection.zig").string;
+const member = connections.member;
+const string = connections.string;
 const milliseconds = @import("websocket.zig").milliseconds;
 
 /// Most errors kept. Later ones are only counted.
 pub const MAX_ERRORS: usize = 256;
 const POLL_MS: i64 = 25;
+/// Longest time to wait for the browser to close a tab.
+const CLOSE_MS: u32 = 5_000;
 
 pub const PageError = struct {
     kind: Kind,
@@ -41,15 +45,23 @@ pub const Ready = enum {
 /// Sees every event of a page, after the page itself.
 pub const Observer = struct {
     context: *anyopaque,
-    /// Called in the middle of whatever call reads from the browser. It may `post`
+    /// Called in the middle of whatever call of this page reads from the browser. It may `post`
     /// commands but not wait for their replies. `params` is gone after it returns.
     onEvent: *const fn (context: *anyopaque, page: *Page, method: []const u8, params: ?Value) anyerror!void,
 };
 
+/// Pages of one browser share its connection, so that they are for one task, which
+/// may use them by turns. What happens in a page is only handled while that page is
+/// used: requests, dialogs and events of the others wait. They are kept, up to a
+/// limit, see `Session` in `connection.zig` and `eventsDropped`.
 pub const Page = struct {
     gpa: Allocator,
     io: Io,
-    connection: Connection,
+    session: *Session,
+    /// Empty for the context that the browser starts with.
+    context_id: []u8 = &.{},
+    /// Whether the context is for this page alone, and ends with it.
+    owns_context: bool = false,
     /// Limit for each command.
     timeout_ms: u32,
     main_frame: []u8 = &.{},
@@ -67,40 +79,61 @@ pub const Page = struct {
         ready: ?Ready = null,
     };
 
-    /// For `Browser.openPage`.
-    pub fn open(gpa: Allocator, io: Io, port: u16, target: []const u8, timeout_ms: u32) !Page {
-        const path = try std.mem.concat(gpa, u8, &.{ "/devtools/page/", target });
-        defer gpa.free(path);
+    /// For `Browser`. Opens a tab in a context, or in that of the browser when
+    /// `context_id` is empty. When it fails, the tab is closed again.
+    pub fn open(connection: *Connection, context_id: []const u8, timeout_ms: u32) !Page {
+        const gpa = connection.gpa;
+        const io = connection.io;
+        const timeout = milliseconds(io, timeout_ms);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const own_context: ?[]const u8 = if (context_id.len > 0) context_id else null;
+        const made = try connection.callToMake(arena, .target, "Target.createTarget", .{ .url = "about:blank", .browserContextId = own_context }, timeout);
+        const target = string(member(made, "targetId")) orelse return error.UnexpectedReply;
+        errdefer connection.remove(.target, target, milliseconds(io, CLOSE_MS)) catch {};
         var self: Page = .{
             .gpa = gpa,
             .io = io,
-            .connection = try .open(gpa, io, port, path, milliseconds(io, timeout_ms)),
+            .session = try connection.attach(target, timeout),
             .timeout_ms = timeout_ms,
             .error_arena = .init(gpa),
         };
         errdefer self.destroy();
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        for ([_][]const u8{ "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable" }) |method| _ = try self.call(arena, method, struct {}{});
-        _ = try self.call(arena, "Page.setLifecycleEventsEnabled", .{ .enabled = true });
-        const tree = try self.call(arena, "Page.getFrameTree", struct {}{});
+        errdefer connection.root.setProblem(self.problem()) catch {};
+        self.context_id = try gpa.dupe(u8, context_id);
+
+        const session = self.session;
+        var ids: [6]u32 = undefined;
+        for (ids[0..4], [_][]const u8{ "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable" }) |*id, method| id.* = try session.send(method, struct {}{});
+        ids[4] = try session.send("Page.setLifecycleEventsEnabled", .{ .enabled = true });
+        ids[5] = try session.send("Page.getFrameTree", struct {}{});
+        var tree: Value = .null;
+        for (ids) |id| tree = try session.wait(arena, id, timeout, &self);
         const main_frame = string(member(member(member(tree, "frameTree"), "frame"), "id")) orelse return error.UnexpectedReply;
         self.main_frame = try gpa.dupe(u8, main_frame);
         return self;
     }
 
-    /// Closes the tab.
+    /// Closes the tab, and removes its cookies and storage if they are for it alone.
     pub fn deinit(self: *Page) void {
-        _ = self.connection.post("Page.close", struct {}{}) catch {};
+        const connection = self.session.connection;
+        const timeout = milliseconds(self.io, CLOSE_MS);
+        // It has gone already if the connection has, or the tab or its context.
+        if (self.owns_context) {
+            connection.remove(.context, self.context_id, timeout) catch {};
+        } else {
+            connection.remove(.target, self.session.target, timeout) catch {};
+        }
         self.destroy();
     }
 
     fn destroy(self: *Page) void {
-        self.connection.deinit();
+        self.session.connection.detach(self.session);
         self.forgetDocuments();
         self.documents.deinit(self.gpa);
         self.observers.deinit(self.gpa);
+        self.gpa.free(self.context_id);
         self.gpa.free(self.main_frame);
         self.error_arena.deinit();
         self.* = undefined;
@@ -114,7 +147,24 @@ pub const Page = struct {
     /// What the page or the browser said about the last call that failed. Valid
     /// until the next one that fails.
     pub fn problem(self: *const Page) []const u8 {
-        return self.connection.problem;
+        return self.session.problem;
+    }
+
+    /// How many events got lost because other pages were used for too long. If one of
+    /// them was needed, such as a request that waits for a `Router`, the next call
+    /// fails with `error.EventsLost`, once.
+    pub fn eventsDropped(self: *const Page) usize {
+        return self.session.events_dropped;
+    }
+
+    /// How many commands failed that nobody waited for, such as those of `post`.
+    pub fn failedPosts(self: *const Page) usize {
+        return self.session.failures_unheard;
+    }
+
+    /// What the browser said about the last of these. Valid until the next one.
+    pub fn failedPostProblem(self: *const Page) []const u8 {
+        return self.session.last_unheard;
     }
 
     /// Goes to `url` and waits until it is loaded, as are pages that it moves on
@@ -127,19 +177,17 @@ pub const Page = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        if (self.is_crashed) return error.PageCrashed;
         self.forgetDocuments();
         const timeout = milliseconds(self.io, self.timeout_ms);
-        const result = try self.connection.call(arena, "Page.navigate", .{ .url = url }, timeout, self);
+        const result = try self.session.call(arena, "Page.navigate", .{ .url = url }, timeout, self);
         if (string(member(result, "errorText"))) |text| if (text.len > 0) {
-            try self.connection.setProblem(text);
+            try self.session.setProblem(text);
             return error.PageUnreachable;
         };
         // A move within the same document has no loader.
         const loader = string(member(result, "loaderId")) orelse return;
-        while (!self.isReady(loader, ready)) {
-            if (self.is_crashed) return error.PageCrashed;
-            _ = try self.connection.receive(arena, timeout, self);
-        }
+        while (!self.isReady(loader, ready)) try self.session.step(timeout, self);
     }
 
     fn isReady(self: *const Page, loader: []const u8, ready: Ready) bool {
@@ -153,7 +201,8 @@ pub const Page = struct {
 
     /// The value of a JavaScript expression as JSON, or `null` for one that JSON
     /// does not have, such as `undefined`. Waits for promises. The caller frees it.
-    /// After `error.ScriptFailed`, `problem` has the exception.
+    /// After `error.ScriptFailed`, `problem` has the exception. More than 256 values in
+    /// each other are `error.ValueTooDeep`.
     pub fn evalJson(self: *Page, expression: []const u8) ![]u8 {
         return self.evalJsonUntil(expression, milliseconds(self.io, self.timeout_ms));
     }
@@ -163,25 +212,25 @@ pub const Page = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         if (self.is_crashed) return error.PageCrashed;
-        const reply = try self.connection.call(arena, "Runtime.evaluate", .{
+        const reply = try self.session.call(arena, "Runtime.evaluate", .{
             .expression = expression,
             .returnByValue = true,
             .awaitPromise = true,
             .userGesture = true,
         }, timeout, self);
         if (member(reply, "exceptionDetails")) |details| {
-            try self.connection.setProblem(try describeException(arena, details));
+            try self.session.setProblem(try describeException(arena, details));
             return error.ScriptFailed;
         }
         const object = member(reply, "result") orelse return error.UnexpectedReply;
         if (string(member(object, "unserializableValue"))) |text| {
             if (std.mem.eql(u8, text, "-0")) return self.gpa.dupe(u8, "0");
             if (!std.mem.endsWith(u8, text, "n")) return self.gpa.dupe(u8, "null"); // NaN and the infinities.
-            try self.connection.setProblem("JSON has no BigInt");
+            try self.session.setProblem("JSON has no BigInt");
             return error.ScriptFailed;
         }
         const value = member(object, "value") orelse return self.gpa.dupe(u8, "null");
-        return std.json.Stringify.valueAlloc(self.gpa, value, .{});
+        return connections.stringify(self.gpa, value);
     }
 
     /// The value of a JavaScript expression as a `T`. Free it with `deinit`.
@@ -225,7 +274,7 @@ pub const Page = struct {
         const x, const y = found.value.at orelse {
             const text = try std.fmt.allocPrint(self.gpa, "{s}: {s}", .{ selector, found.value.problem });
             defer self.gpa.free(text);
-            try self.connection.setProblem(text);
+            try self.session.setProblem(text);
             return if (found.value.exists) error.ElementNotClickable else error.ElementNotFound;
         };
         try self.clickPoint(x, y);
@@ -285,26 +334,21 @@ pub const Page = struct {
     /// Sends any command of the protocol. The result lives in `arena`.
     pub fn call(self: *Page, arena: Allocator, method: []const u8, params: anytype) !Value {
         if (self.is_crashed) return error.PageCrashed;
-        return self.connection.call(arena, method, params, milliseconds(self.io, self.timeout_ms), self);
+        return self.session.call(arena, method, params, milliseconds(self.io, self.timeout_ms), self);
     }
 
-    /// Sends a command without waiting for its reply.
+    /// Sends a command without waiting for its reply. `failedPosts` counts those that
+    /// the browser refused.
     pub fn post(self: *Page, method: []const u8, params: anytype) !void {
         if (self.is_crashed) return error.PageCrashed;
-        _ = try self.connection.post(method, params);
+        try self.session.post(method, params);
     }
 
-    /// Handles what the browser sent, waiting at most `timeout_ms` for something.
-    /// Returns whether there was anything.
+    /// Handles all that the page sent. If there is nothing, waits at most `timeout_ms`
+    /// for something. Returns whether there was anything.
     pub fn pump(self: *Page, timeout_ms: u32) !bool {
         if (self.is_crashed) return error.PageCrashed;
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        _ = self.connection.receive(arena_state.allocator(), milliseconds(self.io, timeout_ms), self) catch |err| switch (err) {
-            error.Timeout => return false,
-            else => |e| return e,
-        };
-        return true;
+        return self.session.pump(milliseconds(self.io, timeout_ms), self);
     }
 
     pub fn addObserver(self: *Page, observer: Observer) Allocator.Error!void {
@@ -323,7 +367,7 @@ pub const Page = struct {
 
     /// Sets what `problem` returns, before returning an error.
     pub fn setProblem(self: *Page, text: []const u8) Allocator.Error!void {
-        try self.connection.setProblem(text);
+        try self.session.setProblem(text);
     }
 
     /// Elements that match a CSS selector. The page must not move while a locator
@@ -358,10 +402,16 @@ pub const Page = struct {
         _ = try self.call(arena_state.allocator(), method, params);
     }
 
-    /// For `Connection`.
+    /// For `Session`.
     pub fn onEvent(self: *Page, method: []const u8, params: ?Value) anyerror!void {
-        try self.handleEvent(method, params);
-        for (self.observers.items) |observer| try observer.onEvent(observer.context, self, method, params);
+        const handled = self.handleEvent(method, params);
+        // An observer may add others, which see the next event.
+        const count = self.observers.items.len;
+        for (0..count) |index| {
+            const observer = self.observers.items[index];
+            try observer.onEvent(observer.context, self, method, params);
+        }
+        try handled;
     }
 
     fn handleEvent(self: *Page, method: []const u8, params: ?Value) !void {
@@ -380,7 +430,7 @@ pub const Page = struct {
                 return error.PageCrashed;
             },
             // The page stands still until someone answers.
-            .@"Page.javascriptDialogOpening" => _ = try self.connection.post("Page.handleJavaScriptDialog", .{ .accept = true }),
+            .@"Page.javascriptDialogOpening" => try self.session.post("Page.handleJavaScriptDialog", .{ .accept = true }),
             .@"Page.frameNavigated" => {
                 const frame = member(params, "frame");
                 if (!std.mem.eql(u8, string(member(frame, "id")) orelse return, self.main_frame)) return;
@@ -487,7 +537,10 @@ fn describeArguments(arena: Allocator, args: ?Value) Allocator.Error![]const u8 
 
 /// A `RemoteObject` as the console would show it.
 fn describe(arena: Allocator, object: Value) Allocator.Error![]const u8 {
-    if (member(object, "value")) |value| return string(value) orelse std.json.Stringify.valueAlloc(arena, value, .{});
+    if (member(object, "value")) |value| return string(value) orelse connections.stringify(arena, value) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.ValueTooDeep => "(too deep)",
+    };
     for ([_][]const u8{ "description", "unserializableValue", "type" }) |name| if (string(member(object, name))) |text| return text;
     return "";
 }

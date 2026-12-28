@@ -1,6 +1,7 @@
-//! A WebSocket client for a server on this machine.
+//! A WebSocket client, without encryption.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
@@ -28,10 +29,14 @@ pub const Client = struct {
 
     /// Connects to `path` on a loopback port.
     pub fn connect(gpa: Allocator, io: Io, port: u16, path: []const u8, timeout: Io.Timeout) !Client {
-        const address: net.IpAddress = .{ .ip4 = .loopback(port) };
-        var self: Client = .{ .gpa = gpa, .io = io, .stream = try address.connect(io, .{ .mode = .stream }) };
+        return connectTo(gpa, io, "127.0.0.1", port, path, timeout);
+    }
+
+    /// Connects to `path` on a host, given as a name or as an address.
+    pub fn connectTo(gpa: Allocator, io: Io, host: []const u8, port: u16, path: []const u8, timeout: Io.Timeout) !Client {
+        var self: Client = .{ .gpa = gpa, .io = io, .stream = try openStream(io, host, port, timeout) };
         errdefer self.destroy();
-        try self.shakeHands(port, path, timeout);
+        try self.shakeHands(host, port, path, timeout);
         return self;
     }
 
@@ -52,17 +57,17 @@ pub const Client = struct {
         std.debug.assert(self.consumed <= self.incoming.items.len);
     }
 
-    fn shakeHands(self: *Client, port: u16, path: []const u8, timeout: Io.Timeout) !void {
+    fn shakeHands(self: *Client, host: []const u8, port: u16, path: []const u8, timeout: Io.Timeout) !void {
         var nonce: [16]u8 = undefined;
         self.io.random(&nonce);
         var key: [24]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&key, &nonce);
         const request = try std.fmt.allocPrint(self.gpa, "GET {s} HTTP/1.1\r\n" ++
-            "Host: 127.0.0.1:{d}\r\n" ++
+            "Host: {f}\r\n" ++
             "Upgrade: websocket\r\n" ++
             "Connection: Upgrade\r\n" ++
             "Sec-WebSocket-Key: {s}\r\n" ++
-            "Sec-WebSocket-Version: 13\r\n\r\n", .{ path, port, &key });
+            "Sec-WebSocket-Version: 13\r\n\r\n", .{ path, Authority{ .host = host, .port = port }, &key });
         defer self.gpa.free(request);
         try self.write(request);
 
@@ -137,10 +142,7 @@ pub const Client = struct {
 
     /// Waits for more bytes.
     fn fill(self: *Client, timeout: Io.Timeout) !void {
-        const rest = self.incoming.items.len - self.consumed;
-        std.mem.copyForwards(u8, self.incoming.items[0..rest], self.incoming.items[self.consumed..]);
-        self.incoming.shrinkRetainingCapacity(rest);
-        self.consumed = 0;
+        dropConsumed(&self.incoming, &self.consumed);
         try self.incoming.ensureUnusedCapacity(self.gpa, READ_BYTES);
         const count = try readSome(self.stream, self.io, self.incoming.unusedCapacitySlice(), timeout);
         if (count == 0) {
@@ -164,14 +166,107 @@ fn isAccepted(head: []const u8, key: []const u8) bool {
     return is_upgraded and is_keyed;
 }
 
-fn readSome(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !usize {
+/// Moves what is left to the start of the buffer.
+pub fn dropConsumed(buffer: *std.ArrayList(u8), consumed: *usize) void {
+    if (consumed.* == 0) return;
+    const rest = buffer.items.len - consumed.*;
+    std.mem.copyForwards(u8, buffer.items[0..rest], buffer.items[consumed.*..]);
+    buffer.shrinkRetainingCapacity(rest);
+    consumed.* = 0;
+}
+
+/// A host and a port as they stand in an address.
+pub const Authority = struct {
+    host: []const u8,
+    port: u16,
+
+    pub fn format(self: Authority, writer: *Io.Writer) Io.Writer.Error!void {
+        const is_ip6 = std.mem.findScalar(u8, self.host, ':') != null;
+        try writer.print("{s}{s}{s}:{d}", .{ if (is_ip6) "[" else "", self.host, if (is_ip6) "]" else "", self.port });
+    }
+};
+
+/// Connects in a task, and cancels it when the time is up. The system may take
+/// minutes to give up on a host that does not answer.
+pub fn openStream(io: Io, host: []const u8, port: u16, timeout: Io.Timeout) !net.Stream {
+    const Task = struct {
+        fn run(own_io: Io, own_host: []const u8, own_port: u16, done: *Io.Event) !net.Stream {
+            defer done.set(own_io);
+            if (net.IpAddress.parse(own_host, own_port)) |address| return address.connect(own_io, .{ .mode = .stream }) else |_| {}
+            const name: net.HostName = try .init(own_host);
+            return name.connect(own_io, own_port, .{ .mode = .stream });
+        }
+    };
+    var done: Io.Event = .unset;
+    var task = try io.concurrent(Task.run, .{ io, host, port, &done });
+    done.waitTimeout(io, timeout) catch |waited| {
+        if (task.cancel(io)) |stream| stream.close(io) else |_| {}
+        return waited;
+    };
+    return task.await(io);
+}
+
+/// Waits for some bytes, or for the end, which is 0.
+pub fn readSome(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !usize {
+    if (builtin.os.tag == .windows) return readSomeWindows(stream, io, buffer, timeout);
     var data = [1][]u8{buffer};
-    const result = io.operateTimeout(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, timeout) catch |err| switch (err) {
+    const result = operateWithin(io, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, timeout) catch |err| switch (err) {
         // Not every system can wait for a socket with a time limit.
         error.ConcurrencyUnavailable => return readInTask(stream, io, buffer, timeout),
         else => |e| return e,
     };
     return (try result.net_read).data_len;
+}
+
+/// The standard library does not wait for sockets with a time limit here. It does
+/// for the request to the driver that such a read amounts to.
+fn readSomeWindows(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) !usize {
+    const windows = std.os.windows;
+    const buffers = [1]windows.AFD.WSABUF(.@"var"){.{ .buf = buffer.ptr, .len = std.math.lossyCast(u32, buffer.len) }};
+    const info: windows.AFD.RECV_INFO = .{
+        .BufferArray = &buffers,
+        .BufferCount = buffers.len,
+        .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
+        .TdiFlags = .{ .NORMAL = true },
+    };
+    const result = try operateWithin(io, .{ .device_io_control = .{
+        .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
+        .code = windows.IOCTL.AFD.RECEIVE,
+        .in = @ptrCast(&info),
+    } }, timeout);
+    return switch (result.device_io_control.u.Status) {
+        .SUCCESS => result.device_io_control.Information,
+        .CONNECTION_RESET, .REMOTE_DISCONNECT, .LOCAL_DISCONNECT => error.ConnectionResetByPeer,
+        .INSUFFICIENT_RESOURCES => error.SystemResources,
+        else => |status| windows.unexpectedStatus(status),
+    };
+}
+
+/// As `Io.operateTimeout`, for reads. But nothing goes on in the background after a timeout,
+/// and what was done just before it is not lost.
+pub fn operateWithin(io: Io, operation: Io.Operation, timeout: Io.Timeout) Io.OperateTimeoutError!Io.Operation.Result {
+    if (timeout == .none) return io.operate(operation);
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    batch.addAt(0, operation);
+    batch.awaitConcurrent(io, timeout) catch |waited| {
+        if (waited == error.ConcurrencyUnavailable) return waited;
+        if (builtin.os.tag == .windows) {
+            // Up to Zig 0.17.1, `Batch.cancel` first waits for something to happen here,
+            // which this makes sure of. It is only about requests of this thread.
+            var status: std.os.windows.IO_STATUS_BLOCK = undefined;
+            _ = std.os.windows.ntdll.NtCancelIoFile(switch (operation) {
+                .device_io_control => |own| own.file.handle,
+                .file_read_streaming => |own| own.file.handle,
+                else => unreachable,
+            }, &status);
+        }
+        batch.cancel(io);
+        const done = batch.next() orelse return waited;
+        if (waited == error.Canceled) io.recancel();
+        return done.result;
+    };
+    return batch.next().?.result;
 }
 
 /// Reads in a task, and cancels it when the time is up.
@@ -300,4 +395,23 @@ test "reading in a task gives the same bytes and the same timeout" {
         len += count;
     }
     try testing.expectError(error.Timeout, readInTask(stream, testing.io, &buffer, milliseconds(testing.io, 20)));
+}
+
+test "what is already there is read without waiting" {
+    var peer: Peer = try .init("\x81\x02hi");
+    defer peer.listener.deinit(testing.io);
+    var task = try testing.io.concurrent(Peer.run, .{&peer});
+    defer _ = task.cancel(testing.io) catch {};
+    var client: Client = try .connectTo(testing.allocator, testing.io, "localhost", peer.port(), "/", milliseconds(testing.io, 10_000));
+    defer client.deinit();
+    // The handshake may have come alone.
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqualStrings("hi", (try client.receive(milliseconds(testing.io, 0))).bytes);
+    try testing.expectError(error.Timeout, client.receive(milliseconds(testing.io, 0)));
+}
+
+test "an address of the sixth version stands in brackets" {
+    var buffer: [32]u8 = undefined;
+    try testing.expectEqualStrings("[::1]:80", try std.mem.print(&buffer, "{f}", .{Authority{ .host = "::1", .port = 80 }}));
+    try testing.expectEqualStrings("a.b:1", try std.mem.print(&buffer, "{f}", .{Authority{ .host = "a.b", .port = 1 }}));
 }
