@@ -510,12 +510,13 @@ test "assertions hold late, or say why not" {
     defer stand.deinit();
     const page = &stand.page;
     errdefer explain(page);
-    try stand.show("<p id=a hidden>soon</p><p id=b>gone</p><p id=c>old</p><input id=d value=old>", "setTimeout(() => { $('a').hidden = false; $('b').remove(); $('c').innerHTML = ' new <b>text</b>\\n here '; $('d').value = ' new ' }, 120)");
+    try stand.show("<p id=a hidden>soon</p><p id=b>gone</p><p id=c>old</p><input id=d value=old>", "");
     const a = page.locator("#a");
     const c = page.locator("#c");
     const d = page.locator("#d");
     try testing.expectError(error.ExpectationFailed, expect.expectVisible(a, .{ .timeout_ms = 0 }));
     try testing.expectEqualStrings("expected locator(\"#a\") to be visible, but it is not visible", page.problem());
+    try stand.expectJson("setTimeout(() => { $('a').hidden = false; $('b').remove(); $('c').innerHTML = ' new <b>text</b>\\n here '; $('d').value = ' new ' }, 120), 0", "0");
     try a.waitFor(.attached, long);
     try expect.expectVisible(a, long);
     try expect.expectHidden(page.locator("#b"), long);
