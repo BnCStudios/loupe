@@ -723,6 +723,32 @@ test "a script that waits for a page gets that one and no other" {
     }
 }
 
+test "who only reads a page does not take it from a script that waits for it" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const arena = stand.arena();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var silent = try address.listen(testing.io, .{});
+    defer silent.deinit(testing.io);
+    const go = try std.fmt.allocPrint(arena, "try {{ return page.goto({{ page: p, url: site + \"/slow.html?next=/second.html&hang=http://127.0.0.1:{d}/\" }}).url }} catch e {{ return e.code }}", .{silent.socket.address.getPort()});
+    for ([_][]const u8{
+        "js(\"document.title\")",
+        "page.wait({ page: p, expression: \"document.title === 'slow'\" })",
+    }) |reading| {
+        errdefer std.debug.print("{s}\n", .{reading});
+        _ = try stand.run("page.goto({ page: p, url: site + \"/\" })");
+        stand.host.options.inline_ms = 400;
+        const suspended = try stand.untilSuspended(go);
+        stand.host.options.inline_ms = 5000;
+        // The page goes on by itself after this.
+        _ = try stand.run(reading);
+        const got = try stand.finish(suspended);
+        errdefer std.debug.print("got {s}\n", .{got});
+        try testing.expect(std.mem.find(u8, got, "/second.html") != null);
+    }
+}
+
 test "what comes after the time of a wait does not count" {
     var stand: Stand = undefined;
     try stand.init();
@@ -739,4 +765,12 @@ test "what comes after the time of a wait does not count" {
     try testing.expect(std.mem.find(u8, got, "Timeout: ") != null);
     // It says still what was missing.
     try testing.expect(std.mem.find(u8, got, "#late") != null);
+
+    // Without being suspended too: it is true at once, but the page says only later where it is.
+    stand.host.options.inline_ms = 5000;
+    const wait = "why(() => page.wait({ page: p, timeout_ms: TIME, expression: \"setTimeout(() => { const end = performance.now() + 900; while (performance.now() < end); }), true\" }))";
+    try stand.expect(try std.mem.replaceOwned(u8, stand.arena(), wait, "TIME", "400"), "\"Timeout: it took longer than `timeout_ms`\"");
+    try stand.expect(try std.mem.replaceOwned(u8, stand.arena(), wait, "TIME", "5000"), "\"ok\"");
+    // Who gives no time asks what is so now.
+    try stand.expect("why(() => page.wait({ page: p, timeout_ms: 0, css: \"#late\" }))", "\"ok\"");
 }

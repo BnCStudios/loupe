@@ -16,7 +16,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from contextvars import ContextVar
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Coroutine, Deque, Dict, List, Mapping, Optional, Set, Tuple
 
 from . import _protocol as protocol
 from ._protocol import Error
@@ -308,6 +308,9 @@ class SyncConnection(Connection):
     def sleep(self, seconds: float) -> None:
         self.wait(Future(), seconds)
 
+    def see_through(self, work: Callable[[], None]) -> None:
+        work()
+
     def settle(self, result: Any) -> None:
         if inspect.isawaitable(result):
             getattr(result, "close", lambda: None)()
@@ -320,6 +323,7 @@ class AsyncConnection(Connection):
     def __init__(self, command: List[str], on_route: Callable[[Any, Mapping[str, Any]], Any]) -> None:
         self._loop = asyncio.get_running_loop()
         self._tasks: Set["asyncio.Task[Any]"] = set()
+        self._last_work: Optional["asyncio.Task[None]"] = None
         super().__init__(command, on_route)
 
     def _new_reply(self) -> "asyncio.Future[Any]":
@@ -343,6 +347,12 @@ class AsyncConnection(Connection):
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
+
+    async def see_through(self, work: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Does the last work, which goes on when the caller is canceled. Whoever comes meanwhile waits for the same."""
+        if self._last_work is None or self._last_work.done():
+            self._last_work = self._loop.create_task(work())
+        await asyncio.shield(self._last_work)
 
     async def settle(self, result: Any) -> None:
         if inspect.isawaitable(result):

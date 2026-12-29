@@ -551,6 +551,69 @@ test "the rest of a press is stopped when its element is replaced" {
     try (try nodeOf(page, "$('go')")).press("Enter", long);
 }
 
+test "a label stands for a control only while it is for that one" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    const Action = enum { check, uncheck, fill, press, select };
+    const Case = struct { action: Action, controls: []const u8, on: []const u8, before: []const u8, after: []const u8 };
+    // Before the press the mouse moves, but only a style of its own says that it is on its way.
+    const moved = "let isDone = false; addEventListener('pointermove', () => { if (isDone || document.adoptedStyleSheets.length === 0) return; isDone = true; CHANGE })";
+    const focused = "$('a').addEventListener('focus', () => { CHANGE }, { once: true })";
+    const cases = [_]Case{
+        .{ .action = .check, .controls = "<input type=checkbox id=a><input type=checkbox id=b>", .on = moved, .before = "[false,false]", .after = "[false,true]" },
+        .{ .action = .uncheck, .controls = "<input type=checkbox id=a checked><input type=checkbox id=b checked>", .on = moved, .before = "[true,true]", .after = "[true,false]" },
+        .{ .action = .fill, .controls = "<input id=a><input id=b>", .on = focused, .before = "[\"\",\"\"]", .after = "[\"\",\"y\"]" },
+        .{ .action = .fill, .controls = "<input type=range max=9 value=1 id=a><input type=range max=9 value=1 id=b>", .on = focused, .before = "[\"1\",\"1\"]", .after = "[\"1\",\"7\"]" },
+        .{ .action = .press, .controls = "<input id=a><input id=b>", .on = focused, .before = "[\"\",\"\"]", .after = "[\"\",\"y\"]" },
+        .{ .action = .select, .controls = "<select id=a><option>x<option>y</select><select id=b><option>x<option>y</select>", .on = focused, .before = "[\"x\",\"x\"]", .after = "[\"x\",\"y\"]" },
+    };
+    const values = "[$('a'), $('b')].map((own) => own.type === 'checkbox' ? own.checked : own.value)";
+    const act = struct {
+        fn act(label: loupe.Locator, case: Case) !void {
+            return switch (case.action) {
+                .check => label.check(long),
+                .uncheck => label.uncheck(long),
+                .fill => label.fill(if (std.mem.find(u8, case.controls, "range") == null) "y" else "7", long),
+                .press => label.press("y", long),
+                .select => label.selectOption(&.{"y"}, long),
+            };
+        }
+    }.act;
+    for (cases) |case| for ([_]bool{ false, true }) |is_removed| {
+        errdefer std.debug.print("{t}, removed: {}\n", .{ case.action, is_removed });
+        const html = try std.mem.concat(testing.allocator, u8, &.{ "<label id=label for=a>name</label>", case.controls });
+        defer testing.allocator.free(html);
+        const script = try std.mem.replaceOwned(u8, testing.allocator, case.on, "CHANGE", if (is_removed) "$('label').remove()" else "$('label').htmlFor = 'b'");
+        defer testing.allocator.free(script);
+        try stand.show(html, script);
+        const label = try nodeOf(page, "$('label')");
+        if (is_removed) {
+            try testing.expectError(error.StaleNode, act(label, case));
+            try stand.expectJson(values, case.before);
+        } else {
+            // It is for the other one now, which is tried next.
+            try act(label, case);
+            try stand.expectJson(values, case.after);
+        }
+    };
+
+    // Once the press has begun, the rest of it is stopped.
+    for ([_]struct { Case, []const u8 }{ .{ cases[0], "pointerdown" }, .{ cases[0], "mouseup" }, .{ cases[4], "keydown" } }) |own| for ([_][]const u8{ "htmlFor = 'b'", "remove()" }) |change| {
+        const case, const event = own;
+        errdefer std.debug.print("{t}, {s}, {s}\n", .{ case.action, event, change });
+        const html = try std.mem.concat(testing.allocator, u8, &.{ "<label id=label for=a>name</label>", case.controls });
+        defer testing.allocator.free(html);
+        const script = try std.fmt.allocPrint(testing.allocator, "$('a').on{s} = () => {{ $('label').{s} }}", .{ event, change });
+        defer testing.allocator.free(script);
+        try stand.show(html, script);
+        try testing.expectError(error.PressInterrupted, act(try nodeOf(page, "$('label')"), case));
+        try stand.expectJson(values, case.before);
+    };
+}
+
 test "an element is pressed only as it was at the last look" {
     var stand: Stand = undefined;
     try stand.init();

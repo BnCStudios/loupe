@@ -28,6 +28,8 @@ _EXPECT_MS = 5_000
 _URL_MS = 5_000
 #: How much longer than its own time limit a launch may take. A daemon that works says before that why it failed.
 _LAUNCH_GRACE_S = 5
+#: How long the daemon may take to close the browser and end, before it is made to.
+_CLOSE_S = 30.0
 _VIEWPORT = {"width": 1280, "height": 720}
 
 
@@ -161,7 +163,7 @@ class BrowserType:
         browser = Browser(connection, self._browsers)
         browser._takes_pictures = takes_pictures
         self._browsers.append(browser)
-        patience = 30.0
+        patience = _CLOSE_S
 
         async def ask(method: str, params: Mapping[str, Any]) -> Any:
             nonlocal patience
@@ -255,21 +257,26 @@ class Browser(_Closeable):
 
     async def close(self) -> None:
         """Closes the browser, or lets go of one that already ran, and waits until its daemon has ended."""
-        await self._end(30)
+        await self._end(_CLOSE_S)
 
     async def _end(self, patience: float) -> None:
         """`patience` is how many seconds the daemon has before it is told to end by force."""
         connection = self._connection
         connection.end(self._handle)
+        await connection.see_through(lambda: self._see_off(patience))
+        if self in self._browsers:
+            self._browsers.remove(self)
+        connection.check(None)
+
+    async def _see_off(self, patience: float) -> None:
+        """Also when nobody waits for `close` any more."""
+        connection = self._connection
         if not await connection.wait(connection.gone, timeout=patience):
             connection.process.terminate()
             if not await connection.wait(connection.gone, timeout=5):
                 connection.process.kill()
                 await connection.wait(connection.gone, timeout=5)
-        if self in self._browsers:
-            self._browsers.remove(self)
-        self._forget_all()
-        connection.check(None)
+        self._on_end()
 
 
 class BrowserContext(_Closeable):

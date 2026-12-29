@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import both
 
@@ -233,6 +234,28 @@ class OnlyAsyncTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(page.is_closed())
             await own.close()
         self.assertEqual([own for own in self.methods() if own and own.endswith(".close")], ["page.close", "context.close", "browser.close"])
+
+    async def test_a_daemon_that_hangs_is_ended_although_the_close_is_canceled(self):
+        page = await self.start(shutdown=[{"sleep": 60}])
+        connection = self.browser._connection
+        with mock.patch("loupe.async_api._CLOSE_S", 0.5):
+            closing = asyncio.ensure_future(self.browser.close())
+            other = asyncio.ensure_future(self.browser.close())
+            await asyncio.sleep(0.1)
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+        self.assertIsNone(connection.process.poll())
+        await asyncio.wait_for(other, 10)  # One who still waits is not canceled with it.
+        self.assertIsNotNone(connection.process.poll())
+
+        page = await self.start(shutdown=[{"sleep": 60}])
+        browser, connection = self.browser, self.browser._connection
+        with mock.patch("loupe.async_api._CLOSE_S", 0.5), self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(browser.close(), 0.1)
+        await self.until(connection.gone.done)  # Nobody else asks for anything meanwhile.
+        self.assertIsNotNone(connection.process.poll())
+        self.assertEqual((browser._browsers, browser.contexts, page.is_closed()), ([], [], True))
 
     async def test_a_close_that_fails_leaves_the_page_open(self):
         failure = {"sleep": 0.3, "error": ["Timeout", "busy"]}
