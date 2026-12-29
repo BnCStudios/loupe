@@ -110,10 +110,12 @@ When there is nothing to compare with, `full` is true, `why` says the reason, an
 `page.goto` and `page.wait` wait for five seconds themselves. After that the script is suspended, and `exec` answers with a
 snapshot of the script and a wait key. `resume` with both goes on waiting, for up to twenty seconds each time, and then runs
 the rest of the script. `timeout_ms` counts from the call of the tool, for all of it, and also while nobody resumes. When it is
-over, the script gets `Timeout`, and can catch it. What came only after that does not count.
+over, the script gets `Timeout`, and can catch it. What came only after that does not count. With 0 it looks once.
 
 `page.goto` waits for the page that it went to, and for those that this one moves on to by itself. If something else takes
-the page to another address meanwhile, such as another script, a click or `page.eval`, it is `NavigationSuperseded`.
+the page to another address meanwhile, such as another script, a click or `page.eval`, it is `NavigationSuperseded`. An
+expression that plainly only reads, such as `document.title` or `document.querySelectorAll("a").length`, does not count.
+One with an assignment, or with a call of anything but well-known methods that read, always counts.
 
 Requests are answered one after the other. So one that comes while a script runs has to wait, also a cancellation, which
 stops nothing.

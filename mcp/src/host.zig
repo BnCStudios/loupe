@@ -13,6 +13,7 @@ const member = loupe.connection.member;
 const string = loupe.connection.string;
 const isOver = loupe.websocket.isOver;
 const milliseconds = loupe.websocket.milliseconds;
+const expressions = @import("expression.zig");
 const observe = @import("observe.zig");
 const views = @import("snapshot.zig");
 const Ref = views.Ref;
@@ -33,6 +34,7 @@ const MAX_WAIT_MS: u32 = 10 * 60_000;
 const MAX_VALUE_BYTES: usize = 256 * 1024;
 const MAX_MESSAGE_BYTES: usize = 2_000;
 const MAX_ERROR_BYTES: usize = 300;
+const TOO_LATE = "it took longer than `timeout_ms`";
 /// Most memory kept from one try of an action to the next.
 const SCRATCH_BYTES: usize = 1 << 20;
 const VIEWPORT = .{ 1280, 720 };
@@ -115,7 +117,7 @@ const Condition = union(enum) {
             .loaded => |navigation| try page.waitForNavigation(navigation, .load, limit_ms),
             .url => |pattern| try loupe.expect.waitForUrl(page, pattern, .{ .timeout_ms = limit_ms }),
             .expression => |expression| {
-                page.endRedirects();
+                if (!expressions.isReadOnly(expression, .wait)) page.endRedirects();
                 page.waitForFunction(expression, limit_ms) catch |err| {
                     if (err == error.Timeout) try page.setProblem("the expression is not true");
                     return err;
@@ -383,7 +385,7 @@ pub const Host = struct {
         const where = try wait.condition.reach(arena, tab, @min(left, self.options.resume_ms));
         // Reading can end a part of a millisecond early, and the last part of a wait is its end.
         if ((where == null and left <= self.options.resume_ms) or isOver(self.io, wait.deadline)) {
-            if (where != null) try tab.page.setProblem("it took longer than `timeout_ms`");
+            if (where != null) try tab.page.setProblem(TOO_LATE);
             return error.Timeout;
         }
         if (where == null) wait.problem = try wait.arena.allocator().dupe(u8, tab.page.problem());
@@ -591,15 +593,20 @@ pub const PageTools = struct {
         if (!isAllowed(args.url)) return call.raise(error.UrlDenied, "only http, https, data and about addresses can be opened, not `{s}`", .{try views.clip(call.arena, args.url, views.MAX_TEXT_BYTES)});
         const deadline = milliseconds(tab.page.io, @min(args.timeout_ms, MAX_WAIT_MS));
         const navigation = tab.page.startNavigation(args.url) catch |err| return failed(call, tab, err);
-        return waitOrSuspend(call, tab, .{ .loaded = navigation }, deadline);
+        return waitOrSuspend(call, tab, .{ .loaded = navigation }, deadline, args.timeout_ms == 0);
     }
 
-    /// Waits a while itself, and for the rest of the time the script is suspended.
-    fn waitOrSuspend(call: *Call, tab: *Tab, condition: Condition, deadline: Io.Timeout) !Outcome(Where) {
+    /// Waits a while itself, and for the rest of the time the script is suspended. With
+    /// `is_once` there is no time to wait, and only what is so already counts.
+    fn waitOrSuspend(call: *Call, tab: *Tab, condition: Condition, deadline: Io.Timeout, is_once: bool) !Outcome(Where) {
         const host = call.context(Host);
         const left = leftOf(host.io, deadline);
         const where = condition.reach(call.arena, tab, @min(left, host.options.inline_ms)) catch |err| return failed(call, tab, err);
-        if (where) |own| return .{ .value = own };
+        if (where) |own| {
+            if (is_once or !isOver(host.io, deadline)) return .{ .value = own };
+            try tab.page.setProblem(TOO_LATE);
+            return failed(call, tab, error.Timeout);
+        }
         if (left <= host.options.inline_ms or isOver(host.io, deadline)) return failed(call, tab, error.Timeout);
         return .{ .@"suspend" = try host.addWait(tab, condition, deadline) };
     }
@@ -907,12 +914,12 @@ pub const PageTools = struct {
             return call.raise(error.InvalidArguments, "give one of `url`, `expression`, `role` (with `name`), `text`, `label`, `test_id` and `css`", .{});
         }
         const condition: Condition = if (args.url) |url| .{ .url = url } else if (args.expression) |text| .{ .expression = text } else .{ .element = .{ .target = target, .state = args.state } };
-        return waitOrSuspend(call, tab, condition, deadline);
+        return waitOrSuspend(call, tab, condition, deadline, args.timeout_ms == 0);
     }
 
     pub fn eval(call: *Call, args: struct { page: []const u8, expression: []const u8, timeout_ms: u32 = COMMAND_MS }) !Data {
         const tab = try tabOf(call, args.page);
-        tab.page.endRedirects();
+        if (!expressions.isReadOnly(args.expression, .value)) tab.page.endRedirects();
         tab.page.timeout_ms = @min(args.timeout_ms, MAX_ACTION_MS);
         defer tab.page.timeout_ms = COMMAND_MS;
         const json = tab.page.evalJson(args.expression) catch |err| return failed(call, tab, err);

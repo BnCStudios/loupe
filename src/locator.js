@@ -506,6 +506,9 @@
     return element.checked === (isTurned ? !meant.checked : meant.checked);
   };
 
+  /// Whether what was found is `target` itself, or a label that is still in the page and for it.
+  const isNamed = (target) => world.named === target || Boolean(world.named?.isConnected && world.named.control === target);
+
   /// `target` is null in a document that came after the check, where every press is wrong.
   const arm = (target, point) => {
     world.guard?.disarm();
@@ -516,7 +519,7 @@
     const isRight = (event) => {
       unshield();
       const hit = event.composedPath()[0];
-      if (!target?.isConnected || !(hit instanceof Element) || isDisabled(target) || !belongs(hit, target)) return false;
+      if (!target?.isConnected || !(hit instanceof Element) || isDisabled(target) || !belongs(hit, target) || !isNamed(world.target)) return false;
       // The event is about the whole editor, whatever part of it is meant.
       if (request.action === "fill" && !isTyped(target) && !isSelected(world.target)) return false;
       if (!request.is_mouse) return true;
@@ -529,14 +532,14 @@
       const hit = event.composedPath()[0];
       if (!(hit instanceof Element)) return false;
       if (request.is_mouse) {
-        if (guard.is_node && (!target.isConnected || target.control !== guard.control)) return true;
+        if (guard.is_node && (!target.isConnected || target.control !== guard.control || !isNamed(target))) return true;
         if (!target.isConnected) return false;
         return isStray(hit, target) || !isMeant(world.named, guard.meant, event);
       }
       if (request.action !== "press" || !LATER_KEY_EVENTS.includes(event.type)) return false;
       // Without any focus a key goes to the whole page, and Enter clicks on the button of a form.
       if (!target.isConnected) return guard.is_node && event.type !== "click" && hit !== document.body && hit !== document.documentElement;
-      return belongs(hit, target) && !isMeant(world.named, guard.meant, event);
+      return belongs(hit, target) && ((guard.is_node && !isNamed(target)) || !isMeant(world.named, guard.meant, event));
     };
     // The text can still go to another part of an editor, for all of which there is one
     // event, so what counts is whether anything happened in the part that is meant.
@@ -599,6 +602,7 @@
   const hold = () => {
     const { guard } = world;
     if (guard?.token !== request.token || guard.is_next) return { status: "wait", reason: "the page is changing" };
+    if (!isNamed(world.target)) return { status: "wait", reason: CHANGED };
     guard.meant = request.meant;
     return { status: "ready" };
   };
@@ -623,7 +627,7 @@
   /// The page may have changed or replaced the element because of the focus. Null, or the
   /// answer in that case.
   const afterFocus = (element) => {
-    const reason = whyNotReady(element) ?? (isMeant(world.named, request.meant) ? null : CHANGED);
+    const reason = whyNotReady(element) ?? (isNamed(element) && isMeant(world.named, request.meant) ? null : CHANGED);
     return reason ? { status: "wait", reason } : settle(element);
   };
 
@@ -688,7 +692,7 @@
   const start = () => {
     const element = world.target;
     if (!element) return { status: "wait", reason: "the page is changing" };
-    if (!isMeant(world.named, request.meant)) return { status: "wait", reason: CHANGED };
+    if (!isNamed(element) || !isMeant(world.named, request.meant)) return { status: "wait", reason: CHANGED };
     const settled = settle(element);
     if (settled) return settled;
     const point = request.action === "press" ? {} : aim(element);
