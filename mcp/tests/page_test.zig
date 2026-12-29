@@ -769,7 +769,7 @@ test "what comes after the time of a wait does not count" {
     // Without being suspended too: it is true at once, but the page says only later where it is.
     stand.host.options.inline_ms = 5000;
     const wait = "why(() => page.wait({ page: p, timeout_ms: TIME, expression: \"setTimeout(() => { const end = performance.now() + 900; while (performance.now() < end); }), true\" }))";
-    try stand.expect(try std.mem.replaceOwned(u8, stand.arena(), wait, "TIME", "400"), "\"Timeout: it took longer than `timeout_ms`\"");
+    try stand.expect(try std.mem.replaceOwned(u8, stand.arena(), wait, "TIME", "400"), "\"Timeout: `page.wait`: it took longer than `timeout_ms`\"");
     try stand.expect(try std.mem.replaceOwned(u8, stand.arena(), wait, "TIME", "5000"), "\"ok\"");
     // Who gives no time asks what is so now.
     try stand.expect("why(() => page.wait({ page: p, timeout_ms: 0, css: \"#late\" }))", "\"ok\"");
