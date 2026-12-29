@@ -39,7 +39,7 @@ test "the page counts clicks" {
 
 ## Install
 
-    zig fetch --save git+https://github.com/William-BnCRocks/loupe
+    zig fetch --save git+https://github.com/BnCStudios/loupe
 
 ```zig
 const loupe = b.dependency("loupe", .{ .target = target, .optimize = optimize });

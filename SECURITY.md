@@ -1,7 +1,7 @@
 # Security
 
 Please report vulnerabilities in private, at
-<https://github.com/William-BnCRocks/loupe/security/advisories/new>, and not in a public issue or pull request.
+<https://github.com/BnCStudios/loupe/security/advisories/new>, and not in a public issue or pull request.
 
 A good report has:
 
