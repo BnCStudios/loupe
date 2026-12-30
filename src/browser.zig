@@ -253,6 +253,13 @@ pub const Browser = struct {
         self.* = undefined;
     }
 
+    /// Kills Chromium and waits for nothing, so that all that waits for an answer of it fails
+    /// with `error.ConnectionClosed`. `deinit` still has to follow. Until that begins, any
+    /// task may do this. Does nothing to a browser that this did not start.
+    pub fn abort(self: *const Browser) void {
+        kill(&self.process);
+    }
+
     /// What the browser said about the last page or context that could not be opened.
     /// Valid until the next one.
     pub fn problem(self: *const Browser) []const u8 {
@@ -377,7 +384,7 @@ fn stop(io: Io, process: *std.process.Child, stderr: *Stderr) void {
 }
 
 /// `Child.kill` only asks, and then waits as long as it takes.
-fn kill(process: *std.process.Child) void {
+fn kill(process: *const std.process.Child) void {
     const id = process.id orelse return;
     if (builtin.os.tag == .windows) {
         _ = std.os.windows.ntdll.NtTerminateProcess(id, @fromBackingInt(1));

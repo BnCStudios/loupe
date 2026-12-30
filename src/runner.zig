@@ -8,6 +8,9 @@
 //! not run again, because one of them may be the reason. The others get a new browser, but
 //! not more often than `MAX_RESTARTS`: a shared one for the whole run, and otherwise each
 //! worker. After that, tests that are left fail with `error.BrowserGone`.
+//!
+//! A run that is stopped kills its browsers first. Pages and contexts that would be closed in
+//! good order otherwise go with them, and no wait for an answer holds up the end.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -166,6 +169,12 @@ const Run = struct {
     is_done: Io.Event = .unset,
     is_stopping: std.atomic.Value(bool) = .init(false),
 
+    /// For `running`. Never held for long, unlike `mutex`, with which a browser is started.
+    running_mutex: Io.Mutex = .init,
+    /// All browsers that were started and are not being ended. Those that are shared and died
+    /// have a user each, and there can be another one.
+    running: [MAX_WORKERS + 1]?*Browser = @splat(null),
+
     /// For all below.
     mutex: Io.Mutex = .init,
     shared: ?*Shared = null,
@@ -187,6 +196,7 @@ const Run = struct {
             self.is_stopping.store(true, .release);
             workers.cancel(io);
         }
+        errdefer self.abort();
         for (0..count) |_| try workers.concurrent(io, Worker.run, .{self});
         const stop = self.options.stop orelse return self.is_done.wait(io);
         while (!stop.load(.acquire)) {
@@ -196,6 +206,34 @@ const Run = struct {
             };
         }
         return error.Stopped;
+    }
+
+    /// Kills all browsers, also one that is just being started.
+    fn abort(self: *Run) void {
+        self.running_mutex.lockUncancelable(self.io);
+        defer self.running_mutex.unlock(self.io);
+        self.is_stopping.store(true, .release);
+        for (self.running) |own| if (own) |browser| browser.abort();
+    }
+
+    /// `browser` must not move until `leaveOut`.
+    fn include(self: *Run, browser: *Browser) void {
+        self.running_mutex.lockUncancelable(self.io);
+        defer self.running_mutex.unlock(self.io);
+        const free = for (&self.running) |*own| {
+            if (own.* == null) break own;
+        } else unreachable;
+        free.* = browser;
+        if (self.is_stopping.load(.acquire)) browser.abort();
+    }
+
+    /// Before the browser is ended, because its process id can be that of another one then.
+    fn leaveOut(self: *Run, browser: *Browser) void {
+        self.running_mutex.lockUncancelable(self.io);
+        defer self.running_mutex.unlock(self.io);
+        for (&self.running) |*own| if (own.* == browser) {
+            own.* = null;
+        };
     }
 
     /// Without a worker that still uses it. Returns how many contexts were left.
@@ -211,6 +249,7 @@ const Run = struct {
     fn destroyShared(self: *Run, own: *Shared) void {
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
+        self.leaveOut(&own.browser.browser);
         own.browser.deinit();
         self.gpa.destroy(own);
     }
@@ -265,6 +304,7 @@ const Worker = struct {
             if (self.starts > MAX_RESTARTS) return error.BrowserGone;
             self.starts += 1;
             self.browser = try self.launch(Browser);
+            state.include(&self.browser.?);
             return;
         }
         // Whoever comes first starts it, and the others wait for that.
@@ -281,6 +321,7 @@ const Worker = struct {
             const own = try state.gpa.create(Shared);
             errdefer state.gpa.destroy(own);
             own.* = .{ .browser = try self.launchLocked(browsers.SharedBrowser) };
+            state.include(&own.browser.browser);
             state.shared = own;
             break :made own;
         };
@@ -319,7 +360,10 @@ const Worker = struct {
         const state = self.state;
         const protection = state.io.swapCancelProtection(.blocked);
         defer _ = state.io.swapCancelProtection(protection);
-        if (self.browser) |*browser| browser.deinit();
+        if (self.browser) |*browser| {
+            state.leaveOut(browser);
+            browser.deinit();
+        }
         self.browser = null;
         const own = self.shared orelse return;
         self.shared = null;
@@ -383,7 +427,9 @@ const Worker = struct {
 
     fn finish(self: *Worker, result: *Result, start_at: Io.Clock.Timestamp, err: ?anyerror, problem: []const u8) void {
         result.duration_ns = since(self.state.io, start_at);
-        result.err = err;
+        // Its browser was killed because of that.
+        const is_cut_off = err != null and err.? == error.ConnectionClosed and self.state.is_stopping.load(.acquire);
+        result.err = if (is_cut_off) error.Canceled else err;
         // Without memory for the words, the error alone is better than nothing.
         if (err != null) result.problem = self.state.gpa.dupe(u8, problem) catch &.{};
     }
