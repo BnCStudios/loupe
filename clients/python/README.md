@@ -1,6 +1,6 @@
 # loupe-client for Python
 
-Drives Chromium with [loupe](https://github.com/William-BnCRocks/loupe) through the part of the API of Playwright for
+Drives Chromium with [loupe](https://github.com/BnCStudios/loupe) through the part of the API of Playwright for
 Python that most scripts use, sync and async. It is a thin client of `loupe --pipe` without any dependencies, for Python
 3.9 and later.
 

@@ -6,7 +6,7 @@
     .dependencies = .{
         .loupe = .{ .path = ".." },
         .turret = .{
-            .url = "https://github.com/William-BnCRocks/turret/archive/a1471e2c28563fd73abc210efc90516c12aa7b55.tar.gz",
+            .url = "https://github.com/BnCStudios/turret/archive/a1471e2c28563fd73abc210efc90516c12aa7b55.tar.gz",
             .hash = "turret-0.1.0-Y5RgE8i5CwAq1AlWbkUAZH3uuwhglYfXxX6K97UHtIR6",
         },
     },
