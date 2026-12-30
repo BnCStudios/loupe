@@ -428,6 +428,8 @@ test "a warm server that ends leaves nothing behind" {
             try testing.expectEqual(0, std.posix.system.kill(client.child.id.?, signal));
         }
         try client.expectEnd();
-        try testing.expect(start.untilNow(io).raw.toMilliseconds() < 5_000);
+        // A start that is not given up goes on for thirty seconds. The processes of a browser
+        // that is killed can take five to leave on a busy machine.
+        try testing.expect(start.untilNow(io).raw.toMilliseconds() < 12_000);
     };
 }
