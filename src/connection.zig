@@ -276,7 +276,7 @@ pub const Connection = struct {
             return false;
         }
         const method = head.method orelse return error.UnexpectedReply;
-        const message = parse(Value, arena, own) catch |err| {
+        const message = parseCopy(arena, own) catch |err| {
             // The event is gone, and this error alone does not say that to the next call.
             session.lose(essential.has(method));
             return if (isEnd(method)) self.fail(err) else err;
@@ -562,7 +562,7 @@ pub const Session = struct {
             if (self.queue.len > 0) return error.Timeout;
             if (self.connection.takeReply(id)) |bytes| {
                 defer self.connection.gpa.free(bytes);
-                const reply = try parse(Value, arena, bytes);
+                const reply = try parseCopy(arena, bytes);
                 if (member(reply, "error")) |refusal| {
                     try self.setProblem(string(member(refusal, "message")) orelse "no reason given");
                     self.problem_code = integer(member(refusal, "code"));
@@ -730,13 +730,85 @@ fn unitAt(bytes: []const u8, at: usize) ?u16 {
 }
 
 /// Numbers stay text in a `Value`, so that none of them loses digits on the way.
+///
+/// The texts and numbers of a `Value` are not copied: they point into `bytes`, which the caller
+/// has to keep, unchanged, for as long as the value or any part of it is read. What a transport
+/// receives lasts only until the next message, so that whatever outlives that needs a copy, of
+/// `bytes` before or of the part after. Any other `T` has copies of all in `arena`.
 pub fn parse(comptime T: type, arena: Allocator, bytes: []const u8) error{ OutOfMemory, UnexpectedReply }!T {
-    const value = std.json.parseFromSliceLeaky(T, arena, bytes, .{ .parse_numbers = false, .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const value = (if (T == Value) parseValue(arena, bytes) else std.json.parseFromSliceLeaky(T, arena, bytes, .{ .parse_numbers = false, .allocate = .alloc_always, .ignore_unknown_fields = true })) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return error.UnexpectedReply,
     };
     if (T == Value and value != .object) return error.UnexpectedReply;
     return value;
+}
+
+/// A message that is read for longer than the transport keeps its bytes, which is until the
+/// next one is received. A listener may do that, and then go on with what it was given.
+fn parseCopy(arena: Allocator, bytes: []const u8) error{ OutOfMemory, UnexpectedReply }!Value {
+    return parse(Value, arena, try arena.dupe(u8, bytes));
+}
+
+/// What `std.json` makes of it as well, but in a fraction of the time, because each text and
+/// each number is not copied, and each list is made only when its length is known. Replies
+/// can have a hundred thousand numbers.
+fn parseValue(arena: Allocator, bytes: []const u8) !Value {
+    var scanner: std.json.Scanner = .initCompleteInput(arena, bytes);
+    defer scanner.deinit();
+    // The values of all lists and objects that are open. In objects each comes after its name.
+    var values: std.ArrayList(Value) = .empty;
+    // Where in `values` each of these begins.
+    var starts: std.ArrayList(usize) = .empty;
+    // The parts of a text with escapes.
+    var text: std.ArrayList(u8) = .empty;
+    while (true) {
+        const value: Value = switch (try scanner.next()) {
+            .array_begin, .object_begin => {
+                try starts.append(arena, values.items.len);
+                continue;
+            },
+            .array_end => value: {
+                const own = values.items[starts.pop().?..];
+                values.items.len -= own.len;
+                break :value .{ .array = .fromOwnedSlice(arena, try arena.dupe(Value, own)) };
+            },
+            .object_end => value: {
+                const own = values.items[starts.pop().?..];
+                values.items.len -= own.len;
+                var object: std.json.ObjectMap = .empty;
+                try object.ensureTotalCapacity(arena, own.len / 2);
+                var index: usize = 0;
+                while (index < own.len) : (index += 2) {
+                    const place = object.getOrPutAssumeCapacity(own[index].string);
+                    if (place.found_existing) return error.DuplicateField;
+                    place.value_ptr.* = own[index + 1];
+                }
+                break :value .{ .object = object };
+            },
+            .true => .{ .bool = true },
+            .false => .{ .bool = false },
+            .null => .null,
+            .number => |own| .{ .number_string = own },
+            .string => |own| value: {
+                if (text.items.len == 0) break :value .{ .string = own };
+                try text.appendSlice(arena, own);
+                break :value .{ .string = try text.toOwnedSlice(arena) };
+            },
+            .partial_string => |own| {
+                try text.appendSlice(arena, own);
+                continue;
+            },
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |own| {
+                try text.appendSlice(arena, &own);
+                continue;
+            },
+            // The whole message is here.
+            .partial_number, .allocated_number, .allocated_string => unreachable,
+            .end_of_document => return if (values.items.len == 1) values.items[0] else error.UnexpectedEndOfInput,
+        };
+        try values.append(arena, value);
+    }
 }
 
 /// `value.name`, when `value` is an object that has it.
@@ -792,6 +864,24 @@ test "members are read from whatever the browser sends" {
     try testing.expectEqual(null, integer(member(parsed.value, "f")));
     try testing.expectEqual(null, string(member(parsed.value, "n")));
     try testing.expectEqual(null, member(member(parsed.value, "n"), "b"));
+}
+
+test "a value is what `std.json` makes of it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{}",                                                                                     "{\"a\":[]}",
+        "{\"a\":[1,-2.50,3e9,true,false,null,\"\"],\"b\":{\"c\":[[],[{}],[1,[2]]]},\"d\":\"x\"}", "{\"\\n\\u00e9\\ud83d\\ude00 \u{e9}\":\"\\\"a\\\\\\/b\\u0000\",\"\":\"plain\"}",
+        " { \"a\" : [ 1 , 2 ] , \"b\" : \"\\t\" } ",
+    }) |message| {
+        const expected = try std.json.parseFromSliceLeaky(Value, arena, message, .{ .parse_numbers = false });
+        try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(arena, expected, .{}), try std.json.Stringify.valueAlloc(arena, try parse(Value, arena, message), .{}));
+    }
+    for ([_][]const u8{ "", "{", "{}{}", "{\"a\":}", "{\"a\":1,}", "{\"a\":1,\"a\":2}", "{a:1}", "[1", "{\"a\":[1,]}", "{\"a\":[1}", "{\"a\":01}", "{\"a\":\"\\x\"}", "{\"a\":\"\n\"}", "{\"a\":\"\xff\"}", "[]", "1" }) |message| {
+        errdefer std.debug.print("{s}\n", .{message});
+        try testing.expectError(error.UnexpectedReply, parse(Value, arena, message));
+    }
 }
 
 test "a value that is too deep is an error" {
@@ -912,6 +1002,39 @@ test "sessions share a connection and nothing else" {
     try testing.expectEqual(null, two.problem_code);
     try testing.expectEqualStrings("", one.problem);
     try testing.expectEqual(0, one.events_dropped + two.events_dropped);
+}
+
+test "a listener can call the browser, and still read its event" {
+    var rig: Rig = try .init();
+    defer rig.deinit();
+    const session = try rig.connection.addSession("S", "T");
+    const Caller = struct {
+        rig: *Rig,
+        seen: usize = 0,
+
+        pub fn onEvent(self: *@This(), _: []const u8, params: ?Value) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            // Only now, so that it is received into the place of the event.
+            var buffer: [256]u8 = undefined;
+            try self.rig.loop.write(try std.mem.print(&buffer, "{{\"id\":{d},\"result\":{{\"v\":\"{s}\"}}}}\x00", .{ self.rig.connection.last_id + 1, &@as([128]u8, @splat('x')) }));
+            _ = try self.rig.connection.call(arena_state.allocator(), "A.a", struct {}{}, soon(), {});
+            try testing.expectEqualStrings("an event", string(member(params, "n")).?);
+            try testing.expectEqual(17, integer(member(params, "count")).?);
+            self.seen += 1;
+        }
+    };
+    var caller: Caller = .{ .rig = &rig };
+    const event = "{\"method\":\"E.e\",\"params\":{\"n\":\"an event\",\"count\":17},\"sessionId\":\"S\"}\x00";
+    try rig.loop.write(event);
+    try session.step(soon(), &caller);
+    // One that was kept while another session was served.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try rig.loop.write(event ++ "{\"id\":2,\"result\":{}}\x00");
+    _ = try rig.connection.call(arena_state.allocator(), "B.b", struct {}{}, soon(), {});
+    try session.step(soon(), &caller);
+    try testing.expectEqual(2, caller.seen);
 }
 
 /// Writes messages for session `S`, and then a reply.

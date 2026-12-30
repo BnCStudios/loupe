@@ -131,6 +131,8 @@ stops nothing.
 - A snapshot has at most 2000 nodes and 256 KiB of text. `cut` says how many nodes at the end are missing. A text is cut
   after 300 bytes, but compared as a whole. A page of more than 30000 elements is `PageTooLarge`; those
   in shadow roots are not counted.
+- A page of plain HTML is read several times faster than one with anything special in it, such as frames, shadow roots, SVG,
+  most ARIA attributes or text that styles add. What a snapshot says is the same either way.
 - What is in frames is not listed, only the frame itself. New windows are not seen.
 - Values of password fields are left out. That is by `type` or `autocomplete`; a page that turns such a field into a plain
   one, without saying so, shows it.
