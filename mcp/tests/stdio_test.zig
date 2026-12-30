@@ -100,11 +100,11 @@ const Client = struct {
     }
 
     /// The processes that were started instead of Chromium so far.
-    fn starts(self: *Client) ![]const std.posix.pid_t {
+    fn starts(self: *Client) ![]const i32 {
         const text = self.tools.dir.readFileAlloc(io, "starts", self.arena(), .limited(4096)) catch |err| return if (err == error.FileNotFound) &.{} else err;
-        var ids: std.ArrayList(std.posix.pid_t) = .empty;
+        var ids: std.ArrayList(i32) = .empty;
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
-        while (lines.next()) |line| try ids.append(self.arena(), try std.fmt.parseInt(std.posix.pid_t, line, 10));
+        while (lines.next()) |line| try ids.append(self.arena(), try std.fmt.parseInt(i32, line, 10));
         return ids.items;
     }
 
