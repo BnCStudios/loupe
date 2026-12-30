@@ -42,6 +42,11 @@ const board_page =
     \\</script>
 ;
 
+/// For the end of a run after it was told to stop. The browsers are killed at once, so what
+/// is left is to notice it (50 ms), to wait for their helpers (5 s) and to remove the
+/// profile, which some systems let happen only after a while (2 s). Twice that, rounded up.
+const STOP_LIMIT_MS = 15_000;
+
 const Stand = struct {
     server: *loupe.Server,
     environ: std.process.Environ.Map,
@@ -62,7 +67,7 @@ const Stand = struct {
             .environ = try testing.environ.createMap(testing.allocator),
             .url = try server.url(testing.allocator, path),
             .tmp = tmp,
-            .profiles = try tmp.dir.openDir(testing.io, "profiles", .{ .iterate = true }),
+            .profiles = try tmp.dir.openDir(testing.io, "profiles", .{}),
             .profile_parent = try testing.allocator.dupe(u8, root),
         };
     }
@@ -90,8 +95,11 @@ const Stand = struct {
 
     /// One for each browser that runs.
     fn countProfiles(self: *const Stand) !usize {
+        // Tests count at the same time, and a handle has only one position in the directory.
+        var dir = try self.profiles.openDir(testing.io, ".", .{ .iterate = true });
+        defer dir.close(testing.io);
         var count: usize = 0;
-        var entries = self.profiles.iterate();
+        var entries = dir.iterate();
         while (try entries.next(testing.io)) |_| count += 1;
         return count;
     }
@@ -153,6 +161,11 @@ const Neighbor = struct {
 /// How many processes this one has started that go on, each with a tree of its own. 0 where
 /// nobody can be asked.
 fn countChildren() !usize {
+    return eachChild(null);
+}
+
+/// Sends a signal to them as well.
+fn eachChild(signal: ?std.posix.SIG) !usize {
     if (builtin.os.tag != .linux) return 0;
     var dir = try Io.Dir.cwd().openDir(testing.io, "/proc", .{ .iterate = true });
     defer dir.close(testing.io);
@@ -166,7 +179,10 @@ fn countChildren() !usize {
         const end = std.mem.findScalarLast(u8, text, ')') orelse continue;
         var fields = std.mem.tokenizeScalar(u8, text[end + 1 ..], ' ');
         if (std.mem.eql(u8, fields.next().?, "Z")) continue;
-        if (try std.fmt.parseInt(i32, fields.next().?, 10) == std.os.linux.getpid()) count += 1;
+        if (try std.fmt.parseInt(i32, fields.next().?, 10) == std.os.linux.getpid()) {
+            count += 1;
+            if (signal) |own| try testing.expectEqual(0, std.posix.system.kill(try std.fmt.parseInt(i32, entry.name, 10), own));
+        }
     }
     return count;
 }
@@ -355,6 +371,48 @@ test "a run that is stopped ends at once" {
     }
 }
 
+const Freezer = struct {
+    meeting: *Meeting,
+    is_frozen: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    /// Hangs the browsers once all tests have a page, and only then stops the run.
+    fn call(context: ?*anyopaque, page: *loupe.Page) anyerror!void {
+        const self: *Freezer = @ptrCast(@alignCast(context.?));
+        try visit(page);
+        try self.meeting.wait();
+        if (!self.is_frozen.swap(true, .acq_rel)) {
+            try testing.expect(try eachChild(.STOP) > 0);
+            self.stop.store(true, .release);
+        }
+        try hang(page);
+    }
+};
+
+test "a run that is stopped does not wait for a browser that hangs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |is_shared| {
+        errdefer std.debug.print("shared: {}\n", .{is_shared});
+        var stand: Stand = try .init("/");
+        defer stand.deinit();
+        home = stand.url;
+        var meeting: Meeting = .{ .count = 2 };
+        var freezer: Freezer = .{ .meeting = &meeting };
+        const tests: [3]loupe.runner.Test = @splat(.{ .name = "freezer", .context = &freezer, .call = Freezer.call });
+        var options = stand.options(2, is_shared);
+        options.stop = &freezer.stop;
+        var report = try stand.run(&tests, options);
+        defer report.deinit();
+        try testing.expect(report.is_stopped);
+        for (report.results) |result| try testing.expectEqual(error.Canceled, result.err.?);
+        const ms = report.duration_ns / std.time.ns_per_ms;
+        errdefer std.debug.print("{d} ms\n", .{ms});
+        // One wait for an answer alone would take that long.
+        try testing.expect(ms < 5_000);
+        try testing.expectEqual(0, try countChildren());
+    }
+}
+
 // The program.
 
 fn boardSpec(arena: Allocator, url: []const u8, count: usize, expected: []const u8) ![]const u8 {
@@ -485,7 +543,9 @@ test "a signal in the middle leaves no process and no profile" {
         var reader = child.stdout.?.readerStreaming(testing.io, &buffer);
         const out = try reader.interface.allocRemaining(arena, .limited(64 * 1024));
         try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try child.wait(testing.io));
-        try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 15_000);
+        const ms = start.untilNow(testing.io).raw.toMilliseconds();
+        errdefer std.debug.print("{d} ms\n", .{ms});
+        try testing.expect(ms < STOP_LIMIT_MS);
         try testing.expect(std.mem.startsWith(u8, out, "stopped by a signal: 0 passed, 3 failed or not run (2 workers, "));
         try testing.expectEqual(0, try stand.countProfiles());
         try testing.expectEqual(0, try countUsers(stand.profile_parent));
