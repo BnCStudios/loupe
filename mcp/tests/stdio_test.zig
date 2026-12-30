@@ -29,6 +29,13 @@ const login_page =
     \\</script>
 ;
 
+const Options = struct {
+    args: []const []const u8 = &.{},
+    /// Lines for the shell instead of Chromium. `CHROME` in them is the real one, and
+    /// `exec` keeps the process that is counted in `starts`.
+    chromium: ?[]const u8 = null,
+};
+
 const Client = struct {
     arena_state: std.heap.ArenaAllocator,
     environ: std.process.Environ.Map,
@@ -36,11 +43,13 @@ const Client = struct {
     site: []const u8,
     /// The profile of the browser is made in here, and should be gone in the end.
     profiles: testing.TmpDir,
+    /// Has the program that is started instead of Chromium, and the list of its processes.
+    tools: testing.TmpDir,
     child: std.process.Child,
     reader: Io.File.Reader,
     last_id: i64 = 0,
 
-    fn init(self: *Client) !void {
+    fn init(self: *Client, options: Options) !void {
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
         self.environ = try testing.environ.createMap(testing.allocator);
@@ -51,9 +60,15 @@ const Client = struct {
         self.profiles = testing.tmpDir(.{ .iterate = true });
         errdefer self.profiles.cleanup();
         const parent = try self.profiles.dir.realPathFileAlloc(io, ".", self.arena());
+        self.tools = testing.tmpDir(.{});
+        errdefer self.tools.cleanup();
+        var argv: std.ArrayList([]const u8) = .empty;
+        // The only pages are the ones above.
+        try argv.appendSlice(self.arena(), &.{ @import("options").exe, "--no-sandbox", "--profile-dir", parent });
+        if (options.chromium) |lines| try argv.appendSlice(self.arena(), &.{ "--chrome", try self.makeChromium(lines) });
+        try argv.appendSlice(self.arena(), options.args);
         self.child = try std.process.spawn(io, .{
-            // The only pages are the ones above.
-            .argv = &.{ @import("options").exe, "--no-sandbox", "--profile-dir", parent },
+            .argv = argv.items,
             .environ_map = &self.environ,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -65,6 +80,7 @@ const Client = struct {
     /// Whether the browser has gone with the program is seen from its profile.
     fn deinit(self: *Client) void {
         self.child.kill(io);
+        self.tools.cleanup();
         self.profiles.cleanup();
         self.server.deinit();
         self.environ.deinit();
@@ -73,6 +89,31 @@ const Client = struct {
 
     fn arena(self: *Client) Allocator {
         return self.arena_state.allocator();
+    }
+
+    fn makeChromium(self: *Client, lines: []const u8) ![]const u8 {
+        const real = try loupe.findExecutable(self.arena(), io, &self.environ);
+        const dir = try self.tools.dir.realPathFileAlloc(io, ".", self.arena());
+        const script = try std.fmt.allocPrint(self.arena(), "#!/bin/sh\nCHROME='{s}'\necho $$ >> '{s}/starts'\n{s}\n", .{ real, dir, lines });
+        try self.tools.dir.writeFile(io, .{ .sub_path = "chromium", .data = script, .flags = .{ .permissions = .executable_file } });
+        return std.fs.path.join(self.arena(), &.{ dir, "chromium" });
+    }
+
+    /// The processes that were started instead of Chromium so far.
+    fn starts(self: *Client) ![]const i32 {
+        const text = self.tools.dir.readFileAlloc(io, "starts", self.arena(), .limited(4096)) catch |err| return if (err == error.FileNotFound) &.{} else err;
+        var ids: std.ArrayList(i32) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| try ids.append(self.arena(), try std.fmt.parseInt(i32, line, 10));
+        return ids.items;
+    }
+
+    fn waitForStart(self: *Client) !void {
+        var tries: usize = 0;
+        while ((try self.starts()).len == 0) : (tries += 1) {
+            try testing.expect(tries < 1000);
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
     }
 
     fn endInput(self: *Client) void {
@@ -89,6 +130,11 @@ const Client = struct {
             std.debug.print("a browser is left behind, with the profile {s}\n", .{entry.name});
             return error.SomethingStaysBehind;
         }
+        if (builtin.os.tag == .windows) return;
+        for (try self.starts()) |id| if (std.posix.errno(std.posix.system.kill(id, @fromBackingInt(@intCast(0)))) != .SRCH) {
+            std.debug.print("process {d} is left behind\n", .{id});
+            return error.SomethingStaysBehind;
+        };
     }
 
     fn send(self: *Client, line: []const u8) !void {
@@ -142,7 +188,7 @@ fn firstText(result: Data) []const u8 {
 
 test "a session over stdio, from the first look to the end of the input" {
     var client: Client = undefined;
-    try client.init();
+    try client.init(.{});
     defer client.deinit();
     const arena = client.arena();
 
@@ -226,7 +272,7 @@ test "a session over stdio, from the first look to the end of the input" {
 
 test "a script waits across calls, and pages are looked after in between" {
     var client: Client = undefined;
-    try client.init();
+    try client.init(.{});
     defer client.deinit();
     for ([_][2][]const u8{
         .{ "page.goto({ page: session.open().page, url: site + \"/slow.html\" }).url == site + \"/slow.html\"", "true" },
@@ -257,7 +303,7 @@ test "the end of the input and a signal end a script that goes on for long" {
     for ([_]bool{ false, true }) |is_signal| {
         if (is_signal and builtin.os.tag == .windows) continue;
         var client: Client = undefined;
-        try client.init();
+        try client.init(.{});
         defer client.deinit();
         _ = try client.exec("session.open()");
         try client.request("tools/call", .{ .name = "exec", .arguments = .{ .script =
@@ -275,7 +321,7 @@ test "the end of the input and a signal end a script that goes on for long" {
 
 test "the example that models see does what it says" {
     var client: Client = undefined;
-    try client.init();
+    try client.init(.{});
     defer client.deinit();
     const page = "data:text/html,<label>Email <input id=email></label><button onclick=\\\"document.body.innerHTML='<h1>Welcome</h1>'\\\">Sign in</button>";
     const script = try std.mem.replaceOwned(u8, client.arena(), loupe_mcp.example, "https://example.com/login", page);
@@ -285,4 +331,105 @@ test "the example that models see does what it says" {
     try testing.expectEqualStrings("Welcome", got.get("new").?.list[0].get("name").?.string);
     client.endInput();
     try client.expectEnd();
+}
+
+const with_transports = [_][]const []const u8{ &.{"--warm"}, &.{ "--warm", "--pipe" } };
+
+test "a warm server answers while its browser starts, and the first session waits for that start" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for (with_transports) |args| {
+        var client: Client = undefined;
+        try client.init(.{ .args = args, .chromium = "sleep 3\nexec \"$CHROME\" \"$@\"" });
+        defer client.deinit();
+        try client.waitForStart();
+        const start: Io.Clock.Timestamp = .now(io, .awake);
+        try client.request("initialize", .{ .protocolVersion = "2025-06-18", .capabilities = struct {}{}, .clientInfo = .{ .name = "test", .version = "1" } });
+        _ = try client.receive();
+        try client.request("tools/list", struct {}{});
+        _ = try client.receive();
+        _ = try client.call("discover", .{ .query = "" });
+        // One that is not open yet is not in the list.
+        try client.expect("session.list()", "[]");
+        try testing.expect(start.untilNow(io).raw.toMilliseconds() < 2_000);
+        try client.expect(
+            \\let one = session.open()
+            \\let two = session.open()
+            \\page.goto({ page: one.page, url: site + "/login.html" })
+            \\page.goto({ page: two.page, url: site + "/login.html" })
+            \\return [page.eval({ page: one.page, expression: "document.title" }), one.session != two.session, len(session.list())]
+        , "[\"login\",true,2]");
+        try testing.expect(start.untilNow(io).raw.toMilliseconds() > 2_500);
+        try testing.expectEqual(1, (try client.starts()).len);
+        client.endInput();
+        try client.expectEnd();
+    }
+}
+
+test "a warm server whose browser does not start goes on, and says why" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const none: Options = .{ .args = &.{ "--warm", "--chrome", "/no/such/browser" } };
+    const broken: Options = .{ .args = &.{"--warm"}, .chromium = "exit 1" };
+    // The second start is the one that the script asks for.
+    for ([_]Options{ none, broken }, [_][]const u8{ "BrowserNotFound", "BrowserExited" }, [_]usize{ 0, 3 }) |options, code, starts| {
+        var client: Client = undefined;
+        try client.init(options);
+        defer client.deinit();
+        for (0..2) |_| try client.expect("try { session.open(); return \"ok\" } catch e { return e.code }", try std.fmt.allocPrint(client.arena(), "\"{s}\"", .{code}));
+        try testing.expectEqual(starts, (try client.starts()).len);
+        client.endInput();
+        try client.expectEnd();
+    }
+}
+
+test "a warm server whose browser was killed starts another one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var client: Client = undefined;
+    try client.init(.{ .args = &.{"--warm"}, .chromium = "exec \"$CHROME\" \"$@\"" });
+    defer client.deinit();
+    try client.waitForStart();
+    try io.sleep(.fromMilliseconds(2000), .awake);
+    try testing.expectEqual(0, std.posix.system.kill((try client.starts())[0], .KILL));
+    try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2");
+    try testing.expectEqual(2, (try client.starts()).len);
+    client.endInput();
+    try client.expectEnd();
+}
+
+test "a warm server that ends leaves nothing behind" {
+    const Moment = enum { hung, asked, starting, unused, used };
+    const Reason = enum { input, TERM, INT, HUP };
+    for (with_transports) |args| for (std.enums.values(Moment)) |moment| for (std.enums.values(Reason)) |reason| {
+        errdefer std.debug.print("{t} by {t}, with {s}\n", .{ moment, reason, args[args.len - 1] });
+        if (builtin.os.tag == .windows and (reason != .input or moment == .hung or moment == .asked)) continue;
+        // The end of the input gives a script ten seconds.
+        if (moment == .asked and reason == .input) continue;
+        var client: Client = undefined;
+        const is_hung = moment == .hung or moment == .asked;
+        try client.init(.{ .args = args, .chromium = if (builtin.os.tag == .windows) null else if (is_hung) "exec sleep 60" else "exec \"$CHROME\" \"$@\"" });
+        defer client.deinit();
+        switch (moment) {
+            .hung => try client.waitForStart(),
+            .asked => {
+                try client.waitForStart();
+                try client.request("tools/call", .{ .name = "exec", .arguments = .{ .script = "session.open()" } });
+                try io.sleep(.fromMilliseconds(300), .awake);
+            },
+            // Another moment of the start for each reason.
+            .starting => if (builtin.os.tag != .windows) {
+                try client.waitForStart();
+                try io.sleep(.fromMilliseconds(@as(i64, @backingInt(reason)) * 70), .awake);
+            },
+            .unused => try io.sleep(.fromMilliseconds(1500), .awake),
+            .used => try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2"),
+        }
+        const start: Io.Clock.Timestamp = .now(io, .awake);
+        if (builtin.os.tag == .windows or reason == .input) client.endInput() else {
+            const signal = std.meta.stringToEnum(std.posix.SIG, @tagName(reason)).?;
+            try testing.expectEqual(0, std.posix.system.kill(client.child.id.?, signal));
+        }
+        try client.expectEnd();
+        // A start that is not given up goes on for thirty seconds. The processes of a browser
+        // that is killed can take five to leave on a busy machine.
+        try testing.expect(start.untilNow(io).raw.toMilliseconds() < 12_000);
+    };
 }

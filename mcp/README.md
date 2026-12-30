@@ -37,9 +37,15 @@ How the browser is started is for the command line, and not for scripts:
 | `--no-sandbox` | as root and in containers, and only for pages that you trust |
 | `--profile-dir DIR` | where profiles are made and removed again; else the temporary directory |
 | `--pipe` | talk to Chromium over pipes, so that no port is open |
+| `--warm` | start Chromium at once, so that the first `session.open` is fast |
 
 Chromium starts with the first session. It is gone, with its profile, when stdin ends or on `SIGTERM`, `SIGINT` and
 `SIGHUP`. A script that runs when stdin ends has ten more seconds.
+
+With `--warm` Chromium starts with the server, in the background, together with one empty session that the first
+`session.open` gets. The server answers meanwhile, and a `session.open` that comes too early waits for that same start. Only
+the first session is made ahead, later ones when they are asked for. It takes the memory of a browser also when no script
+ever opens a session. If the start fails, `session.open` tries again and says why.
 
 ## Capabilities
 
