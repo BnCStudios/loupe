@@ -665,9 +665,10 @@ test "a tab or a browser that was made ahead and died is replaced" {
         const control = stand.host.browser.?.control;
         const is_browser = std.mem.startsWith(u8, method, "Browser.");
         try (if (is_browser) &control.root else page.session).post(method, struct {}{});
-        // Until it is so, and not until the host knows it.
+        // Until it is so, and not until the host knows it. A browser closes its tabs before
+        // it leaves.
         const limit = loupe.websocket.milliseconds(testing.io, 10_000).toDeadline(testing.io);
-        while (page.session.state == .open) {
+        while (is_browser or page.session.state == .open) {
             _ = control.call(stand.arena(), "Browser.getVersion", struct {}{}, limit, {}) catch |err| {
                 if (is_browser and err == error.ConnectionClosed) break;
                 return err;
