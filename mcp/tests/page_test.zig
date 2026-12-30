@@ -252,6 +252,55 @@ test "a ref is refused when its node is not what the caller saw" {
     , &.{ "StaleRef", "[]", "the page shows another document", "it is from another document than the revision", "it is from another document than the revision", "there was no revision", "there was no revision 0", "ok" });
 }
 
+test "a ref means the same whichever way the page was read" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const arena = stand.arena();
+    const names = try std.mem.concat(arena, u8, &.{
+        stand.names,
+        \\let rows = "<h1>Services</h1><p id=extra></p><table><tbody><tr><th>one</th><td><button id=a>Save</button></td></tr><tr><th>two</th><td><button id=b>Next</button></td></tr></tbody></table>"
+        \\fn button(s, name) { return s.nodes.find(n => n.role == "button" && n.name == name).ref }
+        \\fn all(s) { return s.nodes.filter(n => n.role != "group" && n.role != "paragraph").map(n => [n.ref, n.role, n.name]) }
+        \\
+    });
+    // Only the first way knows no `fieldset`.
+    const special = "extra.outerHTML = '<fieldset id=extra></fieldset>'; 0";
+    const usual = "extra.outerHTML = '<p id=extra></p>'; 0";
+    const page = &stand.host.tabs.items[0].page;
+    for ([_][]const u8{ usual, special }) |start| for ([_][]const u8{ usual, special }) |end| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ start, end });
+        stand.names = try std.fmt.allocPrint(arena, "{s}let start = \"{s}\"\nlet end = \"{s}\"\n", .{ names, start, end });
+        _ = try stand.run("show(rows)\njs(start)");
+        try testing.expectEqual(start.ptr == usual.ptr, (try loupe_mcp.observe.all(page, arena)).is_plain);
+        try stand.expectParts(
+            \\let s = page.snapshot({ page: p })
+            \\let out = []
+            \\js("log.length = 0; " + end)
+            \\let now = page.snapshot({ page: p })
+            \\push(out, to_json(all(s) == all(now)))
+            \\push(out, why(() => click(s, button(s, "Save"))) + why(() => click(now, button(s, "Save"))) + to_json(js("log")))
+            \\js("a.outerHTML = a.outerHTML; b.textContent = 'Delete'; log.length = 0; 0")
+            \\page.snapshot({ page: p })
+            \\push(out, why(() => click(s, button(s, "Save"))))
+            \\push(out, why(() => click(s, button(s, "Next"))))
+            \\let last = page.snapshot({ page: p })
+            \\js("b.closest('tr').remove(); a.disabled = true; 0")
+            \\push(out, why(() => click(last, button(last, "Delete"))))
+            \\push(out, why(() => click(last, button(last, "Save"))) + to_json(js("log")))
+            \\return out
+        , &.{
+            "true",
+            "okok[\"Save\",\"Save\"]",
+            "it is not on the page any more, or hidden",
+            "its name was \"Next\" and is \"Delete\" now",
+            "it is not on the page any more, or hidden",
+            "its state disabled was absent and is disabled now. Nothing was done to it. Call page.changes or page.snapshot, and choose again[]",
+        });
+        try testing.expectEqual(end.ptr == usual.ptr, (try loupe_mcp.observe.all(page, arena)).is_plain);
+    };
+}
+
 test "a revision that is no longer kept is refused, and answered with a full view" {
     var stand: Stand = undefined;
     try stand.init();

@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const test_options = b.addOptions();
     test_options.addOptionPath("exe", exe.getEmittedBin());
     const browser_step = b.step("test-browser", "Run the tests that need a Chromium (CHROME names it)");
-    for ([_][]const u8{ "tests/page_test.zig", "tests/stdio_test.zig" }) |path| {
+    for ([_][]const u8{ "tests/page_test.zig", "tests/plain_test.zig", "tests/stdio_test.zig" }) |path| {
         const tests = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = target,

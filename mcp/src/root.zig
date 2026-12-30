@@ -5,6 +5,7 @@ pub const version = "0.1.0";
 pub const expression = @import("expression.zig");
 pub const host = @import("host.zig");
 pub const observe = @import("observe.zig");
+pub const plain = @import("plain.zig");
 pub const serve = @import("serve.zig");
 pub const snapshot = @import("snapshot.zig");
 
@@ -43,6 +44,7 @@ test {
     _ = expression;
     _ = host;
     _ = observe;
+    _ = plain;
     _ = serve;
     _ = snapshot;
 }

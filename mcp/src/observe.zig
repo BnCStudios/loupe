@@ -1,5 +1,6 @@
 //! Reads what Chromium itself says about a page: its accessibility tree, joined with the
-//! attributes of the elements by `backendNodeId`.
+//! attributes of the elements by `backendNodeId`. For a page of plain HTML the second is
+//! enough, and takes much less time, see `plain.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -9,6 +10,7 @@ const member = loupe.connection.member;
 const string = loupe.connection.string;
 const integer = loupe.connection.integer;
 const Page = loupe.Page;
+const plain_html = @import("plain.zig");
 const snapshot = @import("snapshot.zig");
 const Attribute = snapshot.Attribute;
 const Node = snapshot.Node;
@@ -42,17 +44,26 @@ pub const Seen = struct {
     title: []const u8,
     nodes: []const Node,
     cut: usize,
+    /// Whether it was read without the accessibility tree, which makes no other difference.
+    is_plain: bool,
 };
+
+/// `tree` is for tests, which compare the two ways.
+pub const Way = enum { quickest, tree };
 
 /// The nodes that the page shows now, in `arena`.
 pub fn all(page: *Page, arena: Allocator) !Seen {
+    return allBy(page, arena, .quickest);
+}
+
+pub fn allBy(page: *Page, arena: Allocator, way: Way) !Seen {
     const wait: loupe.locator.Wait = .init(page, .{});
     // Holds what the browser says, which is much more.
     var scratch: std.heap.ArenaAllocator = .init(page.gpa);
     defer scratch.deinit();
     while (true) {
         _ = scratch.reset(.free_all);
-        return allOnce(page, arena, scratch.allocator(), wait) catch |err| {
+        return allOnce(page, arena, scratch.allocator(), wait, way) catch |err| {
             // The old document may go in the middle of it.
             if (err != error.BetweenPages and err != error.BrowserRefused) return err;
             if (wait.isOver()) return if (err == error.BetweenPages) error.Timeout else err;
@@ -62,20 +73,57 @@ pub fn all(page: *Page, arena: Allocator) !Seen {
     }
 }
 
-fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait) !Seen {
+fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, way: Way) !Seen {
     const before = try frame(page, arena);
-    const count = integer(try loupe.locator.evaluate(page, scratch, wait, "document.getElementsByTagName('*').length")) orelse return error.UnexpectedReply;
+    const first = items(try loupe.locator.evaluate(page, scratch, wait, "[document.getElementsByTagName('*').length, " ++ plain_html.sniff ++ "]"));
+    if (first.len != 2 or first[1] != .bool) return error.UnexpectedReply;
+    const count = integer(first[0]) orelse return error.UnexpectedReply;
     if (count > MAX_ELEMENTS) {
         var buffer: [160]u8 = undefined;
         try page.setProblem(std.mem.print(&buffer, "the page has {d} elements, and only {d} can be listed; use locators or page.eval", .{ count, MAX_ELEMENTS }) catch unreachable);
         return error.PageTooLarge;
     }
+    var early: ?Value = null;
+    if (way == .quickest and !first[1].bool) {
+        early = try capture(page, scratch, &plain_html.styles);
+        const listed = try listPlain(page, arena, scratch, wait, early.?);
+        const after = try frame(page, arena);
+        if (!std.mem.eql(u8, before.loader, after.loader)) return error.BetweenPages;
+        if (listed) |own| return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .is_plain = true };
+    }
     const tree = try page.call(scratch, "Accessibility.getFullAXTree", struct {}{});
-    const document = try page.call(scratch, "DOMSnapshot.captureSnapshot", .{ .computedStyles = &[0][]const u8{} });
+    var listed: ?Listed = null;
+    if (early) |document| {
+        const own = try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, document));
+        // Otherwise an element came meanwhile, and nothing is known of it.
+        if (!own.has_unknown) listed = own;
+    }
+    const own = listed orelse try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, try capture(page, scratch, &.{})));
     const after = try frame(page, arena);
     if (!std.mem.eql(u8, before.loader, after.loader)) return error.BetweenPages;
-    const listed = try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, document));
-    return .{ .frame = after, .title = listed.title, .nodes = listed.nodes, .cut = listed.cut };
+    return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .is_plain = false };
+}
+
+fn capture(page: *Page, scratch: Allocator, styles: []const []const u8) !Value {
+    return page.call(scratch, "DOMSnapshot.captureSnapshot", .{ .computedStyles = styles });
+}
+
+/// Null if the page needs its tree.
+fn listPlain(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, document: Value) !?Listed {
+    var own = try plain_html.Plain.init(scratch, document) orelse return null;
+    if (!own.answer(try loupe.locator.evaluate(page, scratch, wait, try own.question()))) return null;
+    for (own.silent.items) |id| if (try hasListeners(page, scratch, id)) return null;
+    var list: List = .{ .arena = arena, .scratch = scratch };
+    if (!try own.listTo(&list)) return null;
+    return .{ .title = try snapshot.clip(arena, own.title, snapshot.MAX_TEXT_BYTES), .nodes = list.nodes.items, .cut = list.cut };
+}
+
+fn hasListeners(page: *Page, scratch: Allocator, id: i64) !bool {
+    const group = "loupe-mcp-listeners";
+    const node = try page.call(scratch, "DOM.resolveNode", .{ .backendNodeId = id, .objectGroup = group });
+    defer page.post("Runtime.releaseObjectGroup", .{ .objectGroup = group }) catch {};
+    const reply = try page.call(scratch, "DOMDebugger.getEventListeners", .{ .objectId = string(member(member(node, "object"), "objectId")) orelse return error.UnexpectedReply });
+    return items(member(reply, "listeners")).len > 0;
 }
 
 /// A node with its element, as the page has it now.
@@ -124,12 +172,12 @@ pub fn one(page: *Page, arena: Allocator, id: i64) !?Detail {
     return .{ .node = try describe(arena, node, id, element), .element = element };
 }
 
-const Element = struct {
+pub const Element = struct {
     tag: []const u8,
     /// Names and values.
     attributes: []const [2][]const u8,
 
-    fn attribute(self: Element, name: []const u8) ?[]const u8 {
+    pub fn attribute(self: Element, name: []const u8) ?[]const u8 {
         for (self.attributes) |own| if (std.mem.eql(u8, own[0], name)) return own[1];
         return null;
     }
@@ -191,7 +239,47 @@ const Elements = struct {
     }
 };
 
-const Listed = struct { title: []const u8, nodes: []const Node, cut: usize };
+const Listed = struct {
+    title: []const u8,
+    nodes: []const Node,
+    cut: usize,
+    /// Whether one is listed without its element.
+    has_unknown: bool = false,
+};
+
+/// Collects nodes in document order, as many as there may be.
+pub const List = struct {
+    /// Holds the nodes.
+    arena: Allocator,
+    scratch: Allocator,
+    nodes: std.ArrayList(Node) = .empty,
+    /// The last child so far of each node.
+    last: std.ArrayList(?i64) = .empty,
+    last_top: ?i64 = null,
+    bytes: usize = 0,
+    cut: usize = 0,
+    is_full: bool = false,
+
+    /// `parent` is an index into `nodes`. Returns that of the node, or `parent` if there
+    /// is no room for it.
+    pub fn add(self: *List, given: Node, parent: ?usize) Allocator.Error!?usize {
+        var node = given;
+        node.parent = if (parent) |at| self.nodes.items[at].id else null;
+        const before: *?i64 = if (parent) |at| &self.last.items[at] else &self.last_top;
+        node.after = before.*;
+        self.is_full = self.is_full or self.nodes.items.len == snapshot.MAX_NODES or self.bytes + node.size() > snapshot.MAX_VIEW_BYTES;
+        if (self.is_full) {
+            // The rest is only counted, so that nothing is missing in between.
+            self.cut += 1;
+            return parent;
+        }
+        self.bytes += node.size();
+        before.* = node.id;
+        try self.nodes.append(self.arena, node);
+        try self.last.append(self.scratch, null);
+        return self.nodes.items.len - 1;
+    }
+};
 
 /// Walks the tree in document order. What a node that is left out holds belongs to the
 /// node above it.
@@ -201,7 +289,7 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
 
     const Step = struct {
         index: usize,
-        /// The listed node above it, as an index into `nodes`.
+        /// The listed node above it, as an index into the list.
         parent: ?usize,
         /// What the name above it says already, also if that node is cut.
         covered: []const u8,
@@ -211,13 +299,8 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
     const is_visited = try scratch.alloc(bool, tree.len);
     @memset(is_visited, false);
     var is_listed: std.array_hash_map.Auto(i64, void) = .empty;
-    var nodes: std.ArrayList(Node) = .empty;
-    // The last child so far of each listed node.
-    var last: std.ArrayList(?i64) = .empty;
-    var last_top: ?i64 = null;
-    var bytes: usize = 0;
-    var cut: usize = 0;
-    var is_full = false;
+    var list: List = .{ .arena = arena, .scratch = scratch };
+    var has_unknown = false;
 
     while (steps.pop()) |step| {
         if (is_visited[step.index]) continue;
@@ -230,22 +313,9 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
             const element = try elements.get(id);
             // Its text is its value, and for a password it shows how long that is.
             has_children = if (element) |known| !known.is("input") and !known.is("textarea") else true;
-            var node = try describe(arena, own, id, element);
-            node.parent = if (parent) |at| nodes.items[at].id else null;
-            const before: *?i64 = if (parent) |at| &last.items[at] else &last_top;
-            node.after = before.*;
-            is_full = is_full or nodes.items.len == snapshot.MAX_NODES or bytes + node.size() > snapshot.MAX_VIEW_BYTES;
-            if (is_full) {
-                // The rest is only counted, so that nothing is missing in between.
-                cut += 1;
-            } else {
-                bytes += node.size();
-                before.* = id;
-                parent = nodes.items.len;
-                try nodes.append(arena, node);
-                try last.append(scratch, null);
-            }
-            covered = if (hasNameFromContent(node.role)) try plain(scratch, member(own, "name")) else "";
+            has_unknown = has_unknown or element == null;
+            parent = try list.add(try describe(arena, own, id, element), parent);
+            covered = if (hasNameFromContent(string(member(member(own, "role"), "value")).?)) try plain(scratch, member(own, "name")) else "";
         };
         if (!has_children) continue;
         const children = items(member(own, "childIds"));
@@ -257,7 +327,7 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
         }
     }
     const title = if (tree.len > 0) try snapshot.clip(arena, try plain(scratch, member(tree[0], "name")), snapshot.MAX_TEXT_BYTES) else "";
-    return .{ .title = title, .nodes = nodes.items, .cut = cut };
+    return .{ .title = title, .nodes = list.nodes.items, .cut = list.cut, .has_unknown = has_unknown };
 }
 
 fn isIgnored(node: Value) bool {
@@ -291,31 +361,34 @@ fn hasNameFromContent(role: []const u8) bool {
 const shown_attributes = [_][]const u8{ "href", "type", "placeholder", "id", "data-testid" };
 
 /// Copies all it keeps, because the replies are gone long before the node.
-/// `element` is null for one that came after the elements were read. Then it is not known
-/// whether it is a password, so that its value is left out.
 fn describe(arena: Allocator, node: Value, id: i64, element: ?Element) Allocator.Error!Node {
     const role = try plain(arena, member(node, "role"));
+    return nodeOf(arena, id, role, try plain(arena, member(node, "name")), try plain(arena, member(node, "value")), try states(arena, node), element);
+}
+
+/// Copies the texts, but not `shown_states`. `role` and `name` are as Chromium has them.
+/// `element` is null for one that came after the elements were read. Then it is not known
+/// whether it is a password, so that its value is left out.
+pub fn nodeOf(arena: Allocator, id: i64, role: []const u8, name: []const u8, value: []const u8, shown_states: []const []const u8, element: ?Element) Allocator.Error!Node {
     var attributes: std.ArrayList(Attribute) = .empty;
-    if (element) |own| for (shown_attributes) |name| {
-        if (own.attribute(name)) |value| if (value.len > 0) try attributes.append(arena, .{ .name = name, .value = try .of(arena, value) });
+    if (element) |own| for (shown_attributes) |shown| {
+        if (own.attribute(shown)) |text| if (text.len > 0) try attributes.append(arena, .{ .name = shown, .value = try .of(arena, text) });
     };
     const is_open = if (element) |own| !own.isPassword() else false;
-    const value = if (is_open) try plain(arena, member(node, "value")) else "";
     const is_text = std.mem.eql(u8, role, "StaticText");
-    const name = try plain(arena, member(node, "name"));
     return .{
         .id = id,
         .role = if (is_text) "text" else if (std.mem.eql(u8, role, "RootWebArea")) "document" else try arena.dupe(u8, role),
         .name = try .of(arena, if (is_text) name else try onOneLine(arena, name)),
-        .value = if (value.len > 0) try .of(arena, value) else null,
-        .states = try states(arena, node),
+        .value = if (is_open and value.len > 0) try .of(arena, value) else null,
+        .states = shown_states,
         .attributes = attributes.items,
     };
 }
 
 /// Some versions of Chromium leave the space around the text of a label in the name, and
 /// others do not.
-fn onOneLine(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+pub fn onOneLine(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var words = std.mem.tokenizeAny(u8, name, " \t\r\n");
     while (words.next()) |word| {
@@ -358,7 +431,7 @@ fn plain(arena: Allocator, value: ?Value) Allocator.Error![]const u8 {
     };
 }
 
-fn items(value: ?Value) []const Value {
+pub fn items(value: ?Value) []const Value {
     const own = value orelse return &.{};
     return if (own == .array) own.array.items else &.{};
 }
