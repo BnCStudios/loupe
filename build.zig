@@ -54,8 +54,8 @@ pub fn build(b: *std.Build) void {
     // Not all of `mcp`, which can have the packages in it that it fetched.
     const fmt = b.addFmt(.{
         .paths = b.pathList(&.{
-            "build.zig",     "build.zig.zon",     "src",     "tools",     "examples", "examples/consumer_smoke",
-            "mcp/build.zig", "mcp/build.zig.zon", "mcp/src", "mcp/tests",
+            "build.zig",     "build.zig.zon",     "src",     "tools",     "examples",  "examples/consumer_smoke",
+            "mcp/build.zig", "mcp/build.zig.zon", "mcp/src", "mcp/tests", "mcp/bench",
         }),
         .check = true,
     });

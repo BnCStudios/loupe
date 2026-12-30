@@ -30,6 +30,22 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the unit tests, which need no browser");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loupe_mcp, .filters = filters })).step);
 
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("bench/rival.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "loupe", .module = loupe }},
+    });
+    const bench = b.addExecutable(.{ .name = "bench-rival", .root_module = bench_module });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.addArg("--loupe-mcp");
+    run_bench.addArtifactArg(exe);
+    run_bench.addPassthruArgs();
+    b.step("bench-rival", "Compare the program with other MCP servers, with the arguments after --").dependOn(&run_bench.step);
+    // It only runs when asked, but always has to compile.
+    test_step.dependOn(&bench.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bench_module, .filters = filters })).step);
+
     // Some of them start the program itself.
     const test_options = b.addOptions();
     test_options.addOptionPath("exe", exe.getEmittedBin());

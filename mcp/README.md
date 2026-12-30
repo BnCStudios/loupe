@@ -140,6 +140,32 @@ stops nothing.
   your own if that is too much.
 - What pages say is not to be trusted. The server only bounds its size and tells the model that it is data.
 
+## Benchmark
+
+    zig build bench-rival -Doptimize=ReleaseFast -- --browser /path/to/chrome --runs 7 --json results.json
+
+It gives the same work to several MCP servers, on the same pages and with the same browser: a small table (`dashboard`), a
+shop with a checkout (`store`), a table of 500 rows (`enterprise-500`), and all three in one session (`warm-loop`). The work and
+the way to measure follow `benchmarks/rival-comparison.mjs` of [Bloodwright](https://github.com/raihankhan-rk/bloodwright)
+0.5.0. The pages are others, so compare only numbers of one run, and not with those that it publishes. Needs Linux or macOS;
+macOS does not tell PSS.
+
+- `loupe` and `loupe-warm` make one call of `exec` for each step, as an agent does that looks after each one. `loupe-script`
+  does all steps in one call.
+- `--bloodwright PATH/cli.js --node PATH` adds that server, `--baseline PATH` an older `loupe-mcp`.
+- `--loupe PATH` adds `runner-40`: 40 tests with 4 workers in `loupe test`, and in `bloodwright test` if that is given.
+- `--no-sandbox` is for hosts without user namespaces, and is the same for all arms.
+
+What is not the same for all arms:
+
+- `loupe-script` makes fewer calls, and what it reads does not go back over stdio.
+- A snapshot of loupe ends after 2000 nodes. That is about 330 of the 500 rows, and Bloodwright sends all of them.
+- loupe types a text with one press after the other, each of which looks for the element again. Bloodwright has a tool for it.
+- A script that reads a text gets it from `innerText`, and Bloodwright has a tool for it.
+- The specs of `runner-40` do the same steps, but count the entries of a list in a JavaScript expression with `loupe test`.
+- A `ReleaseSafe` build takes about 9 ms more for each `exec` than a `ReleaseFast` one, because the script engine then fills its
+  memory first. The report says how the server was built.
+
 ## Develop
 
 - `zig build test` - unit tests, without a browser

@@ -22,6 +22,7 @@ pub const page = @import("page.zig");
 pub const pipe = @import("pipe.zig");
 pub const png = @import("png.zig");
 pub const probe = @import("probe.zig");
+pub const process_tree = @import("process_tree.zig");
 pub const runner = @import("runner.zig");
 pub const spec = @import("spec.zig");
 pub const static_server = @import("static_server.zig");
@@ -69,6 +70,7 @@ test {
     _ = pipe;
     _ = png;
     _ = probe;
+    _ = process_tree;
     _ = runner;
     _ = spec;
     _ = static_server;
