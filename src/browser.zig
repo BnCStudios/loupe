@@ -7,6 +7,7 @@ const Environ = std.process.Environ;
 const Io = std.Io;
 const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
+const hubs = @import("hub.zig");
 const pipe = @import("pipe.zig");
 const websocket = @import("websocket.zig");
 const Page = @import("page.zig").Page;
@@ -217,14 +218,19 @@ pub const Browser = struct {
         defer if (found) |path| gpa.free(path);
         var transport: connection.Transport = .{ .websocket = try .connectTo(gpa, io, parts.host, parts.port, parts.path orelse found.?, timeout) };
         errdefer transport.deinit();
+        return .ofOthers(try .create(gpa, io, transport), options.timeout_ms);
+    }
+
+    /// One that this did not start.
+    fn ofOthers(control: *connection.Connection, timeout_ms: u32) Browser {
         return .{
-            .gpa = gpa,
-            .io = io,
+            .gpa = control.gpa,
+            .io = control.io,
             .process = .{ .id = null, .thread_handle = undefined, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false },
             .profile = &.{},
             .stderr = null,
-            .control = try .create(gpa, io, transport),
-            .timeout_ms = options.timeout_ms,
+            .control = control,
+            .timeout_ms = timeout_ms,
         };
     }
 
@@ -291,6 +297,47 @@ pub const Browser = struct {
         if (context_id.len == 0) return;
         // It has gone already if the connection has.
         self.control.remove(.context, context_id, milliseconds(self.io, DISPOSE_MS)) catch {};
+    }
+};
+
+/// One Chromium for several tasks, over one pair of pipes. Each task has a `Browser` of its
+/// own from `open`, with contexts, pages and all else as if nobody else used it, and only
+/// the allocator has to be one for several threads.
+pub const SharedBrowser = struct {
+    /// The one that ends Chromium. For whoever has this `SharedBrowser`.
+    browser: Browser,
+    hub: *hubs.Hub,
+
+    /// As `Browser.launch`, always with pipes.
+    pub fn launch(gpa: Allocator, io: Io, environ_map: *const Environ.Map, options: Options) !SharedBrowser {
+        var own = options;
+        own.transport = .pipe;
+        var browser: Browser = try .launch(gpa, io, environ_map, own);
+        errdefer browser.deinit();
+        const transport = &browser.control.transport;
+        const port = try hubs.Hub.create(gpa, io, transport.pipe);
+        transport.* = .{ .hub = port };
+        return .{ .browser = browser, .hub = port.hub };
+    }
+
+    /// For one task, which may be another one than the caller. Its `deinit` leaves Chromium
+    /// running, and removes the contexts that are left of it.
+    pub fn open(self: *const SharedBrowser) !Browser {
+        const port = try self.hub.connect();
+        errdefer port.deinit();
+        return .ofOthers(try .create(self.hub.gpa, self.hub.io, .{ .hub = port }), self.browser.timeout_ms);
+    }
+
+    /// Whether Chromium has gone, or does not take commands any more.
+    pub fn isClosed(self: *const SharedBrowser) bool {
+        return self.hub.isClosed();
+    }
+
+    /// As `Browser.deinit`. All that `open` gave must be over.
+    pub fn deinit(self: *SharedBrowser) void {
+        self.browser.deinit();
+        self.hub.destroy();
+        self.* = undefined;
     }
 };
 

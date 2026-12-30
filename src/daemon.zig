@@ -515,12 +515,7 @@ const Daemon = struct {
         const request = try self.parse(arena, item) orelse return;
         self.detail = "";
         self.browser = null;
-        defer if (self.page) |entry| {
-            entry.page.timeout_ms = self.page_timeout_ms;
-            entry.page.session.deadline = .none;
-            entry.page.cutoff = .none;
-            self.page = null;
-        };
+        defer self.giveBack();
         if (!self.is_initialized and !std.mem.eql(u8, request.method, "initialize")) {
             return self.sendError(arena, request.id, APPLICATION_ERROR, "NotInitialized", "send initialize first");
         }
@@ -545,6 +540,15 @@ const Daemon = struct {
             return;
         };
         try self.sendError(arena, request.id, -32601, "MethodNotFound", request.method[0..@min(request.method.len, 100)]);
+    }
+
+    /// Ends what `use` began.
+    fn giveBack(self: *Daemon) void {
+        const entry = self.page orelse return;
+        entry.page.timeout_ms = self.page_timeout_ms;
+        entry.page.session.deadline = .none;
+        entry.page.cutoff = .none;
+        self.page = null;
     }
 
     fn sendFailure(self: *Daemon, arena: Allocator, id: Value, err: anyerror) !void {
@@ -1258,6 +1262,158 @@ const methods = struct {
     }
 };
 
+/// The methods that do something with one page, for whoever has the page and no client.
+///
+/// Those that only answer something are not among them. Nobody would look at the answer,
+/// and what was meant to be a check would hold whatever it is.
+pub const Steps = struct {
+    daemon: Daemon,
+    entry: PageEntry,
+    page: *Page,
+    cutoff: Io.Timeout,
+
+    const handle = "p1";
+
+    pub const Problem = error{InvalidStep} || Allocator.Error;
+
+    fn ParamsOf(comptime name: []const u8) type {
+        return @typeInfo(@TypeOf(@field(methods, name))).@"fn".param_types[2].?;
+    }
+
+    const names = names: {
+        @setEvalBranchQuota(10_000);
+        var list: []const [:0]const u8 = &.{};
+        for (methodNames()) |name| {
+            if (!@hasField(ParamsOf(name), "page") or std.mem.eql(u8, name, "page.close")) continue;
+            const Answer = @typeInfo(@typeInfo(@TypeOf(@field(methods, name))).@"fn".return_type.?).error_union.payload;
+            const has_effect = for ([_][]const u8{ "page.evaluate", "page.unroute", "cdp.send" }) |own| {
+                if (std.mem.eql(u8, own, name)) break true;
+            } else Answer == void;
+            if (has_effect) list = list ++ .{name};
+        }
+        break :names list;
+    };
+
+    /// Takes the page over until `deinit`. The steps have until its `cutoff`.
+    pub fn init(self: *Steps, page: *Page) Allocator.Error!void {
+        self.* = .{
+            // It has no client, so nothing reads the lines of one or answers it.
+            .daemon = .{ .gpa = page.gpa, .io = page.io, .environ_map = undefined, .inbox = undefined, .out = undefined, .options = .{}, .is_stopping = undefined },
+            .entry = .{ .page = page.*, .owner = undefined },
+            .page = page,
+            .cutoff = page.cutoff,
+        };
+        self.daemon.pages.reserve(page.gpa) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyHandles => unreachable,
+        };
+        self.daemon.pages.add(&self.entry);
+    }
+
+    /// Without the routes that the steps made.
+    pub fn deinit(self: *Steps) void {
+        const gpa = self.daemon.gpa;
+        if (self.entry.router) |router| {
+            // What it asks of the page has no more time than the steps, and does not hide why
+            // the last one failed.
+            self.entry.page.cutoff = self.cutoff;
+            const problem = gpa.dupe(u8, self.entry.page.problem()) catch null;
+            defer if (problem) |text| gpa.free(text);
+            router.deinit();
+            if (problem) |text| self.entry.page.setProblem(text) catch {};
+        }
+        self.entry.forgetUnheard();
+        self.daemon.pages.list.deinit(gpa);
+        self.page.* = self.entry.page;
+        self.page.cutoff = self.cutoff;
+        self.* = undefined;
+    }
+
+    /// Says in `problem` what is wrong with a step, as far as that is known without a page.
+    pub fn check(arena: Allocator, method: []const u8, params: Value, problem: *[]const u8) Problem!void {
+        @setEvalBranchQuota(10_000);
+        inline for (names) |name| if (std.mem.eql(u8, name, method)) {
+            const given = try complete(arena, name, params, null) orelse {
+                problem.* = if (params == .object) "params.page: is not given, because each test has a page of its own" else "params: expected an object";
+                return error.InvalidStep;
+            };
+            var decoder: Decoder = .{ .arena = arena };
+            try decoder.path.appendSlice(arena, "params");
+            const decoded = decoder.decode(ParamsOf(name), given) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.InvalidParams => {
+                    problem.* = decoder.problem;
+                    return error.InvalidStep;
+                },
+            };
+            var daemon: Daemon = .{ .gpa = arena, .io = undefined, .environ_map = undefined, .inbox = undefined, .out = undefined, .options = .{}, .is_stopping = undefined };
+            return checkValues(&daemon, arena, decoded) catch |err| switch (err) {
+                error.OutOfMemory => |e| e,
+                error.InvalidParams => {
+                    problem.* = daemon.detail;
+                    return error.InvalidStep;
+                },
+            };
+        };
+        for (methodNames()) |name| if (std.mem.eql(u8, name, method)) {
+            problem.* = "is not for a test, which has one page and does not look at answers: use one that acts, waits or expects";
+            return error.InvalidStep;
+        };
+        problem.* = "there is no such method";
+        return error.InvalidStep;
+    }
+
+    /// What the methods themselves would find wrong before they use the page.
+    fn checkValues(daemon: *Daemon, arena: Allocator, params: anytype) error{ InvalidParams, OutOfMemory }!void {
+        const Params = @TypeOf(params);
+        if (@hasField(Params, "timeoutMs") and params.timeoutMs == 0) return daemon.invalid("params.timeoutMs: has to be more than 0");
+        if (@hasField(Params, "locator")) _ = try daemon.toLocator(undefined, params.locator);
+        if (@hasField(Params, "expression")) _ = try daemon.toScript(arena, params.expression, params.function, params.arg);
+        if (@hasField(Params, "decision")) {
+            if (params.callback) return daemon.invalid("params.callback: there is no client to ask");
+            _ = try daemon.toDecision(arena, params.decision orelse return daemon.invalid("params.decision: missing"));
+        }
+        if (@hasField(Params, "browser")) {
+            if (params.browser != null) return daemon.invalid("params.browser: is not for a test, which has only a page");
+            if (params.params != .object) return daemon.invalid("params.params: expected an object");
+        }
+    }
+
+    /// The params with the page, and with no more time than there is. Null when they cannot be.
+    fn complete(arena: Allocator, comptime name: []const u8, params: Value, left_ms: ?u32) Allocator.Error!?Value {
+        if (params != .object or params.object.contains("page")) return null;
+        var own = try params.object.clone(arena);
+        try own.put(arena, "page", .{ .string = handle });
+        // That of a route is not about the step.
+        if (@hasField(ParamsOf(name), "timeoutMs") and @FieldType(ParamsOf(name), "timeoutMs") == ?u32) if (left_ms) |left| {
+            const given = connection.integer(own.get("timeoutMs"));
+            if (given == null or given.? > left) try own.put(arena, "timeoutMs", .{ .integer = left });
+        };
+        return .{ .object = own };
+    }
+
+    /// Does one step that `check` found right. After an error `Page.problem` has the reason.
+    pub fn perform(self: *Steps, arena: Allocator, method: []const u8, params: Value) anyerror!void {
+        const daemon = &self.daemon;
+        const left = self.cutoff.toDurationFromNow(daemon.io);
+        const left_ms: ?u32 = if (left) |own| std.math.lossyCast(u32, own.raw.toMilliseconds()) else null;
+        if (left_ms == 0) return error.Timeout;
+        daemon.detail = "";
+        defer daemon.giveBack();
+        @setEvalBranchQuota(10_000);
+        inline for (names) |name| if (std.mem.eql(u8, name, method)) {
+            var decoder: Decoder = .{ .arena = arena };
+            const decoded = try decoder.decode(ParamsOf(name), try complete(arena, name, params, left_ms) orelse return error.InvalidStep);
+            _ = @field(methods, name)(daemon, arena, decoded) catch |err| {
+                if (daemon.detail.len > 0) try self.entry.page.setProblem(daemon.detail);
+                return err;
+            };
+            return;
+        };
+        return error.InvalidStep;
+    }
+};
+
 const RequestEntry = struct { url: []const u8, method: []const u8, resourceType: []const u8, outcome: network.Outcome };
 
 fn encodeBase64(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
@@ -1276,7 +1432,7 @@ fn validText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 }
 
 /// Where profiles go, because the client did not ask for files in its directory.
-fn temporaryDir(environ_map: *const Environ.Map) []const u8 {
+pub fn temporaryDir(environ_map: *const Environ.Map) []const u8 {
     for ([_][]const u8{ "TMPDIR", "TEMP", "TMP" }) |name| if (environ_map.get(name)) |path| if (path.len > 0) return path;
     return "/tmp";
 }

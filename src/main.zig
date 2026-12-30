@@ -7,6 +7,7 @@ const Io = std.Io;
 
 const usage =
     \\loupe --pipe      serve JSON-RPC on stdin and stdout, one message on each line
+    \\loupe test ...    run tests that are written as JSON, several at once
     \\loupe probe ...   find out which parts of the protocol a browser has
     \\loupe bench ...   compare browsers on the same pages
     \\loupe --version
@@ -31,12 +32,16 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (args.len == 3 and std.mem.eql(u8, args[2], "--help")) {
-        const text: ?[]const u8 = if (std.mem.eql(u8, command, "probe")) loupe.probe.usage else if (std.mem.eql(u8, command, "bench")) loupe.bench.usage else null;
+        const text: ?[]const u8 = if (std.mem.eql(u8, command, "probe")) loupe.probe.usage else if (std.mem.eql(u8, command, "bench")) loupe.bench.usage else if (std.mem.eql(u8, command, "test")) loupe.spec.usage else null;
         if (text) |t| {
             try out.writeAll(t);
             try out.flush();
             return 0;
         }
+    }
+    if (std.mem.eql(u8, command, "test")) {
+        catchSignals();
+        return loupe.spec.main(init.gpa, io, init.environ_map, args[2..], out, &stderr.interface, &is_told_to_stop);
     }
     if (std.mem.eql(u8, command, "probe")) return loupe.probe.main(init.gpa, io, init.environ_map, args[2..], out, &stderr.interface);
     if (std.mem.eql(u8, command, "bench")) return loupe.bench.main(init.gpa, io, init.environ_map, args[2..], out, &stderr.interface);
@@ -52,7 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
     return if (is_help) 0 else 2;
 }
 
-/// A client that kills the daemon should not leave a browser behind.
+/// Whoever kills the program should not leave a browser behind.
 fn catchSignals() void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
     const posix = std.posix;
