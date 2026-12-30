@@ -55,6 +55,15 @@ const Stand = struct {
 
     /// In place, because the host must not move.
     fn init(self: *Stand) !void {
+        try self.initHost();
+        errdefer self.deinit();
+        const site = try self.server.url(self.arena(), "");
+        const page = try self.run("session.open().page");
+        self.names = try std.fmt.allocPrint(self.arena(), "let p = \"{s}\"\nlet site = \"{s}\"\n{s}", .{ page.string, site, prelude });
+    }
+
+    /// Without a browser yet.
+    fn initHost(self: *Stand) !void {
         self.names = "";
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
@@ -69,12 +78,20 @@ const Stand = struct {
                 .profile_parent = ".zig-cache/loupe-mcp-page",
             },
         });
-        errdefer self.host.deinit();
         self.blobs = .{ .gpa = testing.allocator };
         self.engine = .{ .gpa = testing.allocator, .registry = loupe_mcp.registry, .context = self.host.context(), .blobs = &self.blobs };
-        const site = try self.server.url(self.arena(), "");
-        const page = try self.run("session.open().page");
-        self.names = try std.fmt.allocPrint(self.arena(), "let p = \"{s}\"\nlet site = \"{s}\"\n{s}", .{ page.string, site, prelude });
+    }
+
+    /// As the server does while there is nothing else to do.
+    fn warm(self: *Stand) !void {
+        self.host.warm();
+        var tries: usize = 0;
+        while (self.host.start != null) : (tries += 1) {
+            try testing.expect(tries < 3000);
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+            self.host.pump();
+        }
+        try testing.expect(self.host.standby != null);
     }
 
     fn deinit(self: *Stand) void {
@@ -611,6 +628,53 @@ test "a browser that has gone leaves no sessions behind" {
         const control = stand.host.browser.?.control;
         while (!control.is_closed) _ = control.call(stand.arena(), "Browser.close", struct {}{}, loupe.websocket.milliseconds(testing.io, 10_000), {}) catch {};
         try stand.expect(script, json);
+    }
+}
+
+test "the session that was made ahead is as any other, and is given once" {
+    var stand: Stand = undefined;
+    try stand.initHost();
+    defer stand.deinit();
+    try stand.warm();
+    stand.names = try std.fmt.allocPrint(stand.arena(), "let p = \"\"\nlet site = \"{s}\"\n{s}", .{ try stand.server.url(stand.arena(), ""), prelude });
+    // It does not count before that.
+    try stand.expect(
+        \\let none = session.list()
+        \\let all = [session.open(), session.open()]
+        \\let seen = all.map(s => page.snapshot({ page: s.page }).nodes.map(n => n.role))
+        \\let looks = all.map(s => {
+        \\  page.goto({ page: s.page, url: site + "/" })
+        \\  let own = page.eval({ page: s.page, expression: "[innerWidth, innerHeight, devicePixelRatio, document.cookie, localStorage.length, history.length]" })
+        \\  page.eval({ page: s.page, expression: "document.cookie = 'who=me'; localStorage.who = 'me'; 0" })
+        \\  return own
+        \\})
+        \\for i in 2..8 { session.open() }
+        \\return [none, seen[0] == seen[1], looks, all[0].page != all[1].page, len(session.list()), why(() => session.open()).contains("TooManySessions")]
+    , "[[],true,[[1280,720,1,\"\",0,2],[1280,720,1,\"\",0,2]],true,8,true]");
+    try testing.expectEqual(null, stand.host.standby);
+}
+
+test "a tab or a browser that was made ahead and died is replaced" {
+    for ([_][]const u8{ "Page.crash", "Page.close", "Browser.close" }) |method| {
+        errdefer std.debug.print("after {s}\n", .{method});
+        var stand: Stand = undefined;
+        try stand.initHost();
+        defer stand.deinit();
+        try stand.warm();
+        const page = &stand.host.standby.?.page;
+        const control = stand.host.browser.?.control;
+        const is_browser = std.mem.startsWith(u8, method, "Browser.");
+        try (if (is_browser) &control.root else page.session).post(method, struct {}{});
+        // Until it is so, and not until the host knows it.
+        const limit = loupe.websocket.milliseconds(testing.io, 10_000).toDeadline(testing.io);
+        while (page.session.state == .open) {
+            _ = control.call(stand.arena(), "Browser.getVersion", struct {}{}, limit, {}) catch |err| {
+                if (is_browser and err == error.ConnectionClosed) break;
+                return err;
+            };
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+        try stand.expect("let p = session.open().page\nreturn [page.eval({ page: p, expression: \"1 + 1\" }), len(session.list())]", "[2,1]");
     }
 }
 

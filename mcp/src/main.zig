@@ -14,6 +14,7 @@ const usage =
     \\  --no-sandbox        needed as root and in containers; only for pages that you trust
     \\  --profile-dir DIR   where profiles are made, and removed again; else the temporary directory
     \\  --pipe              talk to Chromium over pipes, so that no port is open
+    \\  --warm              start Chromium at once, so that the first session.open is fast
     \\  --version           print the version
     \\
 ;
@@ -33,10 +34,11 @@ pub fn main(init: std.process.Init) !u8 {
         .profile_parent = try std.fs.path.join(arena, &.{ temporary(init.environ_map), "loupe-mcp" }),
         .log = errors,
     };
+    var is_warm = false;
     const args = try init.minimal.args.toSlice(arena);
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
-        const Flag = enum { @"--chrome", @"--no-sandbox", @"--profile-dir", @"--pipe", @"--version", @"--help" };
+        const Flag = enum { @"--chrome", @"--no-sandbox", @"--profile-dir", @"--pipe", @"--warm", @"--version", @"--help" };
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try errors.print("unknown option `{s}`\n\n{s}", .{ args[index], usage });
             return 2;
@@ -52,6 +54,7 @@ pub fn main(init: std.process.Init) !u8 {
             },
             .@"--no-sandbox" => launch.has_no_sandbox = true,
             .@"--pipe" => launch.transport = .pipe,
+            .@"--warm" => is_warm = true,
             .@"--version", .@"--help" => {
                 if (flag == .@"--help") try out.writeAll(usage) else try out.print("loupe-mcp {s}\n", .{loupe_mcp.version});
                 try out.flush();
@@ -63,6 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
     catchSignals();
     var host: loupe_mcp.Host = .init(init.gpa, io, init.environ_map, .{ .launch = launch, .stop = &is_told_to_stop });
     defer host.deinit();
+    if (is_warm) host.warm();
     var blobs: turret.blobs.Blobs = .{ .gpa = init.gpa };
     defer blobs.deinit();
     var server: turret.mcp.Server = .{

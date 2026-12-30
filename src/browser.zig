@@ -94,7 +94,12 @@ pub const Browser = struct {
     timeout_ms: u32,
 
     /// Starts Chromium, which gets the environment `environ_map` as well.
+    /// When that is canceled, nothing stays behind.
     pub fn launch(gpa: Allocator, io: Io, environ_map: *const Environ.Map, options: Options) !Browser {
+        // Only the wait for Chromium may take long. The rest is short, and cleaning up would
+        // stop halfway.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         const executable = if (options.executable) |named| try findNamed(gpa, io, environ_map, named) else try findExecutable(gpa, io, environ_map);
         defer gpa.free(executable);
         const profile = try makeProfile(gpa, io, options.profile_parent);
@@ -153,8 +158,11 @@ pub const Browser = struct {
             process.stdin = null;
             process.stdout = null;
         }
-        const control = reach(gpa, io, ours, stderr, timeout) catch |err| {
-            if (options.log) |log| try log.print("chromium: {t}: {s}\n{s}\n", .{ err, executable, stderr.text() });
+        _ = io.swapCancelProtection(protection);
+        const reached = reach(gpa, io, ours, stderr, timeout);
+        _ = io.swapCancelProtection(.blocked);
+        const control = reached catch |err| {
+            if (err != error.Canceled) if (options.log) |log| try log.print("chromium: {t}: {s}\n{s}\n", .{ err, executable, stderr.text() });
             return err;
         };
         return .{
@@ -617,6 +625,39 @@ test "a browser that does not start says why and leaves nothing behind" {
         const result = Browser.launch(testing.allocator, testing.io, &fixture.environ, .{ .executable = path, .transport = transport, .timeout_ms = case[1], .profile_parent = parent, .log = &log.writer });
         try testing.expectError(case[2], result);
         try testing.expect(std.mem.find(u8, log.written(), case[3]) != null);
+        var profiles = try Io.Dir.cwd().openDir(testing.io, parent, .{ .iterate = true });
+        defer profiles.close(testing.io);
+        var entries = profiles.iterate();
+        try testing.expectEqual(null, try entries.next(testing.io));
+    };
+}
+
+/// Starts a browser that is canceled before it begins, or while it waits.
+fn launchLate(environ_map: *const Environ.Map, options: Options, is_early: bool) anyerror!void {
+    const io = testing.io;
+    if (is_early) {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try io.sleep(.fromMilliseconds(300), .awake);
+    }
+    var browser: Browser = try .launch(testing.allocator, io, environ_map, options);
+    browser.deinit();
+}
+
+test "a start that is canceled ends soon and leaves nothing behind" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const parent = try std.fs.path.join(testing.allocator, &.{ fixture.root, "profiles" });
+    defer testing.allocator.free(parent);
+    const path = try fixture.program("hung", "#!/bin/sh\nexec sleep 60\n");
+    defer testing.allocator.free(path);
+    for ([_]@FieldType(Options, "transport"){ .websocket, .pipe }) |transport| for ([_]bool{ true, false }) |is_early| {
+        const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+        var task = try testing.io.concurrent(launchLate, .{ &fixture.environ, Options{ .executable = path, .transport = transport, .profile_parent = parent }, is_early });
+        if (!is_early) testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+        try testing.expectError(error.Canceled, task.cancel(testing.io));
+        try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 5_000);
         var profiles = try Io.Dir.cwd().openDir(testing.io, parent, .{ .iterate = true });
         defer profiles.close(testing.io);
         var entries = profiles.iterate();

@@ -40,18 +40,45 @@ const SCRATCH_BYTES: usize = 1 << 20;
 const VIEWPORT = .{ 1280, 720 };
 
 const Session = struct {
-    name: []u8,
+    /// Empty until a script has it.
+    name: []u8 = &.{},
     context: loupe.Context,
+
+    /// Not to be moved, because its tabs point to it.
+    fn create(gpa: Allocator, browser: *loupe.Browser) !*Session {
+        const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
+        self.* = .{ .context = try browser.newContext() };
+        return self;
+    }
+
+    /// All its tabs must be gone.
+    fn destroy(self: *Session, gpa: Allocator) void {
+        self.context.deinit();
+        gpa.free(self.name);
+        gpa.destroy(self);
+    }
 };
 
 const Tab = struct {
-    name: []u8,
+    /// Empty until a script has it.
+    name: []u8 = &.{},
     session: *Session,
     page: Page,
     /// The loaders of the documents that were looked at. A ref has the place in this list,
     /// counted from 1. None is forgotten, because then its place would mean another one.
     documents: std.ArrayList([]u8) = .empty,
     history: views.History,
+
+    fn create(gpa: Allocator, session: *Session) !*Tab {
+        const self = try gpa.create(Tab);
+        errdefer gpa.destroy(self);
+        self.* = .{ .session = session, .page = try session.context.newPage(), .history = .{ .gpa = gpa } };
+        errdefer self.page.deinit();
+        self.page.timeout_ms = COMMAND_MS;
+        try self.page.setViewport(VIEWPORT[0], VIEWPORT[1], 1);
+        return self;
+    }
 
     fn destroy(self: *Tab, gpa: Allocator) void {
         self.page.deinit();
@@ -201,14 +228,51 @@ pub const Options = struct {
     resume_ms: u32 = 20_000,
 };
 
-/// Must not move once a session is open.
+/// Starts Chromium and makes one session with a tab, in a task of its own. It has nothing
+/// of the host, and lives on the heap because the host may still move. What it made belongs
+/// to the task until that is over, and to who ended it from then on.
+const Start = struct {
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const Environ.Map,
+    launch: loupe.LaunchOptions,
+    task: Io.Future(void) = undefined,
+    is_done: Io.Event = .unset,
+    browser: ?*loupe.Browser = null,
+    /// With the session of its own.
+    tab: ?*Tab = null,
+
+    fn run(self: *Start) void {
+        defer self.is_done.set(self.io);
+        // Who asks for a session tries again, and gets the error.
+        self.browser = launchBrowser(self.gpa, self.io, self.environ_map, self.launch) catch return;
+        // Without a tab there is still a browser.
+        const session = Session.create(self.gpa, self.browser.?) catch return;
+        self.tab = Tab.create(self.gpa, session) catch return session.destroy(self.gpa);
+    }
+};
+
+/// On the heap, because contexts point to it.
+fn launchBrowser(gpa: Allocator, io: Io, environ_map: *const Environ.Map, options: loupe.LaunchOptions) !*loupe.Browser {
+    const browser = try gpa.create(loupe.Browser);
+    errdefer gpa.destroy(browser);
+    browser.* = try .launch(gpa, io, environ_map, options);
+    return browser;
+}
+
+/// Must not move once `context` or `waiter` was called.
 pub const Host = struct {
     gpa: Allocator,
     io: Io,
     environ_map: *const Environ.Map,
     options: Options,
-    /// Started for the first session.
-    browser: ?loupe.Browser = null,
+    /// Started for the first session, or by `warm`.
+    browser: ?*loupe.Browser = null,
+    /// Goes on in the background after `warm`.
+    start: ?*Start = null,
+    /// The tab, with its session, that `warm` made for the first `session.open`. No script
+    /// knows it yet, so it is in none of the lists below and does not count.
+    standby: ?*Tab = null,
     sessions: std.ArrayList(*Session) = .empty,
     tabs: std.ArrayList(*Tab) = .empty,
     waits: std.ArrayList(Wait) = .empty,
@@ -225,6 +289,11 @@ pub const Host = struct {
 
     /// Ends Chromium, with all that is open.
     pub fn deinit(self: *Host) void {
+        if (self.start) |start| {
+            // A Chromium that does not get anywhere is not waited for.
+            start.task.cancel(self.io);
+            self.takeOver(start);
+        }
         self.closeAll();
         while (self.waits.pop()) |wait| {
             var own = wait;
@@ -236,9 +305,73 @@ pub const Host = struct {
         self.* = undefined;
     }
 
+    /// Starts Chromium in the background, with a session that is ready for the first
+    /// `session.open`. There is only this one, and no other is made after it was taken: that
+    /// would hold up whoever comes next, and take the memory of a tab for as long as the
+    /// server runs. If anything fails, sessions are opened as without this.
+    pub fn warm(self: *Host) void {
+        std.debug.assert(self.browser == null and self.start == null);
+        const start = self.gpa.create(Start) catch return;
+        start.* = .{ .gpa = self.gpa, .io = self.io, .environ_map = self.environ_map, .launch = self.options.launch };
+        start.task = self.io.concurrent(Start.run, .{start}) catch return self.gpa.destroy(start);
+        self.start = start;
+    }
+
+    /// Waits for the start in the background, if there is one.
+    fn finishStart(self: *Host) Io.Cancelable!void {
+        const start = self.start orelse return;
+        try start.is_done.wait(self.io);
+        self.takeOver(start);
+    }
+
+    /// The task must be over, or about to return.
+    fn takeOver(self: *Host, start: *Start) void {
+        start.task.await(self.io);
+        self.browser = start.browser;
+        self.standby = start.tab;
+        self.start = null;
+        self.gpa.destroy(start);
+    }
+
+    /// Gives a script the tab that was made ahead, if there is one and it still works.
+    fn takeStandby(self: *Host) Allocator.Error!?*Tab {
+        const tab = self.standby orelse return null;
+        if (!isAlive(tab)) {
+            self.dropStandby();
+            return null;
+        }
+        try self.sessions.ensureUnusedCapacity(self.gpa, 1);
+        try self.tabs.ensureUnusedCapacity(self.gpa, 1);
+        const session_name = try self.newName('s');
+        errdefer self.gpa.free(session_name);
+        tab.name = try self.newName('p');
+        tab.session.name = session_name;
+        self.sessions.appendAssumeCapacity(tab.session);
+        self.tabs.appendAssumeCapacity(tab);
+        self.standby = null;
+        return tab;
+    }
+
+    /// Reads what the tab sent so far. A tab that crashed has said so.
+    fn isAlive(tab: *Tab) bool {
+        _ = tab.page.pump(0) catch return false;
+        return true;
+    }
+
+    fn dropStandby(self: *Host) void {
+        const tab = self.standby orelse return;
+        self.standby = null;
+        const session = tab.session;
+        tab.destroy(self.gpa);
+        session.destroy(self.gpa);
+    }
+
     fn closeAll(self: *Host) void {
+        self.dropStandby();
         while (self.sessions.items.len > 0) self.closeSession(self.sessions.items[self.sessions.items.len - 1]);
-        if (self.browser) |*browser| browser.deinit();
+        const browser = self.browser orelse return;
+        browser.deinit();
+        self.gpa.destroy(browser);
         self.browser = null;
     }
 
@@ -249,9 +382,7 @@ pub const Host = struct {
             if (self.tabs.items[index].session == session) self.closeTab(self.tabs.items[index]);
         }
         _ = self.sessions.orderedRemove(std.mem.findScalar(*Session, self.sessions.items, session).?);
-        session.context.deinit();
-        self.gpa.free(session.name);
-        self.gpa.destroy(session);
+        session.destroy(self.gpa);
     }
 
     fn closeTab(self: *Host, tab: *Tab) void {
@@ -261,13 +392,16 @@ pub const Host = struct {
 
     /// Handles what the pages did while no script ran, such as opening dialogs.
     pub fn pump(self: *Host) void {
+        if (self.start) |start| if (start.is_done.isSet()) self.takeOver(start);
+        // So that nothing piles up. Whether it still works is asked when it is taken.
+        if (self.standby) |tab| _ = isAlive(tab);
         // What is wrong with a page is told to the next one who uses it.
         for (self.tabs.items) |tab| _ = tab.page.pump(0) catch false;
     }
 
     /// Forgets a browser that has gone, with all that was open in it.
     fn dropDeadBrowser(self: *Host) void {
-        const browser = if (self.browser) |*own| own else return;
+        const browser = self.browser orelse return;
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         // It is only noticed when something is asked. Any other error is for who comes next.
@@ -289,27 +423,20 @@ pub const Host = struct {
     }
 
     fn openSession(self: *Host) !*Session {
-        if (self.browser == null) self.browser = try loupe.Browser.launch(self.gpa, self.io, self.environ_map, self.options.launch);
+        if (self.browser == null) self.browser = try launchBrowser(self.gpa, self.io, self.environ_map, self.options.launch);
         try self.sessions.ensureUnusedCapacity(self.gpa, 1);
-        const session = try self.gpa.create(Session);
-        errdefer self.gpa.destroy(session);
+        const session: *Session = try .create(self.gpa, self.browser.?);
+        errdefer session.destroy(self.gpa);
         session.name = try self.newName('s');
-        errdefer self.gpa.free(session.name);
-        session.context = try self.browser.?.newContext();
         self.sessions.appendAssumeCapacity(session);
         return session;
     }
 
     fn openTab(self: *Host, session: *Session) !*Tab {
         try self.tabs.ensureUnusedCapacity(self.gpa, 1);
-        const tab = try self.gpa.create(Tab);
-        errdefer self.gpa.destroy(tab);
-        const name = try self.newName('p');
-        errdefer self.gpa.free(name);
-        tab.* = .{ .name = name, .session = session, .page = try session.context.newPage(), .history = .{ .gpa = self.gpa } };
-        errdefer tab.page.deinit();
-        tab.page.timeout_ms = COMMAND_MS;
-        try tab.page.setViewport(VIEWPORT[0], VIEWPORT[1], 1);
+        const tab: *Tab = try .create(self.gpa, session);
+        errdefer tab.destroy(self.gpa);
+        tab.name = try self.newName('p');
         self.tabs.appendAssumeCapacity(tab);
         return tab;
     }
@@ -482,8 +609,10 @@ pub const SessionTools = struct {
 
     pub fn open(call: *Call) !struct { session: []const u8, page: []const u8 } {
         const host = try hostOf(call);
+        host.finishStart() catch |err| return call.raise(err, "{s}", .{adviceOf(error.Stopping)});
         host.dropDeadBrowser();
         if (host.sessions.items.len == MAX_SESSIONS) return call.raise(error.TooManySessions, "{d} sessions are open already; close one", .{MAX_SESSIONS});
+        if (try host.takeStandby()) |tab| return .{ .session = tab.session.name, .page = tab.name };
         const session = host.openSession() catch |err| return call.raise(err, "the browser did not start: {s}", .{adviceOf(err)});
         const tab = openTab(call, session) catch |err| {
             host.closeSession(session);
@@ -501,7 +630,7 @@ pub const SessionTools = struct {
         host.dropDeadBrowser();
         const arena = call.arena;
         // The browser knows it, even of a page that does not answer.
-        const targets = if (host.browser) |*browser| (browser.control.call(arena, "Target.getTargets", struct {}{}, milliseconds(host.io, COMMAND_MS), {}) catch |err|
+        const targets = if (host.browser) |browser| (browser.control.call(arena, "Target.getTargets", struct {}{}, milliseconds(host.io, COMMAND_MS), {}) catch |err|
             return call.raise(err, "{s}", .{adviceOf(err)})) else null;
         const infos = member(targets, "targetInfos");
         const out = try arena.alloc(Row, host.sessions.items.len);
