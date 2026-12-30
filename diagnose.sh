@@ -2,10 +2,10 @@
 # Scratch, never merged.
 program() {
   zig build test-browser -j2 "-Dtest-filter=$1" --summary all > build.log 2>&1; grep "Build Summary" build.log
-  for x in $(find .zig-cache/o -name test -type f -newer mark); do strings - "$x" | grep -qF "$1" && cp "$x" "$2"; done; ls -la "$2"
+  for x in $(find .zig-cache/o -name test -type f); do strings - "$x" | grep -qF "$1" && cp "$x" "$2"; done; ls -la "$2"
 }
 git show origin/main:src/runner.zig > src/runner.zig; git show origin/main:src/browser.zig > src/browser.zig
-touch mark; program "requests are answered" ./load
+rm -rf .zig-cache; touch mark; program "requests are answered" ./load
 touch mark; program "a signal in the middle" ./before
 now() { python3 -c 'import time; print(int(time.time()*1000))'; }
 ( while :; do ./load > /dev/null 2>&1; done ) & L=$!
