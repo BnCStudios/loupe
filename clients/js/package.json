@@ -4,7 +4,7 @@
   "private": true,
   "description": "Drive Chromium through loupe, with the names and signatures of Playwright",
   "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/William-BnCRocks/loupe.git", "directory": "clients/js" },
+  "repository": { "type": "git", "url": "git+https://github.com/BnCStudios/loupe.git", "directory": "clients/js" },
   "type": "module",
   "engines": { "node": ">=20" },
   "exports": { ".": { "types": "./index.d.ts", "default": "./src/index.js" } },

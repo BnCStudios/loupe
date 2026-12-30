@@ -1,7 +1,7 @@
 # loupe-mcp
 
 A headless Chromium for agents, over the [Model Context Protocol](https://modelcontextprotocol.io) on stdin and stdout. It
-puts [loupe](../README.md) behind the script engine [turret](https://github.com/William-BnCRocks/turret), so that a client
+puts [loupe](../README.md) behind the script engine [turret](https://github.com/BnCStudios/turret), so that a client
 sees three tools only: `discover` finds capabilities, `exec` runs a script that calls them, and `resume` goes on with a
 script that had to wait.
 
