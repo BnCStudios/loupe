@@ -119,6 +119,24 @@ stopped, and that is `error.PressInterrupted`.
 After a failure, `loupe.failure.screenshot` gives a PNG with a frame around the elements that were meant and the reason as
 a label; the clients do it with `failureScreenshots: true` or `failure_screenshots=True`.
 
+## Many tests at once
+
+`loupe.runner.run` runs tests on up to 16 workers, each test with a fresh page in a context of its own, which is removed
+after the test, also when it failed or took too long.
+
+```zig
+const tests = [_]loupe.runner.Test{ .of("adds a task", addsTask), .of("filters", filters) }; // fn (page: *loupe.Page) !void
+var report = try loupe.runner.run(gpa, io, &environ, &tests, .{ .workers = 4, .share_browser = true, .timeout_ms = 10_000 });
+defer report.deinit();
+for (report.results) |result| if (result.err) |err| std.debug.print("{s}: {t}: {s}\n", .{ result.name, err, result.problem });
+```
+
+With `share_browser` all workers use one Chromium, over one pair of pipes, which takes less than half of the memory of four.
+Otherwise each worker has its own. When a browser dies, the tests that ran in it fail, and the others get a new one, up
+to three times. `gpa` has to be an allocator for several threads.
+
+`loupe.SharedBrowser` is what is below it: `open` gives each task a `Browser` of its own in the same Chromium.
+
 ## Network and storage
 
 ```zig
@@ -131,6 +149,26 @@ try router.route("**/*.png", .{ .decision = .{ .abort = .BlockedByClient } });
 A route answers a request, lets it go on with changes, or stops it, or asks a function what to do. `requests` lists all
 that there were. `loupe.storage` has `cookies`, `addCookies` and `clearCookies`, and `exportState` and `importState` carry
 cookies and `localStorage` from one context to another.
+
+## Tests without Zig
+
+`loupe test` runs tests from JSON files. A step is a method of `loupe --pipe` that acts on a page, waits or expects, with
+its params but for the page:
+
+```json
+{"tests":[{"name":"adds a task","steps":[
+  {"method":"page.goto","params":{"url":"http://127.0.0.1:8080/"}},
+  {"method":"locator.fill","params":{"locator":{"label":"New task"},"value":"Milk"}},
+  {"method":"locator.click","params":{"locator":{"role":"button","name":"Add"}}},
+  {"method":"expect.text","params":{"locator":{"testId":"summary"},"expected":{"exact":"0 of 1 done"}}}
+]}]}
+```
+
+    $ loupe test --workers 4 --share-browser board.json
+    1 passed, 0 failed (1 worker, shared browser) in 412 ms
+
+All files are checked before anything runs. The exit code is 0 only if all tests passed, 1 if not, and 2 if the arguments
+or a file are wrong. `--json FILE` writes a report. See `loupe test --help`.
 
 ## Other languages
 
@@ -189,7 +227,7 @@ defer server.deinit();
 ## Platform support
 
 All tests run on Linux, macOS and Windows, those with a real browser too. That nothing of Chromium stays behind is only
-tested on Linux.
+tested on Linux. On Windows, Ctrl+C ends `loupe` at once, and then the profiles stay behind.
 
 ## Roadmap
 

@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     const test_options = b.addOptions();
     test_options.addOptionPath("loupe_exe", exe.getEmittedBin());
     const browser_step = b.step("test-browser", "Run the tests that need a Chromium (CHROME names it)");
-    const browser_tests = [_][]const u8{ "src/smoke_test.zig", "src/lifecycle_test.zig", "src/actions_test.zig", "src/daemon_test.zig", "examples/quickstart.zig" };
+    const browser_tests = [_][]const u8{ "src/smoke_test.zig", "src/lifecycle_test.zig", "src/actions_test.zig", "src/daemon_test.zig", "src/runner_test.zig", "examples/quickstart.zig" };
     for (browser_tests) |path| {
         const tests = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
             .root_source_file = b.path(path),

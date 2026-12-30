@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
+const hub = @import("hub.zig");
 const pipe = @import("pipe.zig");
 const websocket = @import("websocket.zig");
 const milliseconds = websocket.milliseconds;
@@ -23,7 +24,7 @@ pub const POST_MS: u32 = 5_000;
 
 /// Events without which a page would wait for something that never comes, or
 /// something in the browser would wait for an answer that never comes.
-const essential = std.StaticStringMap(void).initComptime(.{
+pub const essential = std.StaticStringMap(void).initComptime(.{
     .{"Fetch.authRequired"},
     .{"Fetch.requestPaused"},
     .{"Inspector.targetCrashed"},
@@ -39,18 +40,28 @@ const essential = std.StaticStringMap(void).initComptime(.{
 pub const Transport = union(enum) {
     websocket: websocket.Client,
     pipe: pipe.Client,
+    /// One pipe that several connections share, each from a task of its own.
+    hub: *hub.Port,
 
-    fn send(self: *Transport, message: []const u8, timeout: Io.Timeout) !void {
+    fn send(self: *Transport, command: hub.Command, timeout: Io.Timeout) !void {
         switch (self.*) {
-            .websocket => |*client| try client.send(.text, message, timeout),
-            .pipe => |*client| try client.send(message, timeout),
+            .websocket => |*client| try client.send(.text, command.text, timeout),
+            .pipe => |*client| try client.send(command.text, timeout),
+            .hub => |port| try port.send(command, timeout),
         }
     }
 
     fn isClosed(self: *const Transport) bool {
         return switch (self.*) {
+            .hub => |port| port.isClosed(),
             inline else => |*client| client.is_closed,
         };
+    }
+
+    /// The id for the command after the one with `last`. All that share a pipe take theirs
+    /// from the same row.
+    fn nextId(self: *Transport, last: u32) u32 {
+        return if (self.* == .hub) self.hub.nextId() else last + 1;
     }
 
     /// Valid until the next call.
@@ -58,11 +69,13 @@ pub const Transport = union(enum) {
         return switch (self.*) {
             .websocket => |*client| (try client.receive(timeout)).bytes,
             .pipe => |*client| client.receive(timeout),
+            .hub => |port| port.receive(timeout),
         };
     }
 
     pub fn deinit(self: *Transport) void {
         switch (self.*) {
+            .hub => |port| port.deinit(),
             inline else => |*client| client.deinit(),
         }
     }
@@ -128,6 +141,11 @@ pub const Connection = struct {
         self.sessions.deinit(gpa);
         self.root.free();
         gpa.destroy(self);
+    }
+
+    /// Whether nothing can be sent any more, as far as is known.
+    pub fn isClosed(self: *const Connection) bool {
+        return self.is_closed or self.transport.isClosed();
     }
 
     /// Starts to debug a target, such as a page. End it with `detach`.
@@ -225,6 +243,7 @@ pub const Connection = struct {
     /// `listener` at once. Returns whether it was one of these.
     fn receive(self: *Connection, served: *Session, timeout: Io.Timeout, listener: anytype) !bool {
         if (self.is_closed) return error.ConnectionClosed;
+        if (self.transport == .hub) self.noteLosses(self.transport.hub);
         const bytes = self.transport.receive(timeout) catch |err| switch (err) {
             error.Timeout, error.Canceled, error.OutOfMemory => |e| return e,
             error.ConnectionResetByPeer, error.ConnectionClosed => {
@@ -268,6 +287,16 @@ pub const Connection = struct {
         return true;
     }
 
+    /// Events that found no room in the hub are lost for their sessions.
+    fn noteLosses(self: *Connection, port: *hub.Port) void {
+        if (!port.hasNewLoss()) return;
+        for (self.sessions.items) |session| {
+            const loss = port.takeLoss(session.id) orelse continue;
+            session.events_dropped += loss.count;
+            if (loss.is_essential) session.has_lost = true;
+        }
+    }
+
     /// Puts a reply, or an event of a session that is not served, where it belongs.
     fn keep(self: *Connection, arena: Allocator, session: *Session, head: Head, bytes: []const u8) !void {
         if (head.id) |id| return self.keepReply(arena, session, id, bytes);
@@ -276,13 +305,8 @@ pub const Connection = struct {
         if (session != &self.root) session.keepEvent(method, bytes);
     }
 
-    /// The session of a message that cannot be read as a whole. The browser writes it
-    /// last, and text in a message never looks like this, because its quotes are escaped.
     fn findOwner(self: *Connection, bytes: []const u8) ?*Session {
-        const key = "\"sessionId\":\"";
-        const at = std.mem.findLast(u8, bytes, key) orelse return null;
-        const rest = bytes[at + key.len ..];
-        return self.find(rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return null]);
+        return self.find(lastSessionId(bytes) orelse return null);
     }
 
     /// Without memory a message is lost, and whoever it was for would wait in vain. So
@@ -347,12 +371,6 @@ pub const Connection = struct {
         }
     }
 
-    const End = enum { @"Inspector.targetCrashed", @"Inspector.detached", @"Target.targetCrashed", @"Target.detachedFromTarget" };
-
-    fn isEnd(method: []const u8) bool {
-        return std.meta.stringToEnum(End, method) != null;
-    }
-
     /// Takes note of sessions that are over, because the browser does not answer
     /// what they were asked before.
     fn noteEnd(self: *Connection, session: *Session, method: []const u8, params: ?Value) void {
@@ -370,6 +388,22 @@ pub const Connection = struct {
         }
     }
 };
+
+const End = enum { @"Inspector.targetCrashed", @"Inspector.detached", @"Target.targetCrashed", @"Target.detachedFromTarget" };
+
+/// Whether an event may say that a session is over.
+pub fn isEnd(method: []const u8) bool {
+    return std.meta.stringToEnum(End, method) != null;
+}
+
+/// The session of a message that cannot be read as a whole. The browser writes it
+/// last, and text in a message never looks like this, because its quotes are escaped.
+pub fn lastSessionId(bytes: []const u8) ?[]const u8 {
+    const key = "\"sessionId\":\"";
+    const at = std.mem.findLast(u8, bytes, key) orelse return null;
+    const rest = bytes[at + key.len ..];
+    return rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return null];
+}
 
 /// One conversation on a connection: with a page, or with the browser itself.
 ///
@@ -483,7 +517,7 @@ pub const Session = struct {
         try self.check();
         const connection = self.connection;
         if (connection.is_closed) return error.ConnectionClosed;
-        connection.last_id += 1;
+        connection.last_id = connection.transport.nextId(connection.last_id);
         const command = try std.json.Stringify.valueAlloc(connection.gpa, .{
             .id = connection.last_id,
             .method = method,
@@ -491,7 +525,7 @@ pub const Session = struct {
             .sessionId = if (self.id.len > 0) self.id else null,
         }, .{ .emit_null_optional_fields = false });
         defer connection.gpa.free(command);
-        connection.transport.send(command, timeout) catch |err| switch (err) {
+        connection.transport.send(.{ .id = connection.last_id, .method = method, .session = self.id, .text = command }, timeout) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.Timeout => |e| {
                 connection.is_closed = connection.transport.isClosed();
@@ -500,7 +534,8 @@ pub const Session = struct {
             },
             // It may have been sent in part.
             else => |e| {
-                connection.is_closed = true;
+                // But not to a hub, where nobody is stopped in the middle of a message.
+                if (e != error.Canceled or connection.transport != .hub) connection.is_closed = true;
                 return if (e == error.Canceled) error.Canceled else error.ConnectionClosed;
             },
         };
@@ -695,7 +730,7 @@ fn unitAt(bytes: []const u8, at: usize) ?u16 {
 }
 
 /// Numbers stay text in a `Value`, so that none of them loses digits on the way.
-fn parse(comptime T: type, arena: Allocator, bytes: []const u8) error{ OutOfMemory, UnexpectedReply }!T {
+pub fn parse(comptime T: type, arena: Allocator, bytes: []const u8) error{ OutOfMemory, UnexpectedReply }!T {
     const value = std.json.parseFromSliceLeaky(T, arena, bytes, .{ .parse_numbers = false, .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return error.UnexpectedReply,
