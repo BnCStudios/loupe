@@ -54,8 +54,8 @@ const Stand = struct {
 
     /// Reads the page both ways, and returns whether the quick one was taken.
     fn compare(self: *Stand) !bool {
-        const quick = try observe.allBy(&self.page, self.arena(), .quickest);
-        const slow = try observe.allBy(&self.page, self.arena(), .tree);
+        const quick = try observe.allBy(&self.page, self.arena(), .{});
+        const slow = try observe.allBy(&self.page, self.arena(), .{ .way = .tree });
         try testing.expect(!slow.is_plain);
         errdefer std.debug.print("quick has {d} nodes, slow {d}\n", .{ quick.nodes.len, slow.nodes.len });
         for (0..@min(slow.nodes.len, quick.nodes.len)) |at| {

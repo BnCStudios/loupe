@@ -270,6 +270,22 @@ test "a session over stdio, from the first look to the end of the input" {
     try client.expectEnd();
 }
 
+test "the program limits every snapshot" {
+    var client: Client = undefined;
+    try client.init(.{ .args = &.{ "--max-snapshot-tokens", "400" } });
+    defer client.deinit();
+    const result = try client.call("exec", .{ .script = try client.source("let p = session.open().page\npage.goto({ page: p, url: site + \"/login.html\" })\npage.snapshot({ page: p, max_tokens: 5000 })") });
+    // It is what the client gets that counts.
+    const text = firstText(result);
+    errdefer std.debug.print("{s}\n", .{text});
+    try testing.expect(text.len <= 800);
+    const answer = try turret.data.parseJson(client.arena(), text);
+    try testing.expectEqual(400, answer.get("truncated").?.get("max_tokens").?.int);
+    try testing.expectEqualStrings("textbox", answer.get("nodes").?.list[0].get("role").?.string);
+    client.endInput();
+    try client.expectEnd();
+}
+
 test "a script waits across calls, and pages are looked after in between" {
     var client: Client = undefined;
     try client.init(.{});

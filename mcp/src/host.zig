@@ -13,6 +13,7 @@ const member = loupe.connection.member;
 const string = loupe.connection.string;
 const isOver = loupe.websocket.isOver;
 const milliseconds = loupe.websocket.milliseconds;
+const budget = @import("budget.zig");
 const expressions = @import("expression.zig");
 const observe = @import("observe.zig");
 const views = @import("snapshot.zig");
@@ -94,19 +95,26 @@ const Tab = struct {
         return null;
     }
 
-    /// Reads the page, and makes a revision of it if it is not as the last one.
-    fn look(self: *Tab, gpa: Allocator) !*const views.History.Revision {
+    /// Reads the page, and makes a revision of it if it is not as the last one. With
+    /// `max_bytes` it has only the nodes for which an answer has room, and those are all
+    /// that the caller has seen then.
+    fn look(self: *Tab, gpa: Allocator, max_bytes: ?usize) !*const views.History.Revision {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
-        const seen = try observe.all(&self.page, arena.allocator());
+        // Holds the nodes that are left out as well.
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const seen = try observe.allBy(&self.page, if (max_bytes == null) arena.allocator() else scratch.allocator(), .{ .is_whole = max_bytes != null });
         const document = self.documentNumber(seen.frame.loader) orelse new: {
             const own = try gpa.dupe(u8, seen.frame.loader);
             errdefer gpa.free(own);
             try self.documents.append(gpa, own);
             break :new @as(u32, @intCast(self.documents.items.len));
         };
-        const view: views.View = .{ .document = document, .url = seen.frame.url, .title = seen.title, .nodes = seen.nodes, .cut = seen.cut };
-        return self.history.add(arena, view);
+        const view: views.View = .{ .document = document, .url = seen.frame.url, .title = seen.title, .nodes = seen.nodes, .cut = seen.cut, .cut_controls = seen.cut_controls, .max_bytes = max_bytes };
+        // Before `add` gets the arena, which it copies.
+        const own = if (max_bytes == null) view else try PageTools.fit(arena.allocator(), scratch.allocator(), self, view);
+        return self.history.add(arena, own);
     }
 };
 
@@ -226,6 +234,8 @@ pub const Options = struct {
     inline_ms: u32 = 5_000,
     /// How long `resume` waits before it says that there is nothing yet.
     resume_ms: u32 = 20_000,
+    /// Most tokens of a snapshot, also if a script asks for more or does not ask.
+    max_snapshot_tokens: ?u32 = null,
 };
 
 /// Starts Chromium and makes one session with a tab, in a task of its own. It has nothing
@@ -662,8 +672,8 @@ pub const PageTools = struct {
         .open = "Open another page in a session, which shares its cookies and storage",
         .close = "Close a page",
         .goto = "Go to an address and wait until it is loaded; a slow one suspends the script",
-        .snapshot = "List what the page shows, in document order. A ref names one element for as long as it lives; use it with the revision. `cut` counts nodes that did not fit",
-        .changes = "What changed since revision `base`: put `upsert` over the nodes you have, drop `removed`. If `full`, forget the old nodes, `upsert` is all there is; `why` says the reason",
+        .snapshot = "List what the page shows, in document order. A ref names one element for as long as it lives; use it with the revision. `cut` counts nodes that did not fit. `max_tokens` (an estimate, 2 bytes of JSON each) or `max_bytes` limits the answer: controls in the window come first, and `truncated` says what was left out",
+        .changes = "What changed since revision `base`: put `upsert` over the nodes you have, drop `removed`. If `full`, forget the old nodes, `upsert` is all there is; `why` says the reason. Takes `max_tokens` and `max_bytes` too, else those of `base` hold",
         .act = "Do actions in order: click, fill, press a key, check, uncheck, select an option. Name the element by ref (with the revision you saw it in) or by role and name, text, label, test_id or css. Roles `text` and `document` are only to be read. Stops at the first that fails",
         .wait = "Wait for one of: an element to be in a state, a url such as `**/done`, or a JavaScript expression to be true. A long wait suspends the script",
         .eval = "The value of a JavaScript expression in the page, after its promise",
@@ -748,11 +758,123 @@ pub const PageTools = struct {
         } else false;
     }
 
-    const Snapshot = struct { page: []const u8, url: []const u8, title: []const u8, revision: u32, nodes: []const Shown, cut: u32 };
+    /// Says that nodes are missing, and what to do about it.
+    const Truncated = struct {
+        nodes: u32,
+        interactive: u32,
+        /// The limit of the answer, or null if there was only that of every snapshot.
+        max_tokens: ?u32,
+        max_bytes: ?u32,
+        hint: []const u8,
 
-    pub fn snapshot(call: *Call, args: struct { page: []const u8 }) !Snapshot {
+        fn of(view: views.View) ?Truncated {
+            if (view.cut == 0) return null;
+            const bytes: ?u32 = if (view.max_bytes) |max| std.math.lossyCast(u32, max) else null;
+            return .{
+                .nodes = std.math.lossyCast(u32, view.cut),
+                .interactive = std.math.lossyCast(u32, view.cut_controls),
+                .max_tokens = if (bytes) |max| @intCast(max / budget.TOKEN_BYTES) else null,
+                .max_bytes = bytes,
+                .hint = if (bytes == null) "the end is missing; with max_tokens what is in the window comes first, or use locators or page.eval" else "what matters less is missing; ask for more, scroll, or use locators or page.eval",
+            };
+        }
+    };
+
+    /// How many bytes an answer may have. What the script asks for holds up to the limit of
+    /// the program, and `usual` if it does not ask.
+    fn limitOf(call: *Call, max_tokens: ?u32, max_bytes: ?u32, usual: ?usize) ?usize {
+        const none = std.math.maxInt(usize);
+        const by_tokens: usize = if (max_tokens) |tokens| @as(usize, tokens) * budget.TOKEN_BYTES else none;
+        const by_bytes: usize = max_bytes orelse none;
+        const asked: usize = @min(by_tokens, by_bytes);
+        const own: usize = if (call.context(Host).options.max_snapshot_tokens) |tokens| @as(usize, tokens) * budget.TOKEN_BYTES else none;
+        const limit: usize = @min(if (asked == none) usual orelse none else asked, own);
+        return if (limit == none) null else limit;
+    }
+
+    /// How long the JSON of `value` is, as a client gets it.
+    fn lengthOf(scratch: Allocator, value: anytype) error{ OutOfMemory, WriteFailed }!usize {
+        var counter: Io.Writer.Discarding = .init(&.{});
+        const data = turret.registry.encode(scratch, value) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.NumberTooLarge => unreachable,
+        };
+        turret.data.writeJson(data, &counter.writer) catch |err| switch (err) {
+            error.WriteFailed => |e| return e,
+            // There are neither secrets nor many levels in an answer.
+            else => unreachable,
+        };
+        return @intCast(counter.fullCount());
+    }
+
+    const OTHER_DOCUMENT = "the page shows another document";
+    const TOO_MANY_CHANGES = "the changes would take more than the limit";
+
+    /// How long an answer with `view` is without its nodes, at most. A snapshot and the
+    /// changes since any revision both have to have room for them.
+    fn frameLength(scratch: Allocator, tab: *const Tab, view: views.View) !usize {
+        const most = std.math.maxInt(u32);
+        const missing = [_][]const u8{ OTHER_DOCUMENT, TOO_MANY_CHANGES, try views.noRevisionYet(scratch, most, most), try views.revisionTooOld(scratch, most) };
+        var why: []const u8 = "";
+        for (missing) |text| if (text.len > why.len) {
+            why = text;
+        };
+        const truncated: ?Truncated = .of(view);
+        const cut = std.math.lossyCast(u32, view.cut);
+        const whole: Snapshot = .{ .page = tab.name, .url = view.url, .title = view.title, .revision = most, .nodes = &.{}, .cut = cut, .truncated = truncated };
+        const since: Changes = .{ .page = tab.name, .url = view.url, .title = view.title, .full = true, .why = why, .base = null, .revision = most, .upsert = &.{}, .removed = &.{}, .cut = cut, .truncated = truncated };
+        return @max(try lengthOf(scratch, whole), try lengthOf(scratch, since));
+    }
+
+    /// The part of `view`, which has all nodes of the page, that its limit has room for.
+    fn fit(arena: Allocator, scratch: Allocator, tab: *Tab, view: views.View) !views.View {
+        const max = view.max_bytes.?;
+        const own = try scratch.alloc(usize, view.nodes.len);
+        var node_state: std.heap.ArenaAllocator = .init(scratch);
+        for (own, view.nodes) |*cost, node| {
+            _ = node_state.reset(.retain_capacity);
+            var alone = node;
+            alone.parent = null;
+            alone.after = null;
+            const shown = try show(node_state.allocator(), tab, view.document, &.{alone});
+            // With the comma.
+            cost.* = try lengthOf(node_state.allocator(), shown[0]) + 1;
+        }
+        const ref = try refText(scratch, tab, view.document, 1);
+        const costs: budget.Costs = .{ .own = own, .link = "\"\"".len + ref.len - "1".len - "null".len };
+
+        var part = view;
+        part.cut = 0;
+        part.cut_controls = 0;
+        const frame = try frameLength(scratch, tab, part);
+        part.nodes = if (max >= frame) try budget.choose(scratch, scratch, view.nodes, costs, max - frame) else &.{};
+        if (max < frame or part.nodes.len < view.nodes.len) {
+            part.cut = view.nodes.len;
+            part.cut_controls = view.nodes.len;
+            const least = try frameLength(scratch, tab, part);
+            if (max < least) {
+                try tab.page.setProblem(try std.fmt.allocPrint(scratch, "the limit of {d} bytes has no room for even an answer without nodes; the least here is `max_tokens` {d} or `max_bytes` {d}", .{ max, (least + budget.TOKEN_BYTES - 1) / budget.TOKEN_BYTES, least }));
+                return error.InvalidArguments;
+            }
+            part.nodes = try budget.choose(scratch, scratch, view.nodes, costs, max - least);
+            part.cut = view.nodes.len - part.nodes.len;
+            part.cut_controls = 0;
+            for (view.nodes) |node| part.cut_controls += @intFromBool(node.isControl());
+            for (part.nodes) |node| part.cut_controls -= @intFromBool(node.isControl());
+        }
+        const nodes = try arena.alloc(views.Node, part.nodes.len);
+        for (nodes, part.nodes) |*to, node| to.* = try node.dupe(arena);
+        part.nodes = nodes;
+        part.url = try arena.dupe(u8, view.url);
+        part.title = try arena.dupe(u8, view.title);
+        return part;
+    }
+
+    const Snapshot = struct { page: []const u8, url: []const u8, title: []const u8, revision: u32, nodes: []const Shown, cut: u32, truncated: ?Truncated };
+
+    pub fn snapshot(call: *Call, args: struct { page: []const u8, max_tokens: ?u32 = null, max_bytes: ?u32 = null }) !Snapshot {
         const tab = try tabOf(call, args.page);
-        const revision = tab.look(call.context(Host).gpa) catch |err| return failed(call, tab, err);
+        const revision = tab.look(call.context(Host).gpa, limitOf(call, args.max_tokens, args.max_bytes, null)) catch |err| return failed(call, tab, err);
         const view = revision.view;
         return .{
             .page = tab.name,
@@ -761,6 +883,7 @@ pub const PageTools = struct {
             .revision = revision.number,
             .nodes = try show(call.arena, tab, view.document, view.nodes),
             .cut = std.math.lossyCast(u32, view.cut),
+            .truncated = .of(view),
         };
     }
 
@@ -776,20 +899,31 @@ pub const PageTools = struct {
         upsert: []const Shown,
         removed: []const []const u8,
         cut: u32,
+        truncated: ?Truncated,
     };
 
-    pub fn changes(call: *Call, args: struct { page: []const u8, base: u32 }) !Changes {
+    pub fn changes(call: *Call, args: struct { page: []const u8, base: u32, max_tokens: ?u32 = null, max_bytes: ?u32 = null }) !Changes {
         const arena = call.arena;
         const tab = try tabOf(call, args.page);
         // Now, because the next revision may get this number.
         const early = try tab.history.find(arena, args.base);
-        const now = tab.look(call.context(Host).gpa) catch |err| return failed(call, tab, err);
+        const limit = limitOf(call, args.max_tokens, args.max_bytes, if (early == .revision) early.revision.view.max_bytes else null);
+        const now = tab.look(call.context(Host).gpa, limit) catch |err| return failed(call, tab, err);
         const found = if (early == .missing) early else try tab.history.find(arena, args.base);
         const why: ?[]const u8 = switch (found) {
             .missing => |text| text,
-            .revision => |old| if (old.view.document != now.view.document) "the page shows another document" else null,
+            .revision => |old| if (old.view.document != now.view.document) OTHER_DOCUMENT else null,
         };
-        const delta: views.Delta = if (why == null) try views.diff(arena, found.revision.view, now.view) else .{ .upsert = now.view.nodes, .removed = &.{} };
+        if (why == null) {
+            const answer = try changesOf(arena, tab, args.base, null, now, try views.diff(arena, found.revision.view, now.view));
+            // The nodes fit without the refs of those that went.
+            if (limit == null or try lengthOf(arena, answer) <= limit.?) return answer;
+        }
+        return changesOf(arena, tab, args.base, why orelse TOO_MANY_CHANGES, now, .{ .upsert = now.view.nodes, .removed = &.{} });
+    }
+
+    /// The answer is full if there is a reason for it.
+    fn changesOf(arena: Allocator, tab: *const Tab, base: u32, why: ?[]const u8, now: *const views.History.Revision, delta: views.Delta) Allocator.Error!Changes {
         const removed = try arena.alloc([]const u8, delta.removed.len);
         for (removed, delta.removed) |*out, id| out.* = try refText(arena, tab, now.view.document, id);
         return .{
@@ -798,11 +932,12 @@ pub const PageTools = struct {
             .title = now.view.title,
             .full = why != null,
             .why = why,
-            .base = if (why == null) args.base else null,
+            .base = if (why == null) base else null,
             .revision = now.number,
             .upsert = try show(arena, tab, now.view.document, delta.upsert),
             .removed = removed,
             .cut = std.math.lossyCast(u32, now.view.cut),
+            .truncated = .of(now.view),
         };
     }
 

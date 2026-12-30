@@ -579,7 +579,10 @@ pub const Plain = struct {
         const row = self.rows[at];
         const list = self.list;
         if (list.is_full) {
+            // Without its texts, which nobody sees.
+            const counted: Node = .{ .id = row.id, .role = shown.role, .name = .{ .shown = "", .digest = undefined } };
             list.cut += 1;
+            if (counted.isControl()) list.cut_controls += 1;
             return parent;
         }
         const states = try list.arena.alloc([]const u8, shown.states.len);

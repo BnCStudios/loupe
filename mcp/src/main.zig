@@ -15,6 +15,8 @@ const usage =
     \\  --profile-dir DIR   where profiles are made, and removed again; else the temporary directory
     \\  --pipe              talk to Chromium over pipes, so that no port is open
     \\  --warm              start Chromium at once, so that the first session.open is fast
+    \\  --max-snapshot-tokens N
+    \\                      most tokens of each snapshot, where 2 bytes of JSON count as one
     \\  --version           print the version
     \\
 ;
@@ -35,10 +37,11 @@ pub fn main(init: std.process.Init) !u8 {
         .log = errors,
     };
     var is_warm = false;
+    var max_snapshot_tokens: ?u32 = null;
     const args = try init.minimal.args.toSlice(arena);
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
-        const Flag = enum { @"--chrome", @"--no-sandbox", @"--profile-dir", @"--pipe", @"--warm", @"--version", @"--help" };
+        const Flag = enum { @"--chrome", @"--no-sandbox", @"--profile-dir", @"--pipe", @"--warm", @"--max-snapshot-tokens", @"--version", @"--help" };
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try errors.print("unknown option `{s}`\n\n{s}", .{ args[index], usage });
             return 2;
@@ -52,6 +55,15 @@ pub fn main(init: std.process.Init) !u8 {
                 }
                 if (flag == .@"--chrome") launch.executable = args[index] else launch.profile_parent = args[index];
             },
+            .@"--max-snapshot-tokens" => {
+                index += 1;
+                const count = if (index < args.len) std.fmt.parseInt(u32, args[index], 10) catch 0 else 0;
+                if (count == 0) {
+                    try errors.print("{t} needs a number from 1\n", .{flag});
+                    return 2;
+                }
+                max_snapshot_tokens = count;
+            },
             .@"--no-sandbox" => launch.has_no_sandbox = true,
             .@"--pipe" => launch.transport = .pipe,
             .@"--warm" => is_warm = true,
@@ -64,7 +76,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     catchSignals();
-    var host: loupe_mcp.Host = .init(init.gpa, io, init.environ_map, .{ .launch = launch, .stop = &is_told_to_stop });
+    var host: loupe_mcp.Host = .init(init.gpa, io, init.environ_map, .{ .launch = launch, .stop = &is_told_to_stop, .max_snapshot_tokens = max_snapshot_tokens });
     defer host.deinit();
     if (is_warm) host.warm();
     var blobs: turret.blobs.Blobs = .{ .gpa = init.gpa };

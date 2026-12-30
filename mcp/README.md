@@ -36,6 +36,7 @@ How the browser is started is for the command line, and not for scripts:
 | `--chrome PATH` | the Chromium to start; else `CHROME`, or the first one found |
 | `--no-sandbox` | as root and in containers, and only for pages that you trust |
 | `--profile-dir DIR` | where profiles are made and removed again; else the temporary directory |
+| `--max-snapshot-tokens N` | most tokens of each `page.snapshot` and `page.changes`, see [Limits of an answer](#limits-of-an-answer) |
 | `--pipe` | talk to Chromium over pipes, so that no port is open |
 | `--warm` | start Chromium at once, so that the first `session.open` is fast |
 
@@ -111,6 +112,39 @@ the one, put the other over what you have, and you have exactly the snapshot of 
 and `after`: children come after their parent, the first has no `after`, and each other one names the sibling before it.
 When there is nothing to compare with, `full` is true, `why` says the reason, and `upsert` is the whole snapshot.
 
+## Limits of an answer
+
+`page.snapshot` and `page.changes` take `max_tokens` and `max_bytes`. With both, the smaller one holds, and none is above
+`--max-snapshot-tokens`, which also holds for scripts that ask for nothing. What counts is the JSON of the whole answer, and it is
+never longer than that.
+
+**A token is counted for every 2 bytes of JSON.** That is an estimate on the safe side, because refs have few bytes in a token.
+What a model counts is mostly less.
+
+When there is no room for all nodes, those that matter most are kept, and in the order of the page as always:
+
+1. the focused element, a modal dialog and the controls in it, and then the rest of the dialog,
+2. the controls in the window, as far as the page is scrolled,
+3. the headings, texts and other nodes in the window,
+4. the controls outside of it,
+5. the rest.
+
+Within each of these the first ones of the page are kept. The same page gives the same nodes. What is inside a scrolled box
+counts as in the window by where it is, also when the box hides it.
+
+`truncated` is null if nothing is missing. Else it has the number of `nodes` that are missing, how many of them are
+`interactive`, the limit, and a `hint`. `cut` is the same number of nodes. `parent` and `after` name nodes that are there: one
+whose parent is missing belongs to the nearest one above.
+
+A node that is missing was not seen, so that its ref is refused at that revision. `page.changes` without a limit takes that of
+`base`. The nodes that come or go with another limit are in `upsert` and `removed`, so that what you put together is still
+exactly the snapshot of `revision`. If the changes have no room, the answer is `full`. A limit that has no room for even an empty
+answer is `InvalidArguments`, and the message says the least that has.
+
+Without any limit nothing is left out before 2000 nodes or 256 KiB of text, and the JSON of that can be longer still. A script
+that returns more than 256 KiB of JSON gets `ResultTooLarge` instead of a result. So up to that much, which is about 131000
+tokens by the rule above, can reach the model at once.
+
 ## Waiting
 
 `page.goto` and `page.wait` wait for five seconds themselves. After that the script is suspended, and `exec` answers with a
@@ -128,9 +162,9 @@ stops nothing.
 
 ## Limits
 
-- A snapshot has at most 2000 nodes and 256 KiB of text. `cut` says how many nodes at the end are missing. A text is cut
-  after 300 bytes, but compared as a whole. A page of more than 30000 elements is `PageTooLarge`; those
-  in shadow roots are not counted.
+- A snapshot has at most 2000 nodes and 256 KiB of text. `cut` says how many nodes are missing, which without a limit of the
+  answer are those at the end. A text is cut after 300 bytes, but compared as a whole. A page of more than 30000 elements is
+  `PageTooLarge`; those in shadow roots are not counted.
 - A page of plain HTML is read several times faster than one with anything special in it, such as frames, shadow roots, SVG,
   most ARIA attributes or text that styles add. What a snapshot says is the same either way.
 - What is in frames is not listed, only the frame itself. New windows are not seen.
