@@ -25,6 +25,9 @@ pub const MAX_RESTARTS: usize = 3;
 /// What a test gets after its time is up, to say what it was waiting for. Then it is stopped.
 const GRACE_MS: u32 = 1_000;
 const STOP_CHECK_MS: u32 = 50;
+/// Longest wait for a browser that opens no pages any more to go. One that closes in good
+/// order takes seconds for that.
+const CLOSING_MS: u32 = 10_000;
 /// Longest wait for a browser to tell which contexts are left.
 const COUNT_MS: u32 = 5_000;
 
@@ -328,16 +331,15 @@ const Worker = struct {
 
     fn perform(self: *Worker, own: *const Test, result: *Result) void {
         const io = self.state.io;
-        const start_at: Io.Clock.Timestamp = .now(io, .awake);
         const timeout_ms = self.state.options.timeout_ms;
-        const limit = milliseconds(io, timeout_ms);
-        const last = milliseconds(io, timeout_ms +| GRACE_MS);
+        var start_at: Io.Clock.Timestamp = undefined;
         var page = while (true) {
+            start_at = .now(io, .awake);
             const browser = &self.browser.?;
             browser.timeout_ms = @min(self.state.options.launch.timeout_ms, timeout_ms);
             break browser.openPage() catch |err| {
                 // It died after the last test, and this one had no part in it.
-                if (err == error.ConnectionClosed and !self.state.is_stopping.load(.acquire)) {
+                if (isGoing(browser, err) and !self.state.is_stopping.load(.acquire)) {
                     self.enter() catch |other| return self.finish(result, start_at, other, "the browser died, and there is no other one");
                     continue;
                 }
@@ -349,6 +351,8 @@ const Worker = struct {
             defer _ = io.swapCancelProtection(protection);
             page.deinit();
         }
+        const limit = after(start_at, timeout_ms);
+        const last = after(start_at, timeout_ms +| GRACE_MS);
         page.cutoff = limit;
         const Body = struct {
             fn run(body: *const Test, on: *Page, is_done: *Io.Event, own_io: Io) anyerror!void {
@@ -384,6 +388,28 @@ const Worker = struct {
         if (err != null) result.problem = self.state.gpa.dupe(u8, problem) catch &.{};
     }
 };
+
+fn after(start_at: Io.Clock.Timestamp, count: u32) Io.Timeout {
+    return .{ .deadline = start_at.addDuration(.{ .raw = .fromMilliseconds(count), .clock = .awake }) };
+}
+
+/// Whether a page could not be opened because the browser has gone, or is about to.
+fn isGoing(browser: *Browser, err: anyerror) bool {
+    switch (err) {
+        error.ConnectionClosed => return true,
+        error.Canceled, error.OutOfMemory, error.Timeout => return false,
+        else => {},
+    }
+    const problem = browser.gpa.dupe(u8, browser.problem()) catch null;
+    defer if (problem) |text| browser.gpa.free(text);
+    const until = milliseconds(browser.io, CLOSING_MS);
+    while (!isPast(browser.io, until)) _ = browser.control.root.pump(until, {}) catch |other| switch (other) {
+        error.Canceled => return false,
+        else => if (browser.control.isClosed()) return true,
+    };
+    if (problem) |text| browser.control.root.setProblem(text) catch {};
+    return false;
+}
 
 fn isPast(io: Io, limit: Io.Timeout) bool {
     return @import("websocket.zig").isOver(io, limit);

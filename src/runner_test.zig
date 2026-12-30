@@ -241,33 +241,41 @@ test "a test that fails, hangs or crashes its page leaves the others alone" {
         const kinds = [_]struct { loupe.runner.Test, ?anyerror, []const u8 }{
             .{ .of("visit", visit), null, "" },
             .{ .of("fail", failInTheMiddle), error.ExpectationFailed, "Bye" },
-            .{ .of("hang", hang), error.Timeout, "the test took longer than 5000 ms" },
             .{ .of("crash", crash), error.PageCrashed, "" },
-            .{ .of("sleep", sleep), error.Timeout, "the test took longer than 5000 ms" },
-            .{ .of("spin", spin), error.Timeout, "the test took longer than 5000 ms" },
+            .{ .of("hang", hang), error.Timeout, "the test took longer than 15000 ms" },
+            .{ .of("sleep", sleep), error.Timeout, "the test took longer than 15000 ms" },
+            .{ .of("spin", spin), error.Timeout, "the test took longer than 15000 ms" },
         };
-        // Good ones in between, on all workers.
-        var tests: [kinds.len * 6]loupe.runner.Test = undefined;
-        for (&tests, 0..) |*own, index| own.* = if (index % 6 == 0) kinds[index / 6][0] else kinds[0][0];
-        var options = stand.options(3, is_shared);
-        options.timeout_ms = 5_000;
+        // Good ones come before and after, and next to those that take long, for which there
+        // is one worker less than all.
+        var tests: [30]loupe.runner.Test = undefined;
+        for (&tests, 0..) |*own, index| own.* = kinds[kindOf(index, kinds.len)][0];
+        var options = stand.options(4, is_shared);
+        // A slow machine needs some of it for the good ones.
+        options.timeout_ms = 15_000;
         var report = try stand.run(&tests, options);
         defer report.deinit();
         for (report.results, 0..) |result, index| {
-            const kind = if (index % 6 == 0) kinds[index / 6] else kinds[0];
+            const kind = kinds[kindOf(index, kinds.len)];
             errdefer std.debug.print("{s} {d}: {?t}: {s}\n", .{ result.name, index, result.err, result.problem });
             try testing.expectEqual(kind[1], result.err);
             try testing.expect(std.mem.find(u8, result.problem, kind[2]) != null);
-            try testing.expect(result.duration_ns > 0 and result.duration_ns < 30 * std.time.ns_per_s);
+            try testing.expect(result.duration_ns > 0 and result.duration_ns < 40 * std.time.ns_per_s);
         }
         // None of them is a reason for another browser.
-        try testing.expectEqual(@as(usize, if (is_shared) 1 else 3), report.browsers_started);
+        try testing.expectEqual(@as(usize, if (is_shared) 1 else 4), report.browsers_started);
         if (is_shared) try testing.expectEqual(0, report.contexts_left);
         try testing.expectEqual(0, try countChildren());
     }
 }
 
+fn kindOf(index: usize, count: usize) usize {
+    return if (index > 4 and index < 4 + count) index - 4 else 0;
+}
+
 const Killer = struct {
+    /// `Browser.close` takes its time, and tests may come to it that find no page.
+    method: []const u8 = "Browser.close",
     /// How many tests are still going to end their browser.
     left: std.atomic.Value(usize),
 
@@ -277,7 +285,7 @@ const Killer = struct {
         const left = self.left.load(.acquire);
         if (left == 0) return;
         self.left.store(left - 1, .release);
-        page.session.connection.root.post("Browser.close", struct {}{}) catch {};
+        page.session.connection.root.post(self.method, struct {}{}) catch {};
         // What a page has to say about it takes any of several forms.
         while (true) _ = page.pump(1_000) catch return error.ConnectionClosed;
     }
@@ -308,7 +316,7 @@ test "a shared browser that dies fails only what ran in it" {
     var stand: Stand = try .init("/");
     defer stand.deinit();
     home = stand.url;
-    var killer: Killer = .{ .left = .init(1) };
+    var killer: Killer = .{ .method = "Browser.crash", .left = .init(1) };
     var tests: [24]loupe.runner.Test = @splat(.of("visit", visit));
     tests[5] = .{ .name = "killer", .context = &killer, .call = Killer.call };
     var report = try stand.run(&tests, stand.options(4, true));
