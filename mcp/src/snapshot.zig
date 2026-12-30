@@ -6,6 +6,7 @@
 //! positions: a node that moved is one that changed.
 
 const std = @import("std");
+const budget = @import("budget.zig");
 const Allocator = std.mem.Allocator;
 
 /// Most nodes in a view, and most bytes of text in them. A page can have any number.
@@ -87,6 +88,43 @@ pub const Node = struct {
     /// Such as `disabled`, `checked` and `expanded=false`.
     states: []const []const u8 = &.{},
     attributes: []const Attribute = &.{},
+    /// Only for a view with a budget, and not compared: a page that is scrolled is the
+    /// same.
+    place: Place = .rest,
+
+    /// How much a node matters when there is no room for all, most of all first.
+    pub const Place = enum {
+        /// The focused element, a modal dialog, and the controls in it.
+        front,
+        /// What else is in a modal dialog.
+        front_rest,
+        control_in_view,
+        in_view,
+        control,
+        rest,
+    };
+
+    /// Whether it is there to be used, and not only read.
+    pub fn isControl(self: Node) bool {
+        const Role = enum { button, checkbox, combobox, link, listbox, menuitem, menuitemcheckbox, menuitemradio, option, radio, searchbox, slider, spinbutton, @"switch", tab, textbox, treeitem, DisclosureTriangle, ColorWell, Date, DateTime, InputTime };
+        return std.meta.stringToEnum(Role, self.role) != null;
+    }
+
+    /// A copy with all its texts.
+    pub fn dupe(self: Node, arena: Allocator) Allocator.Error!Node {
+        var own = self;
+        own.role = try arena.dupe(u8, self.role);
+        own.name.shown = try arena.dupe(u8, self.name.shown);
+        if (own.value) |*value| value.shown = try arena.dupe(u8, value.shown);
+        const states = try arena.alloc([]const u8, self.states.len);
+        for (states, self.states) |*to, text| to.* = try arena.dupe(u8, text);
+        own.states = states;
+        const attributes = try arena.dupe(Attribute, self.attributes);
+        // The names are those of the program.
+        for (attributes) |*to| to.value.shown = try arena.dupe(u8, to.value.shown);
+        own.attributes = attributes;
+        return own;
+    }
 
     pub fn eql(a: Node, b: Node) bool {
         if (a.id != b.id or a.parent != b.parent or a.after != b.after) return false;
@@ -152,11 +190,15 @@ pub const View = struct {
     title: []const u8,
     /// Parents come before their children, and siblings in order.
     nodes: []const Node,
-    /// How many nodes at the end did not fit.
+    /// How many nodes did not fit. Those at the end, unless there is a budget.
     cut: usize = 0,
+    /// How many of them are controls.
+    cut_controls: usize = 0,
+    /// The budget it was made with, which the next one takes over.
+    max_bytes: ?usize = null,
 
     fn eql(a: View, b: View) bool {
-        if (a.document != b.document or a.cut != b.cut or a.nodes.len != b.nodes.len) return false;
+        if (a.document != b.document or a.cut != b.cut or a.cut_controls != b.cut_controls or a.max_bytes != b.max_bytes or a.nodes.len != b.nodes.len) return false;
         if (!std.mem.eql(u8, a.url, b.url) or !std.mem.eql(u8, a.title, b.title)) return false;
         for (a.nodes, b.nodes) |one, other| if (!one.eql(other)) return false;
         return true;
@@ -218,6 +260,14 @@ pub fn apply(arena: Allocator, base: []const Node, delta: Delta) error{ OutOfMem
     return out.items;
 }
 
+pub fn noRevisionYet(arena: Allocator, number: u32, last: u32) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "there was no revision {d} yet, the last one is {d}", .{ number, last });
+}
+
+pub fn revisionTooOld(arena: Allocator, number: u32) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "revision {d} is too old, only the last {d} are kept", .{ number, MAX_REVISIONS });
+}
+
 /// The last views of one page. A revision is a number that only grows.
 pub const History = struct {
     gpa: Allocator,
@@ -265,9 +315,9 @@ pub const History = struct {
     pub fn find(self: *const History, arena: Allocator, number: u32) Allocator.Error!Found {
         for (self.revisions.items) |*own| if (own.number == number) return .{ .revision = own };
         return .{ .missing = if (number > self.last or number == 0)
-            try std.fmt.allocPrint(arena, "there was no revision {d} yet, the last one is {d}", .{ number, self.last })
+            try noRevisionYet(arena, number, self.last)
         else
-            try std.fmt.allocPrint(arena, "revision {d} is too old, only the last {d} are kept", .{ number, MAX_REVISIONS }) };
+            try revisionTooOld(arena, number) };
     }
 
     pub const Judged = union(enum) {
@@ -423,11 +473,34 @@ const Toy = struct {
         return .{ .document = 1, .url = "", .title = "", .nodes = nodes.items[0..kept], .cut = nodes.items.len - kept };
     }
 
+    fn placeOf(id: i64) Node.Place {
+        return @fromBackingInt(@intCast(@as(u3, @intCast(@mod(id * 5, 6)))));
+    }
+
+    /// The nodes that `room` bytes are enough for. Each has a length of its own.
+    fn chosen(arena: Allocator, whole: View, room: usize) !View {
+        const own = try arena.alloc(usize, whole.nodes.len);
+        for (own, whole.nodes) |*cost, node| cost.* = 20 + @as(usize, @intCast(@mod(node.id, 9)));
+        const nodes = try budget.choose(arena, arena, whole.nodes, .{ .own = own, .link = 5 }, room);
+        return .{ .document = 1, .url = "", .title = "", .nodes = nodes, .cut = whole.nodes.len - nodes.len, .max_bytes = room };
+    }
+
+    fn lengthOf(nodes: []const Node) usize {
+        var total: usize = 0;
+        for (nodes) |node| {
+            total += 20 + @as(usize, @intCast(@mod(node.id, 9)));
+            for ([_]?i64{ node.parent, node.after }) |link| if (link) |id| {
+                total += 5 + std.fmt.count("{d}", .{id});
+            };
+        }
+        return total;
+    }
+
     fn list(self: *Toy, arena: Allocator, out: *std.ArrayList(Node), parent: i64) Allocator.Error!void {
         const own = self.children.get(parent) orelse return;
         var after: ?i64 = null;
         for (own.items) |id| {
-            try out.append(arena, .{ .id = id, .parent = if (parent == 0) null else parent, .after = after, .role = "text", .name = try .of(arena, &.{self.names.get(id).?}) });
+            try out.append(arena, .{ .id = id, .parent = if (parent == 0) null else parent, .after = after, .role = "text", .name = try .of(arena, &.{self.names.get(id).?}), .place = placeOf(id) });
             try self.list(arena, out, id);
             after = id;
         }
@@ -457,6 +530,75 @@ test "a delta on top of its base is the full view, whatever changed" {
             for (delta.removed) |id| for (new.nodes) |node| try testing.expect(node.id != id);
         };
     }
+}
+
+test "a delta leads from any budget to any other" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (0..25) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var random: std.Random.DefaultPrng = .init(seed);
+        var toy: Toy = .{ .random = random.random(), .arena = arena };
+        var views: std.ArrayList(View) = .empty;
+        for (0..20) |_| {
+            for (0..random.random().uintLessThan(usize, 12)) |_| try toy.change();
+            const whole = try toy.view(arena, MAX_NODES);
+            const room = random.random().uintLessThan(usize, 1500);
+            const view = try Toy.chosen(arena, whole, room);
+            try testing.expect(Toy.lengthOf(view.nodes) <= room);
+            // The same page gives the same nodes.
+            try testing.expect(view.eql(try Toy.chosen(arena, whole, room)));
+
+            var is_kept: std.array_hash_map.Auto(i64, void) = .empty;
+            for (view.nodes) |node| try is_kept.put(arena, node.id, {});
+            // They are those that matter most, and are in the order of the page.
+            var last_kept: u8 = 0;
+            var first_out: u8 = 255;
+            var at: usize = 0;
+            var parents: std.array_hash_map.Auto(i64, ?i64) = .empty;
+            for (whole.nodes) |node| {
+                try parents.put(arena, node.id, node.parent);
+                const place: u8 = @backingInt(node.place);
+                if (!is_kept.contains(node.id)) {
+                    first_out = @min(first_out, place);
+                    continue;
+                }
+                last_kept = @max(last_kept, place);
+                try testing.expectEqual(node.id, view.nodes[at].id);
+                // Each belongs to the nearest one above it that is there.
+                var above = node.parent;
+                while (above) |id| : (above = parents.get(id).?) if (is_kept.contains(id)) break;
+                try testing.expectEqual(above, view.nodes[at].parent);
+                at += 1;
+            }
+            try testing.expect(last_kept <= first_out);
+            try views.append(arena, view);
+            try views.append(arena, whole);
+        }
+        for (views.items, 0..) |old, index| for (views.items[index..]) |new| {
+            const got = try apply(arena, old.nodes, try diff(arena, old, new));
+            try testing.expectEqual(new.nodes.len, got.len);
+            for (new.nodes, got) |one, other| try testing.expect(one.eql(other));
+        };
+    }
+}
+
+test "a view with another budget is another revision" {
+    var history: History = .{ .gpa = testing.allocator };
+    defer history.deinit();
+    for ([_]?usize{ null, 100, 100, 200, null }, [_]u32{ 1, 2, 2, 3, 4 }) |max, number| {
+        const revision = try addWithin(&history, max);
+        try testing.expectEqual(number, revision.number);
+        try testing.expectEqual(max, revision.view.max_bytes);
+    }
+}
+
+fn addWithin(history: *History, max_bytes: ?usize) !*const History.Revision {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    errdefer arena.deinit();
+    const nodes = try arena.allocator().dupe(Node, &.{.{ .id = 5, .role = "button", .name = try .of(arena.allocator(), "Go") }});
+    return history.add(arena, .{ .document = 1, .url = "", .title = "", .nodes = nodes, .max_bytes = max_bytes });
 }
 
 fn testAdd(history: *History, name: []const u8, document: u32) !u32 {

@@ -44,26 +44,31 @@ pub const Seen = struct {
     title: []const u8,
     nodes: []const Node,
     cut: usize,
+    cut_controls: usize,
     /// Whether it was read without the accessibility tree, which makes no other difference.
     is_plain: bool,
 };
 
-/// `tree` is for tests, which compare the two ways.
-pub const Way = enum { quickest, tree };
+pub const Options = struct {
+    /// `tree` is for tests, which compare the two ways.
+    way: enum { quickest, tree } = .quickest,
+    /// Lists all nodes, however many there are, and says of each where it is.
+    is_whole: bool = false,
+};
 
 /// The nodes that the page shows now, in `arena`.
 pub fn all(page: *Page, arena: Allocator) !Seen {
-    return allBy(page, arena, .quickest);
+    return allBy(page, arena, .{});
 }
 
-pub fn allBy(page: *Page, arena: Allocator, way: Way) !Seen {
+pub fn allBy(page: *Page, arena: Allocator, options: Options) !Seen {
     const wait: loupe.locator.Wait = .init(page, .{});
     // Holds what the browser says, which is much more.
     var scratch: std.heap.ArenaAllocator = .init(page.gpa);
     defer scratch.deinit();
     while (true) {
         _ = scratch.reset(.free_all);
-        return allOnce(page, arena, scratch.allocator(), wait, way) catch |err| {
+        return allOnce(page, arena, scratch.allocator(), wait, options) catch |err| {
             // The old document may go in the middle of it.
             if (err != error.BetweenPages and err != error.BrowserRefused) return err;
             if (wait.isOver()) return if (err == error.BetweenPages) error.Timeout else err;
@@ -73,7 +78,7 @@ pub fn allBy(page: *Page, arena: Allocator, way: Way) !Seen {
     }
 }
 
-fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, way: Way) !Seen {
+fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, options: Options) !Seen {
     const before = try frame(page, arena);
     const first = items(try loupe.locator.evaluate(page, scratch, wait, "[document.getElementsByTagName('*').length, " ++ plain_html.sniff ++ "]"));
     if (first.len != 2 or first[1] != .bool) return error.UnexpectedReply;
@@ -84,24 +89,27 @@ fn allOnce(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locato
         return error.PageTooLarge;
     }
     var early: ?Value = null;
-    if (way == .quickest and !first[1].bool) {
+    if (options.way == .quickest and !first[1].bool) {
         early = try capture(page, scratch, &plain_html.styles);
-        const listed = try listPlain(page, arena, scratch, wait, early.?);
+        const listed = try listPlain(page, arena, scratch, wait, early.?, options.is_whole);
         const after = try frame(page, arena);
         if (!std.mem.eql(u8, before.loader, after.loader)) return error.BetweenPages;
-        if (listed) |own| return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .is_plain = true };
+        if (listed) |own| return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .cut_controls = own.cut_controls, .is_plain = true };
     }
     const tree = try page.call(scratch, "Accessibility.getFullAXTree", struct {}{});
     var listed: ?Listed = null;
     if (early) |document| {
-        const own = try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, document));
+        const own = try listNodes(try listFor(arena, scratch, document, options.is_whole), items(member(tree, "nodes")), try Elements.init(scratch, document));
         // Otherwise an element came meanwhile, and nothing is known of it.
         if (!own.has_unknown) listed = own;
     }
-    const own = listed orelse try listNodes(arena, scratch, items(member(tree, "nodes")), try Elements.init(scratch, try capture(page, scratch, &.{})));
+    const own = listed orelse own: {
+        const document = try capture(page, scratch, &.{});
+        break :own try listNodes(try listFor(arena, scratch, document, options.is_whole), items(member(tree, "nodes")), try Elements.init(scratch, document));
+    };
     const after = try frame(page, arena);
     if (!std.mem.eql(u8, before.loader, after.loader)) return error.BetweenPages;
-    return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .is_plain = false };
+    return .{ .frame = after, .title = own.title, .nodes = own.nodes, .cut = own.cut, .cut_controls = own.cut_controls, .is_plain = false };
 }
 
 fn capture(page: *Page, scratch: Allocator, styles: []const []const u8) !Value {
@@ -109,13 +117,17 @@ fn capture(page: *Page, scratch: Allocator, styles: []const []const u8) !Value {
 }
 
 /// Null if the page needs its tree.
-fn listPlain(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, document: Value) !?Listed {
+fn listPlain(page: *Page, arena: Allocator, scratch: Allocator, wait: loupe.locator.Wait, document: Value, is_whole: bool) !?Listed {
     var own = try plain_html.Plain.init(scratch, document) orelse return null;
     if (!own.answer(try loupe.locator.evaluate(page, scratch, wait, try own.question()))) return null;
     for (own.silent.items) |id| if (try hasListeners(page, scratch, id)) return null;
-    var list: List = .{ .arena = arena, .scratch = scratch };
+    var list = try listFor(arena, scratch, document, is_whole);
     if (!try own.listTo(&list)) return null;
-    return .{ .title = try snapshot.clip(arena, own.title, snapshot.MAX_TEXT_BYTES), .nodes = list.nodes.items, .cut = list.cut };
+    return .{ .title = try snapshot.clip(arena, own.title, snapshot.MAX_TEXT_BYTES), .nodes = list.nodes.items, .cut = list.cut, .cut_controls = list.cut_controls };
+}
+
+fn listFor(arena: Allocator, scratch: Allocator, document: Value, is_whole: bool) !List {
+    return .{ .arena = arena, .scratch = scratch, .view = if (is_whole) try .init(scratch, document) else null };
 }
 
 fn hasListeners(page: *Page, scratch: Allocator, id: i64) !bool {
@@ -243,8 +255,58 @@ const Listed = struct {
     title: []const u8,
     nodes: []const Node,
     cut: usize,
+    cut_controls: usize = 0,
     /// Whether one is listed without its element.
     has_unknown: bool = false,
+};
+
+/// Which nodes have a box in the part of the page that the window shows.
+const InView = struct {
+    rows: std.array_hash_map.Auto(i64, bool) = .empty,
+
+    fn init(arena: Allocator, reply: Value) !InView {
+        var self: InView = .{};
+        const documents = items(member(reply, "documents"));
+        if (documents.len == 0) return error.UnexpectedReply;
+        const ids = items(member(member(documents[0], "nodes"), "backendNodeId"));
+        const layout = member(documents[0], "layout");
+        const rows = items(member(layout, "nodeIndex"));
+        const boxes = items(member(layout, "bounds"));
+        if (rows.len != boxes.len) return error.UnexpectedReply;
+        try self.rows.ensureTotalCapacity(arena, ids.len);
+        for (ids) |id| self.rows.putAssumeCapacity(integer(id) orelse return error.UnexpectedReply, false);
+        if (boxes.len == 0) return self;
+        // The box of the document is as large as the window, and all are measured from the
+        // start of the page.
+        const window = try boxOf(boxes[0]);
+        const left = number(member(documents[0], "scrollOffsetX")) orelse 0;
+        const top = number(member(documents[0], "scrollOffsetY")) orelse 0;
+        for (rows, boxes) |row, own| {
+            const at = std.math.cast(usize, integer(row) orelse -1) orelse return error.UnexpectedReply;
+            if (at >= ids.len) return error.UnexpectedReply;
+            const box = try boxOf(own);
+            const is_in = box[2] > 0 and box[3] > 0 and box[0] < left + window[2] and box[1] < top + window[3] and box[0] + box[2] > left and box[1] + box[3] > top;
+            if (is_in) self.rows.putAssumeCapacity(integer(ids[at]).?, true);
+        }
+        return self;
+    }
+
+    fn boxOf(value: Value) error{UnexpectedReply}![4]f64 {
+        const own = items(value);
+        if (own.len != 4) return error.UnexpectedReply;
+        var box: [4]f64 = undefined;
+        for (&box, own) |*to, side| to.* = number(side) orelse return error.UnexpectedReply;
+        return box;
+    }
+
+    fn number(value: ?Value) ?f64 {
+        return switch (value orelse return null) {
+            .integer => |own| @floatFromInt(own),
+            .float => |own| own,
+            .number_string => |own| std.fmt.parseFloat(f64, own) catch null,
+            else => null,
+        };
+    }
 };
 
 /// Collects nodes in document order, as many as there may be.
@@ -258,7 +320,12 @@ pub const List = struct {
     last_top: ?i64 = null,
     bytes: usize = 0,
     cut: usize = 0,
+    cut_controls: usize = 0,
     is_full: bool = false,
+    /// With it there is room for all, and each is given its place.
+    view: ?InView = null,
+    /// Whether each node is a modal dialog or in one, only with `view`.
+    modal: std.ArrayList(bool) = .empty,
 
     /// `parent` is an index into `nodes`. Returns that of the node, or `parent` if there
     /// is no room for it.
@@ -267,11 +334,26 @@ pub const List = struct {
         node.parent = if (parent) |at| self.nodes.items[at].id else null;
         const before: *?i64 = if (parent) |at| &self.last.items[at] else &self.last_top;
         node.after = before.*;
-        self.is_full = self.is_full or self.nodes.items.len == snapshot.MAX_NODES or self.bytes + node.size() > snapshot.MAX_VIEW_BYTES;
-        if (self.is_full) {
-            // The rest is only counted, so that nothing is missing in between.
-            self.cut += 1;
-            return parent;
+        if (self.view) |view| {
+            const is_modal = (if (parent) |at| self.modal.items[at] else false) or !std.mem.eql(u8, node.state("modal"), "absent");
+            const is_front = !std.mem.eql(u8, node.state("focused"), "absent") and parent != null;
+            // The page itself is what the window shows, and a node that the browser made up is
+            // where the one above it is.
+            const is_in_view = if (parent) |at| view.rows.get(node.id) orelse view.rows.get(self.nodes.items[at].id) orelse false else true;
+            node.place = if (is_front or (is_modal and (node.isControl() or !std.mem.eql(u8, node.state("modal"), "absent"))))
+                .front
+            else if (is_modal) .front_rest else if (is_in_view)
+                (if (node.isControl()) .control_in_view else .in_view)
+            else if (node.isControl()) .control else .rest;
+            try self.modal.append(self.scratch, is_modal);
+        } else {
+            self.is_full = self.is_full or self.nodes.items.len == snapshot.MAX_NODES or self.bytes + node.size() > snapshot.MAX_VIEW_BYTES;
+            if (self.is_full) {
+                // The rest is only counted, so that nothing is missing in between.
+                self.cut += 1;
+                if (node.isControl()) self.cut_controls += 1;
+                return parent;
+            }
         }
         self.bytes += node.size();
         before.* = node.id;
@@ -283,7 +365,10 @@ pub const List = struct {
 
 /// Walks the tree in document order. What a node that is left out holds belongs to the
 /// node above it.
-fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements: Elements) !Listed {
+fn listNodes(empty: List, tree: []const Value, elements: Elements) !Listed {
+    var list = empty;
+    const arena = list.arena;
+    const scratch = list.scratch;
     var by_id: std.StringArrayHashMapUnmanaged(usize) = .empty;
     for (tree, 0..) |node, index| try by_id.put(scratch, string(member(node, "nodeId")) orelse return error.UnexpectedReply, index);
 
@@ -299,7 +384,6 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
     const is_visited = try scratch.alloc(bool, tree.len);
     @memset(is_visited, false);
     var is_listed: std.array_hash_map.Auto(i64, void) = .empty;
-    var list: List = .{ .arena = arena, .scratch = scratch };
     var has_unknown = false;
 
     while (steps.pop()) |step| {
@@ -327,7 +411,7 @@ fn listNodes(arena: Allocator, scratch: Allocator, tree: []const Value, elements
         }
     }
     const title = if (tree.len > 0) try snapshot.clip(arena, try plain(scratch, member(tree[0], "name")), snapshot.MAX_TEXT_BYTES) else "";
-    return .{ .title = title, .nodes = list.nodes.items, .cut = list.cut, .has_unknown = has_unknown };
+    return .{ .title = title, .nodes = list.nodes.items, .cut = list.cut, .cut_controls = list.cut_controls, .has_unknown = has_unknown };
 }
 
 fn isIgnored(node: Value) bool {
@@ -445,7 +529,7 @@ const TestPage = struct {
     fn list(self: TestPage, arena: Allocator) !Listed {
         const tree = try std.json.parseFromSliceLeaky(Value, arena, self.tree, .{});
         const document = try std.json.parseFromSliceLeaky(Value, arena, self.document, .{});
-        return listNodes(arena, arena, items(tree), try .init(arena, document));
+        return listNodes(.{ .arena = arena, .scratch = arena }, items(tree), try .init(arena, document));
     }
 };
 

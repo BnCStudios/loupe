@@ -547,6 +547,7 @@ test "a delta on top of its base is the full snapshot, on a page that changes at
     defer stand.deinit();
     const arena = stand.arena();
     stand.names = try std.fmt.allocPrint(arena, "{s}let shaker = {f}\n", .{ stand.names, std.json.fmt(@as([]const u8, shaker), .{}) });
+    var random: std.Random.DefaultPrng = .init(1);
     var clients: [4]Client = @splat(.{ .arena = arena });
     var bases: [4]i64 = undefined;
     const first = try stand.run("show(\"\")\njs(shaker)\npage.changes({ page: p, base: 0 })");
@@ -561,7 +562,9 @@ test "a delta on top of its base is the full snapshot, on a page that changes at
         const steps = [_]usize{ 1, 3, 7, 25 };
         for (&clients, &bases, steps) |*client, *base, step| {
             if (round % step != 0) continue;
-            const script = try std.fmt.allocPrint(arena, "js(\"shake()\")\nlet c = page.changes({{ page: p, base: {d} }})\nlet s = page.snapshot({{ page: p }})\nreturn [c, s.revision, s.nodes]", .{base.*});
+            // Half of the time there is a limit, each time another one.
+            const limit = if (random.random().boolean()) 4_000_000 else random.random().intRangeAtMost(u32, 700, 9_000);
+            const script = try std.fmt.allocPrint(arena, "js(\"shake()\")\nlet c = page.changes({{ page: p, base: {d}, max_bytes: {d} }})\nlet s = page.snapshot({{ page: p, max_bytes: {d} }})\nreturn [c, s.revision, s.nodes]", .{ base.*, limit, limit });
             const got = try stand.run(script);
             const changes = got.list[0];
             try testing.expectEqual(got.list[1].int, changes.get("revision").?.int);
@@ -610,6 +613,111 @@ test "a large page is cut and says so, and a far too large one is refused" {
         \\js("document.body.innerHTML = '<b>x</b>'.repeat(31000); 0")
         \\[why(() => page.snapshot({ page: p }))]
     , &.{"PageTooLarge: `page.snapshot`: the page has 310"});
+}
+
+/// Many controls and texts, of which a few are in the window once it is scrolled.
+const long_page =
+    \\fn long() {
+    \\  show("")
+    \\  js("document.body.innerHTML = Array.from({ length: 300 }, (_, i) => `<div style='height:40px'><p>\"text\" \u{e9} ${i}</p><button>go ${i}</button></div>`).join(''); scrollTo(0, 6000); 0")
+    \\}
+    \\
+;
+
+test "an answer is never longer than its limit" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const arena = stand.arena();
+    stand.names = try std.mem.concat(arena, u8, &.{ stand.names, long_page });
+    for ([_]usize{ 700, 1_000, 3_001, 20_000, 60_000, 4_000_000 }) |max| {
+        errdefer std.debug.print("{d} bytes\n", .{max});
+        const whole = try stand.run("long()\npage.snapshot({ page: p })");
+        try testing.expectEqual(.null, std.meta.activeTag(whole.get("truncated").?));
+        const s = try stand.run(try std.fmt.allocPrint(arena, "page.snapshot({{ page: p, max_bytes: {d} }})", .{max}));
+        const json = try toJson(arena, s);
+        try testing.expect(json.len <= max);
+        const kept = s.get("nodes").?.list.len;
+        const all: usize = @intCast(whole.get("nodes").?.list.len);
+        try testing.expectEqual(all, kept + @as(usize, @intCast(s.get("cut").?.int)));
+        try testing.expectEqual(max == 4_000_000, kept == all);
+        if (kept == all) {
+            try testing.expectEqual(all, kept);
+            try testing.expectEqual(.null, std.meta.activeTag(s.get("truncated").?));
+            try testing.expectEqualStrings(try toJson(arena, whole.get("nodes").?), try toJson(arena, s.get("nodes").?));
+        } else {
+            const left = s.get("truncated").?;
+            try testing.expectEqual(s.get("cut").?.int, left.get("nodes").?.int);
+            try testing.expectEqual(@as(i64, @intCast(max)), left.get("max_bytes").?.int);
+            // Not much of the room is wasted.
+            if (max > 1_000) try testing.expect(json.len + 500 > max);
+        }
+        // The same page gives the same answer.
+        try testing.expectEqualStrings(json, try toJson(arena, try stand.run(try std.fmt.allocPrint(arena, "page.snapshot({{ page: p, max_bytes: {d}, max_tokens: 4000000 }})", .{max}))));
+        // Neither are changes, from whatever base, also when all is new.
+        for ([_]i64{ whole.get("revision").?.int, s.get("revision").?.int, 999 }) |base| for ([_][]const u8{ "", "document.querySelectorAll('p').forEach((own) => own.append('!')); ", "document.body.innerHTML = document.body.innerHTML; " }) |change| {
+            const c = try stand.run(try std.fmt.allocPrint(arena, "js(\"{s}0\")\npage.changes({{ page: p, base: {d}, max_bytes: {d} }})", .{ change, base, max }));
+            try testing.expect((try toJson(arena, c)).len <= max);
+        };
+    }
+    try stand.expectParts("[why(() => page.snapshot({ page: p, max_tokens: 10 })), why(() => page.snapshot({ page: p, max_bytes: 0 })), why(() => page.changes({ page: p, base: 1, max_bytes: 300 }))]", &.{ "InvalidArguments: `page.snapshot`: the limit of 20 bytes has no room for even an answer without nodes; the least here is `max_tokens` ", "InvalidArguments", "InvalidArguments" });
+    // What the message says is enough, and one less is not.
+    const problem = (try stand.run("why(() => page.snapshot({ page: p, max_bytes: 1 }))")).string;
+    const least = try std.fmt.parseInt(u32, problem[std.mem.findLast(u8, problem, " ").? + 1 ..], 10);
+    try stand.expectParts(try std.fmt.allocPrint(arena, "[why(() => page.snapshot({{ page: p, max_bytes: {d} }})), why(() => page.snapshot({{ page: p, max_bytes: {d} }}))]", .{ least, least - 1 }), &.{ "ok", "InvalidArguments" });
+}
+
+test "what can be used in the window comes first" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    stand.names = try std.mem.concat(stand.arena(), u8, &.{ stand.names, long_page });
+    // The controls in the window, then its texts, then the other controls.
+    try stand.expect(
+        \\long()
+        \\let small = page.snapshot({ page: p, max_bytes: 2000 })
+        \\let middle = page.snapshot({ page: p, max_bytes: 12000 })
+        \\let inside = js("[...document.querySelectorAll('button')].filter((own) => { const box = own.getBoundingClientRect(); return box.bottom > 0 && box.top < innerHeight }).map((own) => own.textContent)")
+        \\let buttons = s => s.nodes.filter(n => n.role == "button").map(n => n.name)
+        \\return [small.nodes.all(n => n.role == "button" && inside.contains(n.name)), inside.all(name => buttons(middle).contains(name)), middle.nodes.any(n => n.role == "text"), buttons(middle)[0], small.nodes[0].parent, small.nodes[1].after == small.nodes[0].ref]
+    , "[true,true,true,\"go 0\",null,true]");
+    // The focused one is outside, and still there.
+    try stand.expect(
+        \\long()
+        \\js("document.querySelectorAll('button')[280].focus({ preventScroll: true }); 0")
+        \\let s = page.snapshot({ page: p, max_bytes: 1500 })
+        \\return s.nodes[len(s.nodes) - 1].name
+    , "\"go 280\"");
+    try stand.expect(
+        \\long()
+        \\js("document.body.insertAdjacentHTML('beforeend', '<dialog id=d><p>Sure?</p><button>Yes</button></dialog>'); d.showModal(); 0")
+        \\let s = page.snapshot({ page: p, max_bytes: 1200 })
+        \\return s.nodes.map(n => [n.role, n.name]).filter(n => ["dialog", "button"].contains(n[0]))
+    , "[[\"dialog\",\"\"],[\"button\",\"Yes\"]]");
+}
+
+test "a ref that was left out is refused, and a limit holds until another one is given" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    stand.names = try std.mem.concat(stand.arena(), u8, &.{ stand.names, long_page });
+    try stand.expectParts(
+        \\long()
+        \\let whole = page.snapshot({ page: p })
+        \\let small = page.snapshot({ page: p, max_tokens: 1500 })
+        \\let same = page.changes({ page: p, base: small.revision })
+        \\let more = page.changes({ page: p, base: small.revision, max_tokens: 100000 })
+        \\let out = [why(() => click(small, at(whole, "go 0"))), why(() => click(small, small.nodes.filter(n => n.role == "button")[0].ref)), to_json([whole.revision < small.revision, same.revision == small.revision, len(same.upsert), same.truncated.max_tokens]), to_json([len(small.nodes) + len(more.upsert) >= len(whole.nodes), more.truncated])]
+        \\return out
+    , &.{ "it was not in revision", "ok", "[true,true,0,1500]", "[true,null]" });
+    // That of the program holds for all.
+    stand.host.options.max_snapshot_tokens = 1000;
+    try stand.expect(
+        \\let s = page.snapshot({ page: p })
+        \\let more = page.snapshot({ page: p, max_tokens: 5000 })
+        \\let less = page.snapshot({ page: p, max_tokens: 800 })
+        \\return [s, more, less].map(own => own.truncated.max_tokens)
+    , "[1000,1000,800]");
 }
 
 test "a page that hangs or crashes is an error in time, and others go on" {
