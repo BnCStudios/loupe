@@ -149,7 +149,11 @@ pub const Browser = struct {
         stderr.* = .{ .file = process.stderr.? };
         stderr.task = try io.concurrent(Stderr.drain, .{ stderr, io });
         // The task has to be over before `end` closes the pipe.
-        errdefer stop(io, &process, stderr);
+        errdefer {
+            // Nobody has asked it to leave, and it may be hung.
+            kill(&process);
+            stop(io, &process, stderr);
+        }
 
         const timeout = milliseconds(io, options.timeout_ms);
         const ours: ?[2]Io.File = if (pair) |own| .{ own.from, own.to } else if (is_dup) .{ process.stdout.?, process.stdin.? } else null;
@@ -313,10 +317,11 @@ const fixed_args = [_][]const u8{
     "--enable-unsafe-swiftshader",
 };
 
-/// Kills Chromium if it is still there, and ends the task that reads its stderr.
+/// Kills Chromium if it is still there, and ends the task that reads its stderr. On
+/// Windows it must have been asked to leave, or killed, before.
 fn stop(io: Io, process: *std.process.Child, stderr: *Stderr) void {
     if (!stderr.left.isSet()) {
-        kill(process);
+        if (builtin.os.tag != .windows) kill(process);
         // The helpers leave when they notice that the browser has gone, or on
         // Windows when it has done what it was asked.
         stderr.left.waitTimeout(io, milliseconds(io, LEAVE_MS)) catch {};
@@ -326,8 +331,12 @@ fn stop(io: Io, process: *std.process.Child, stderr: *Stderr) void {
 
 /// `Child.kill` only asks, and then waits as long as it takes.
 fn kill(process: *std.process.Child) void {
-    if (builtin.os.tag == .windows) return;
-    if (process.id) |id| _ = std.posix.system.kill(id, .KILL);
+    const id = process.id orelse return;
+    if (builtin.os.tag == .windows) {
+        _ = std.os.windows.ntdll.NtTerminateProcess(id, @fromBackingInt(1));
+    } else {
+        _ = std.posix.system.kill(id, .KILL);
+    }
 }
 
 fn end(io: Io, process: *std.process.Child) void {
