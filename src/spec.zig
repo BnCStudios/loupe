@@ -530,7 +530,7 @@ test "a report is not written over its tests, and only as a whole" {
     var count: usize = 0;
     var entries = tmp.dir.iterate();
     while (try entries.next(io)) |_| count += 1;
-    try testing.expectEqual(@as(usize, if (builtin.os.tag == .windows) 4 else 5), count);
+    try testing.expectEqual(@as(usize, if (has_links) 5 else 3), count);
 }
 
 test "arguments are checked" {
