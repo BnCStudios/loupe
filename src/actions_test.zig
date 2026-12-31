@@ -910,6 +910,52 @@ test "text goes into its field and nowhere else" {
     try stand.expectJson("[$('a').value, $('b').value]", "[\"\",\"other\"]");
 }
 
+test "only a fill that replaces something waits for the page, and no other field gets the text" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const evaluate = loupe.locator.evaluate;
+    try stand.show("<input id=a> <textarea id=b></textarea> <input id=n type=number> <div id=c contenteditable style='height: 20px'></div>", "");
+    // The last is a number field that has a text, but no value.
+    try page.locator("#n").press("e", long);
+    try stand.expectJson("[$('n').value, $('n').validity.badInput]", "[\"\",true]");
+    _ = try evaluate(page, arena, .init(page, .{}), "globalThis.waits = 0; const postTask = scheduler.postTask.bind(scheduler); scheduler.postTask = (...all) => { waits++; return postTask(...all) }; 0");
+    for ([_]struct { []const u8, []const u8, i64 }{ .{ "#a", "1", 0 }, .{ "#b", "2", 0 }, .{ "#a", "3", 1 }, .{ "#b", "4", 2 }, .{ "#c", "5", 3 }, .{ "#c", "6", 4 }, .{ "#n", "7", 5 }, .{ "#a", "", 6 }, .{ "#a", "8", 6 } }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try page.locator(case[0]).fill(case[1], long);
+        try testing.expectEqual(case[2], loupe.connection.integer(try evaluate(page, arena, .init(page, .{}), "waits")));
+    }
+    try stand.expectJson("[$('a').value, $('b').value, $('c').textContent, $('n').value]", "[\"8\",\"4\",\"6\",\"7\"]");
+
+    const html = "<input id=key> <input id=a> <textarea id=b></textarea> <input id=trap>";
+    // The page moves the focus on when it hears of the new selection, `limit` times. After a
+    // key, Chrome holds that event back until the next frame.
+    const move = "window.count = 0; document.addEventListener('selectionchange', () => { if (['a', 'b'].includes(document.activeElement.id) && count++ < limit) $('trap').focus() }); const limit = ";
+    for (0..10) |_| for ([_][]const u8{ "#a", "#b" }) |field| {
+        errdefer std.debug.print("{s}\n", .{field});
+        const read = try std.fmt.allocPrint(testing.allocator, "[document.querySelector('{s}').value, $('trap').value]", .{field});
+        defer testing.allocator.free(read);
+        try stand.show(html, move ++ "1");
+        try page.locator("#key").press("x", long);
+        try page.locator(field).fill("mine", long);
+        try stand.expectJson(read, "[\"mine\",\"\"]");
+        // Without an end it depends on what comes first, but the text is where it was meant to
+        // be, or nowhere.
+        try stand.show(html, move ++ "Infinity");
+        try page.locator("#key").press("x", long);
+        const is_filled = if (page.locator(field).fill("mine", .{ .timeout_ms = 1 })) true else |err| switch (err) {
+            error.ElementNotReady => false,
+            else => |e| return e,
+        };
+        try stand.expectJson(read, if (is_filled) "[\"mine\",\"\"]" else "[\"\",\"\"]");
+    };
+}
+
 /// Whether a color is red like the frame, white like the letters, or that of the element.
 fn nameOf(picture: *const loupe.png.Picture, x: usize, y: usize) enum { red, white, green, other } {
     const color = picture.at(x, y);

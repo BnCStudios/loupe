@@ -358,6 +358,8 @@
   const SET_TYPES = ["color", "date", "datetime-local", "month", "range", "time", "week"];
   const TYPED_TYPES = ["email", "number", "password", "search", "tel", "text", "url"];
   const isTyped = (element) => element.localName === "textarea" || (element.localName === "input" && TYPED_TYPES.includes(element.type));
+  /// Whether it is a field with nothing in it. A number field says so too of a text that is no number.
+  const isBlank = (element) => isTyped(element) && element.value === "" && !element.validity.badInput;
   const editingHost = (element) => {
     let host = element;
     while (host.parentElement?.isContentEditable) host = host.parentElement;
@@ -517,10 +519,12 @@
     changes?.observe(world.target, { childList: true, characterData: true, subtree: true });
     // What `hold` waits for: the element of a click rests while the mouse is on its way to it,
     // or the page has heard of its new selection. After a key, Chrome holds such events back
-    // until the next frame, and a task with them, but not the commands that come to us.
+    // until the next frame, and a task with them, but not the commands that come to us. A field
+    // without text does not wait for that: no selection in it could keep an old text, and the
+    // guard stops what comes to anything else.
     let rest = true;
     if (request.is_mouse && request.attempt === 0) rest = isStill(target, 1);
-    else if (request.action === "fill") rest = scheduler.postTask(() => true);
+    else if (request.action === "fill" && !isBlank(target)) rest = scheduler.postTask(() => true);
     const guard = {
       token: request.token,
       state: "armed",
