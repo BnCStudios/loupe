@@ -232,6 +232,19 @@ test "a click waits until a person could do it" {
     try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
     try stand.expectProblem("it is moving");
     try stand.expectJson("log", "[]");
+    // One that a script moves in each frame never rests, however close to its place it stays.
+    try stand.show("<button id=go style='position:absolute;width:200px;height:100px'>go</button>", "let turn = 0; const step = () => { $('go').style.left = turn++ % 2 + 'px'; requestAnimationFrame(step) }; step()");
+    try testing.expectError(error.ElementNotClickable, page.locator("#go").click(short));
+    try stand.expectProblem("it is moving");
+    try stand.expectJson("log", "[]");
+    // But the text of a field that moves goes into it all the same.
+    try stand.show("<input id=go style='position:absolute'>", "let turn = 0; const step = () => { $('go').style.left = turn++ % 2 + 'px'; requestAnimationFrame(step) }; step()");
+    try page.locator("#go").fill("text", long);
+    try stand.expectJson("$('go').value", "\"text\"");
+    // The mouse comes first, and what the page does about it.
+    try stand.show("<button id=go style='position:absolute;left:0;top:0;width:200px;height:100px'>go</button>", "$('go').addEventListener('pointerenter', () => { $('go').disabled = true; setTimeout(() => $('go').disabled = false, 100) }, { once: true })");
+    try page.locator("#go").click(long);
+    try stand.expectJson("log", "[\"go\"]");
     // The label of a control stands for it, but not what else is in that label.
     try stand.show("<label id=label><input type=checkbox id=box style='position:absolute;width:80px;height:20px;left:0;top:0'><span id=face style='position:absolute;width:80px;height:20px;left:0;top:0'>on</span></label>", "");
     try page.locator("#box").click(long);
@@ -709,6 +722,49 @@ test "a node is not mistaken for one of another document that has its number" {
     _ = try page.call(arena, "DOM.describeNode", .{ .backendNodeId = id });
     try expectStale(own);
     try stand.expectJson("log", "[]");
+}
+
+test "what finds the elements is put once into each document" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    const page = &stand.page;
+    errdefer explain(page);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const evaluate = loupe.locator.evaluate;
+    const sites = [_][]const u8{ "127.0.0.1", "127.0.0.1", "localhost", "127.0.0.1" };
+    for (sites, 0..) |site, index| {
+        errdefer std.debug.print("document {d}\n", .{index});
+        // Another site can be in another process, which gives its worlds the same numbers.
+        const url = try std.fmt.allocPrint(arena, "http://{s}:{d}/?{d}", .{ site, stand.server.port, index });
+        const last = page.world;
+        try page.navigate(url);
+        try stand.expectJson("document.body.insertAdjacentHTML('beforeend', '<button id=go>go</button><input id=field>'); 0", "0");
+        const button = page.locator("#go");
+        const node = try nodeOf(page, "document.getElementById('go')");
+        // As when nobody has heard yet that the last one has gone.
+        const next = page.world;
+        page.world = last;
+        try testing.expectEqual(1, try if (index == 1) node.count() else button.count());
+        if (page.world == null) page.world = next;
+        if (index == 1) try node.click(long) else try button.click(long);
+        const wait: loupe.locator.Wait = .init(page, .{});
+        try testing.expectEqualStrings("undefined", (try evaluate(page, arena, wait, "typeof loupeAsk.mark")).string);
+        _ = try evaluate(page, arena, wait, "loupeAsk.mark = 1");
+        try button.click(long);
+        try node.click(long);
+        try page.locator("#field").fill("a", long);
+        try page.locator("#field").press("b", long);
+        try testing.expectEqual(1, loupe.connection.integer(try evaluate(page, arena, wait, "loupeAsk.mark")));
+        try stand.expectJson("[log.length, document.getElementById('field').value, typeof loupeAsk]", "[3,\"ab\",\"undefined\"]");
+    }
+    // The world can be there without it.
+    _ = try evaluate(page, arena, .init(page, .{}), "delete globalThis.loupeAsk");
+    try page.locator("#go").click(long);
+    _ = try evaluate(page, arena, .init(page, .{}), "delete globalThis.loupeAsk");
+    try (try nodeOf(page, "document.getElementById('go')")).click(long);
 }
 
 test "text goes into its field and nowhere else" {

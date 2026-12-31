@@ -977,30 +977,6 @@ pub const PageTools = struct {
             };
         }
 
-        /// Looks once whether the element could be acted on now, and scrolls to it.
-        fn isReady(self: Action, arena: Allocator, locator: loupe.Locator, patience: Patience, attempt: u32) !bool {
-            var request: loupe.locator.Request = .{ .op = .ready, .attempt = attempt };
-            switch (self.action) {
-                .click => request.action = .click,
-                .check => request.action = .check,
-                .uncheck => request.action = .uncheck,
-                .fill => {
-                    request.action = .{ .fill = self.value.? };
-                    request.value = self.value;
-                },
-                .select => {
-                    request.action = .{ .select = &.{} };
-                    request.values = try arena.dupe([]const u8, &.{self.value.?});
-                },
-                .press => return true,
-            }
-            // It is done if there is nothing to do, as for a box that is checked already.
-            return switch ((try locator.look(arena, patience, request)).status) {
-                .ready, .done => true,
-                else => false,
-            };
-        }
-
         fn run(self: Action, locator: loupe.Locator, options: loupe.locator.WaitOptions) !void {
             switch (self.action) {
                 .click => try locator.click(options),
@@ -1061,9 +1037,6 @@ pub const PageTools = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        // A key is not waited for, it needs neither rest nor a way for the mouse.
-        const needs_look = action.action != .press;
-        var is_ready = !needs_look;
         var attempt: u32 = 0;
         const patience: Patience = .init(&tab.page, .{ .timeout_ms = limit_ms });
         // Each try asks the page several times, and any answer can be late.
@@ -1071,22 +1044,14 @@ pub const PageTools = struct {
         defer tab.page.cutoff = .none;
         while (true) {
             _ = scratch_state.reset(.{ .retain_with_limit = SCRATCH_BYTES });
-            // Each time, and last of all when it is ready, because it can become something
-            // else while it is waited for.
+            // Each time, because it can become something else while it is waited for. The action
+            // looks once more, when it is ready.
             _ = try sighting.again(scratch);
             if (std.mem.eql(u8, was.role, "text") or std.mem.eql(u8, was.role, "document")) {
                 try tab.page.setProblem(try std.fmt.allocPrint(scratch, "{s} is a {s}, which is only there to be read", .{ text, was.role }));
                 return error.WrongElement;
             }
-            if (!is_ready) {
-                const is_there = action.isReady(scratch, locator, patience, attempt) catch |err| switch (err) {
-                    error.StaleNode => return stale(scratch, tab, text, tab.page.problem(), NOT_DONE),
-                    else => return err,
-                };
-                // When the time is up, the action itself says what is in the way.
-                is_ready = is_there or patience.isOver();
-                if (is_ready) continue;
-            } else if (action.run(locator, .{ .timeout_ms = 0, .check = .{ .context = &sighting, .look = Sighting.look } })) |_| {
+            if (action.run(locator, .{ .timeout_ms = 0, .attempt = attempt, .check = .{ .context = &sighting, .look = Sighting.look } })) |_| {
                 return;
             } else |err| switch (err) {
                 // Checking looks at the element after its click as well.
@@ -1097,7 +1062,6 @@ pub const PageTools = struct {
                 error.ElementNotClickable, error.ElementNotReady, error.OptionNotFound => if (patience.isOver()) return err,
                 else => return err,
             }
-            is_ready = !needs_look;
             attempt +|= 1;
             try host.checkStop();
             try patience.pause();

@@ -85,6 +85,9 @@ stays behind then, and `loupe.removeStaleProfiles` removes those that nobody use
 
 Dialogs are accepted, because the page would stand still until someone answers.
 
+Pages are drawn without the graphics card, so that they look the same on any machine. WebGL works all the same, with
+SwiftShader.
+
 `call` reaches what has no function of its own yet:
 
 ```zig
@@ -100,8 +103,8 @@ _ = try page.call(arena.allocator(), "Emulation.setEmulatedMedia", .{ .media = "
 ## Locators
 
 A locator names an element and looks for it again each time it is used. Actions wait until the element is there,
-visible, enabled, at rest and not covered, and scroll to it. Should the page change right before the press, the press is
-stopped and tried again, so that it does not land on something else.
+visible, enabled and not covered, and scroll to it. The mouse also waits until it is at rest. Should the page change right
+before the press, the press is stopped and tried again, so that it does not land on something else.
 
 ```zig
 try page.getByLabel("Email", .{}).fill("ada@example.com", .{});

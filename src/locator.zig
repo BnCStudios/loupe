@@ -23,6 +23,7 @@ const Io = std.Io;
 const Value = std.json.Value;
 const Loader = @import("page.zig").Loader;
 const Page = @import("page.zig").Page;
+const World = @import("page.zig").World;
 const integer = @import("connection.zig").integer;
 const member = @import("connection.zig").member;
 const string = @import("connection.zig").string;
@@ -36,9 +37,12 @@ const GRACE_MS: u32 = 10_000;
 /// Tries to reach the next document after a click that changed it.
 const FINISH_TRIES: usize = 40;
 /// The world that `locator.js` runs in, and what it calls to report a press.
-const world_name = "loupe";
+pub const world_name = "loupe";
 const binding_name = "loupeReport";
 const library = @embedFile("locator.js");
+/// What it is called there, once it is in a document.
+const library_name = "globalThis.loupeAsk";
+const next_guard = @embedFile("next_guard.js");
 
 pub const RoleOptions = struct {
     /// Accessible name. Null takes any.
@@ -78,6 +82,8 @@ pub const WaitOptions = struct {
     timeout_ms: ?u32 = null,
     /// For actions, another look at the element at the last moment.
     check: ?Check = null,
+    /// For actions, how many tries there were before, of who waits between them alone.
+    attempt: u32 = 0,
 };
 
 /// Asked when nothing is left to do but the press itself: after the mouse has moved over the
@@ -329,7 +335,7 @@ pub const Locator = struct {
         const wait: Wait = .init(self.page, options);
         const own_cutoff = limitCalls(self.page, wait);
         defer self.page.cutoff = own_cutoff;
-        var attempt: u32 = 0;
+        var attempt = options.attempt;
         while (true) : (attempt +|= 1) {
             _ = arena_state.reset(.retain_capacity);
             const reply: Reply = self.actOnce(arena_state.allocator(), wait, action, attempt, options.check) catch |err| switch (err) {
@@ -359,15 +365,6 @@ pub const Locator = struct {
     /// seen yet, or else one that says why nothing was pressed.
     fn actOnce(self: Locator, arena: Allocator, wait: Wait, action: Action, attempt: u32, last_look: ?Check) !Reply {
         const page = self.page;
-        var request: Request = .{ .op = .ready, .action = action, .attempt = attempt };
-        switch (action) {
-            .fill => |value| request.value = value,
-            .select => |values| request.values = values,
-            else => {},
-        }
-        const ready = try self.look(arena, wait, request);
-        if (ready.status != .ready) return ready;
-
         var bytes: [8]u8 = undefined;
         page.io.random(&bytes);
         const token = std.fmt.bytesToHex(bytes, .lower);
@@ -376,17 +373,19 @@ pub const Locator = struct {
         defer page.removeObserver(&watch);
         try page.post("Runtime.addBinding", .{ .name = binding_name, .executionContextName = world_name });
 
-        request.op = .start;
-        request.token = &token;
-        request.is_mouse = action.isMouse();
-        request.expires_ms = page.timeout_ms;
-        if (action == .press) request.key = action.press.key.name;
+        var request: Request = .{ .op = .start, .action = action, .attempt = attempt, .token = &token, .is_mouse = action.isMouse(), .expires_ms = page.timeout_ms };
+        switch (action) {
+            .fill => |value| request.value = value,
+            .select => |values| request.values = values,
+            .press => |own| request.key = own.key.name,
+            .click, .check, .uncheck => {},
+        }
         var input: Press = .{ .page = page, .wait = wait, .check = last_look, .request = request };
         errdefer input.abandon();
         if (!request.is_mouse) {
             if (last_look) |own| input.request.meant = try own.look(own.context, arena);
             // The focus alone can make the page go on to another one.
-            if (action != .select) try input.guardNextDocument(arena);
+            if (action != .select) try input.guardNextDocument();
         }
         const start = self.look(arena, wait, input.request) catch |err| {
             // The events of the element took the page away, but it was done before.
@@ -401,9 +400,9 @@ pub const Locator = struct {
         input.is_armed = true;
         if (request.is_mouse) {
             input.at = .{ .x = start.x, .y = start.y };
-            try input.guardNextDocument(arena);
+            try input.guardNextDocument();
         }
-        const is_sent = try input.send(arena, action);
+        const obstacle = try input.send(arena, action);
         const end = try input.finish(arena);
         // What the first press met counts, wherever the page is now.
         const outcome = watch.outcome orelse end.state;
@@ -413,7 +412,8 @@ pub const Locator = struct {
         }
         // A press into a frame is only seen in there.
         const is_lost = outcome == .missed or end.state == .missed or (outcome == .gone and !start.is_frame);
-        if (!is_sent or (is_lost and !end.is_filled)) return .{ .status = .wait, .reason = "the page changed right before the press" };
+        if (obstacle) |reason| return .{ .status = .wait, .reason = reason };
+        if (is_lost and !end.is_filled) return .{ .status = .wait, .reason = changed_before };
         switch (action) {
             .click, .press => {},
             .fill => {
@@ -461,6 +461,7 @@ pub const Locator = struct {
 };
 
 pub const between_pages = "the page is loading";
+const changed_before = "the page changed right before the press";
 
 /// The time that a wait may take.
 pub const Wait = struct {
@@ -527,7 +528,7 @@ const Point = struct { x: f64, y: f64 };
 
 /// What `locator.js` is asked. Null members are left out.
 pub const Request = struct {
-    op: enum { count, look, boxes, ready, start, hold, finish, guard, url },
+    op: enum { count, look, boxes, start, hold, finish, url },
     selector: ?WireSelector = null,
     /// Null takes the only match, and -1 the last one.
     index: ?i64 = null,
@@ -605,33 +606,70 @@ const Outcome = enum {
 
 /// Asks `locator.js` in the document that the page shows now.
 pub fn ask(page: *Page, arena: Allocator, wait: Wait, request: Request) !Reply {
-    return readReply(arena, try evaluate(page, arena, wait, try script(arena, request)));
+    const own_cutoff = limitCalls(page, wait);
+    defer page.cutoff = own_cutoff;
+    const json = try toJson(arena, request);
+    if (if (page.world) |world| world.has_library else false) {
+        const value = try evaluateIn(page, arena, try std.mem.concat(arena, u8, &.{ library_name ++ "?.(", json, ") ?? null" }));
+        // Null comes from a document that is new.
+        if (value != .null) return readReply(arena, value);
+    }
+    const value = try evaluateIn(page, arena, try std.mem.concat(arena, u8, &.{ "(" ++ library_name ++ " = ", library, ")(", json, ")" }));
+    if (page.world) |*world| world.has_library = true;
+    return readReply(arena, value);
 }
 
 /// As `ask`, about one node of the DOM.
 fn askNode(page: *Page, arena: Allocator, wait: Wait, request: Request, node: @FieldType(Selector, "node")) !Reply {
     const own_cutoff = limitCalls(page, wait);
     defer page.cutoff = own_cutoff;
-    const gone: Reply = .{ .status = .stale, .reason = "the page has no such node any more" };
-    const world = try openWorld(page, arena);
-    const found = callPage(page, arena, "DOM.resolveNode", .{ .backendNodeId = node.id, .objectGroup = world_name, .executionContextId = world }) catch |err| switch (err) {
-        error.BrowserRefused => return gone,
-        else => |e| return e,
-    };
+    while (true) {
+        const is_known = page.world != null;
+        const world = page.world orelse try openWorld(page, arena);
+        if (try askNodeIn(page, arena, world, request, node)) |reply| return reply;
+        // The world may have gone with its document, and the node be in the next one.
+        leaveWorld(page, world);
+        if (!is_known) return .{ .status = .stale, .reason = "the page has no such node any more" };
+    }
+}
+
+/// Null if the browser does not find the node, or the world.
+fn askNodeIn(page: *Page, arena: Allocator, world: World, request: Request, node: @FieldType(Selector, "node")) !?Reply {
+    const found_id = try page.send("DOM.resolveNode", .{ .backendNodeId = node.id, .objectGroup = world_name, .executionContextId = world.id });
     // Objects keep their nodes in memory. The whole group is no error when it has gone.
     defer page.post("Runtime.releaseObjectGroup", .{ .objectGroup = world_name }) catch {};
+    const tree_id = page.send("Page.getFrameTree", struct {}{}) catch |err| {
+        page.forget(found_id);
+        return err;
+    };
+    const found = receivePage(page, arena, found_id) catch |err| {
+        page.forget(tree_id);
+        return if (err == error.BrowserRefused or err == error.BetweenPages) null else err;
+    };
     // In another process the same number is another node. The object is not, so that the
     // page can go on after this.
-    const tree = try callPage(page, arena, "Page.getFrameTree", struct {}{});
+    const tree = try receivePage(page, arena, tree_id);
     if (!node.loader.eql(string(member(member(member(tree, "frameTree"), "frame"), "loaderId")) orelse return error.UnexpectedReply)) return .{ .status = .stale, .reason = "the page went on to another document" };
-    const reply = callPage(page, arena, "Runtime.callFunctionOn", .{
-        .functionDeclaration = library,
-        .executionContextId = world,
-        .arguments = .{ .{ .value = request }, .{ .objectId = string(member(member(found, "object"), "objectId")) orelse return error.UnexpectedReply } },
-        .returnByValue = true,
-        .awaitPromise = true,
-    }) catch |err| return if (err == error.BrowserRefused) gone else err;
-    return readReply(arena, try resultOf(page, reply));
+    const object = string(member(member(found, "object"), "objectId")) orelse return error.UnexpectedReply;
+    var has_library = world.has_library;
+    while (true) {
+        const reply = callPage(page, arena, "Runtime.callFunctionOn", .{
+            .functionDeclaration = if (has_library) "(...all) => " ++ library_name ++ "?.(...all) ?? null" else "(...all) => (" ++ library_name ++ " = " ++ library ++ ")(...all)",
+            .objectId = object,
+            .arguments = .{ .{ .value = request }, .{ .objectId = object } },
+            .returnByValue = true,
+            .awaitPromise = true,
+        }) catch |err| return if (err == error.BrowserRefused) null else err;
+        const value = try resultOf(page, reply);
+        if (value == .null and has_library) {
+            has_library = false;
+            continue;
+        }
+        if (page.world) |*own| if (own.id == world.id) {
+            own.has_library = true;
+        };
+        return try readReply(arena, value);
+    }
 }
 
 fn readReply(arena: Allocator, value: Value) !Reply {
@@ -645,13 +683,27 @@ fn readReply(arena: Allocator, value: Value) !Reply {
 pub fn evaluate(page: *Page, arena: Allocator, wait: Wait, expression: []const u8) !Value {
     const own_cutoff = limitCalls(page, wait);
     defer page.cutoff = own_cutoff;
-    const reply = try callPage(page, arena, "Runtime.evaluate", .{
-        .expression = expression,
-        .contextId = try openWorld(page, arena),
-        .returnByValue = true,
-        .awaitPromise = true,
-    });
-    return resultOf(page, reply);
+    return evaluateIn(page, arena, expression);
+}
+
+fn evaluateIn(page: *Page, arena: Allocator, expression: []const u8) !Value {
+    while (true) {
+        const is_known = page.world != null;
+        const world = page.world orelse try openWorld(page, arena);
+        const reply = callPage(page, arena, "Runtime.evaluate", .{
+            .expression = expression,
+            .contextId = if (world.name_len == 0) world.id else null,
+            .uniqueContextId = if (world.name_len == 0) null else world.name(),
+            .returnByValue = true,
+            .awaitPromise = true,
+        }) catch |err| {
+            // It went with its document, and nothing has run.
+            if (!is_known or err != error.BetweenPages or !isNoWorld(page.problem())) return err;
+            leaveWorld(page, world);
+            continue;
+        };
+        return resultOf(page, reply);
+    }
 }
 
 /// Lets all calls together take what is left of `wait`, and returns the limit that is to
@@ -662,10 +714,20 @@ fn limitCalls(page: *Page, wait: Wait) Io.Timeout {
     return own_cutoff;
 }
 
-/// The world of `locator.js` in the document that the page shows now.
-fn openWorld(page: *Page, arena: Allocator) !i64 {
-    const world = try callPage(page, arena, "Page.createIsolatedWorld", .{ .frameId = page.main_frame, .worldName = world_name });
-    return integer(member(world, "executionContextId")) orelse error.UnexpectedReply;
+/// Forgets a world, unless the page has another one by now.
+fn leaveWorld(page: *Page, world: World) void {
+    const now = page.world orelse return;
+    if (std.mem.eql(u8, now.name(), world.name())) page.world = null;
+}
+
+/// The world of `locator.js` in the document that the page shows now. `Page.world` is the
+/// same one from then on, if the browser said how it is called.
+fn openWorld(page: *Page, arena: Allocator) !World {
+    const made = try callPage(page, arena, "Page.createIsolatedWorld", .{ .frameId = page.main_frame, .worldName = world_name });
+    const id = integer(member(made, "executionContextId")) orelse return error.UnexpectedReply;
+    if (page.world) |world| if (world.id == id) return world;
+    page.world = null;
+    return .{ .id = id, .name_buffer = undefined, .name_len = 0 };
 }
 
 fn resultOf(page: *Page, reply: Value) !Value {
@@ -680,13 +742,16 @@ pub fn exceptionText(details: Value) []const u8 {
     return string(member(member(details, "exception"), "description")) orelse string(member(details, "text")) orelse "no reason given";
 }
 
-fn script(arena: Allocator, request: Request) Allocator.Error![]const u8 {
-    const json = try std.json.Stringify.valueAlloc(arena, request, .{ .emit_null_optional_fields = false });
-    return std.mem.concat(arena, u8, &.{ "(", library, ")(", json, ")" });
+fn toJson(arena: Allocator, request: Request) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, request, .{ .emit_null_optional_fields = false });
 }
 
 fn callPage(page: *Page, arena: Allocator, method: []const u8, params: anytype) !Value {
-    return page.call(arena, method, params) catch |err| {
+    return receivePage(page, arena, try page.send(method, params));
+}
+
+fn receivePage(page: *Page, arena: Allocator, id: u32) !Value {
+    return page.receive(arena, id) catch |err| {
         if (err == error.BrowserRefused and isBetweenPages(page.problem())) return error.BetweenPages;
         // The browser also holds commands back while the page is on its way to another one.
         if (err == error.Timeout) try page.setProblem("the page did not answer");
@@ -697,9 +762,14 @@ fn callPage(page: *Page, arena: Allocator, method: []const u8, params: anytype) 
 /// Whether the browser refused because the old page is gone and the next one is not
 /// there yet.
 fn isBetweenPages(problem: []const u8) bool {
-    return for ([_][]const u8{ "xecution context", "context with specified id", "navigated or closed", "No frame", "isolated world", "Promise was collected" }) |part| {
+    return isNoWorld(problem) or for ([_][]const u8{ "xecution context", "navigated or closed", "No frame", "isolated world", "Promise was collected" }) |part| {
         if (std.mem.find(u8, problem, part) != null) break true;
     } else false;
+}
+
+/// Whether the browser knows no such world, so that it did nothing there.
+fn isNoWorld(problem: []const u8) bool {
+    return std.mem.find(u8, problem, "context with specified id") != null or std.mem.find(u8, problem, "uniqueContextId not found") != null;
 }
 
 /// Hears what the guard in the page saw, also when that page is gone right after.
@@ -733,63 +803,86 @@ const Press = struct {
     request: Request,
     /// The script that guards the documents to come.
     script_id: ?[]const u8 = null,
+    /// The command that adds it, until its reply is read.
+    script_call: ?u32 = null,
     /// Whether some document may have a guard.
     is_armed: bool = false,
     is_down: bool = false,
 
     /// If the page goes on to another document now, the press must not reach that one.
-    fn guardNextDocument(self: *Press, arena: Allocator) !void {
-        var request = self.request;
-        request.op = .guard;
-        request.value = null;
-        request.point = self.at;
-        const source = try script(arena, request);
+    /// `awaitGuard` has to follow before it is sent.
+    fn guardNextDocument(self: *Press) !void {
+        const request = self.request;
+        const page = self.page;
+        const own = .{ .token = request.token, .is_mouse = request.is_mouse, .point = self.at, .expires_ms = request.expires_ms };
+        const source = try std.fmt.allocPrint(page.gpa, "({s})({f})", .{ next_guard, std.json.fmt(own, .{}) });
+        defer page.gpa.free(source);
         self.is_armed = true;
-        const made = try self.page.call(arena, "Page.addScriptToEvaluateOnNewDocument", .{ .source = source, .worldName = world_name });
-        self.script_id = string(member(made, "identifier")) orelse return error.UnexpectedReply;
+        self.script_call = try page.send("Page.addScriptToEvaluateOnNewDocument", .{ .source = source, .worldName = world_name });
     }
 
-    /// Returns false if nothing was pressed because the page went away before.
-    fn send(self: *Press, arena: Allocator, action: Action) !bool {
+    fn awaitGuard(self: *Press, arena: Allocator) !void {
+        const id = self.script_call orelse return;
+        self.script_call = null;
+        self.script_id = string(member(try self.page.receive(arena, id), "identifier")) orelse return error.UnexpectedReply;
+    }
+
+    /// Returns why nothing was pressed, or null if it was.
+    fn send(self: *Press, arena: Allocator, action: Action) !?[]const u8 {
         switch (action) {
             .click, .check, .uncheck => {
-                self.mouse(arena, "mouseMoved", 0) catch |err| return if (err == error.BetweenPages) false else err;
-                // Without a check the guard sees all by itself when the press arrives.
-                if (self.check != null and !try self.hold(arena)) return false;
+                const move = try self.mouse("mouseMoved", 0);
+                {
+                    errdefer self.page.forget(move);
+                    try self.awaitGuard(arena);
+                }
+                _ = receivePage(self.page, arena, move) catch |err| return if (err == error.BetweenPages) changed_before else err;
+                if (try self.hold(arena)) |reason| return reason;
                 self.is_down = true;
-                try self.mouse(arena, "mousePressed", 1);
-                try self.mouse(arena, "mouseReleased", 0);
+                const down = try self.mouse("mousePressed", 1);
+                const up = self.mouse("mouseReleased", 0) catch |err| {
+                    self.page.forget(down);
+                    return err;
+                };
                 self.is_down = false;
+                errdefer self.page.forget(up);
+                try self.awaitInput(arena, down);
+                try self.awaitInput(arena, up);
             },
             .fill => |value| {
-                if (!try self.hold(arena)) return false;
+                try self.awaitGuard(arena);
+                // What the page does about the new focus and selection comes first.
+                if (try self.hold(arena)) |reason| return reason;
                 if (value.len > 0) {
-                    _ = try callPage(self.page, arena, "Input.insertText", .{ .text = value });
+                    try self.awaitInput(arena, try self.page.send("Input.insertText", .{ .text = value }));
                 } else try self.chord(arena, Chord.parse("Delete").?);
             },
             .press => |own| {
-                if (!try self.hold(arena)) return false;
+                try self.awaitGuard(arena);
+                if (self.check != null) if (try self.hold(arena)) |reason| return reason;
                 try self.chord(arena, own);
             },
             .select => unreachable,
         }
-        return true;
+        return null;
     }
 
-    /// Returns whether the guard still stands in the page, and tells it what the element has
-    /// to be like.
-    fn hold(self: *Press, arena: Allocator) !bool {
+    /// The last word of the page before the press, which is also told what the element has to
+    /// be like. Null if the guard still stands and nothing is in the way. A single key does
+    /// without it if there is no check: the guard stops one that comes to something else.
+    fn hold(self: *Press, arena: Allocator) !?[]const u8 {
         var request = self.request;
         request.op = .hold;
         request.value = null;
         if (self.check) |own| request.meant = try own.look(own.context, arena);
-        const reply = ask(self.page, arena, self.wait, request) catch |err| return if (err == error.BetweenPages) false else err;
-        return reply.status == .ready;
+        const reply = ask(self.page, arena, self.wait, request) catch |err| return if (err == error.BetweenPages) changed_before else err;
+        return if (reply.status == .ready) null else reply.reason;
     }
 
-    fn mouse(self: *Press, arena: Allocator, kind: []const u8, buttons: u8) !void {
+    /// Returns the command, whose reply comes when the page has handled the event.
+    fn mouse(self: *Press, kind: []const u8, buttons: u8) !u32 {
         const is_move = std.mem.eql(u8, kind, "mouseMoved");
-        _ = try callPage(self.page, arena, "Input.dispatchMouseEvent", .{
+        return self.page.send("Input.dispatchMouseEvent", .{
             .type = kind,
             .x = self.at.?.x,
             .y = self.at.?.y,
@@ -799,28 +892,46 @@ const Press = struct {
         });
     }
 
+    /// When the page goes away because of the input, that is no error: what the guards saw
+    /// tells whether it arrived.
+    fn awaitInput(self: *Press, arena: Allocator, id: u32) !void {
+        _ = receivePage(self.page, arena, id) catch |err| if (err != error.BetweenPages) return err;
+    }
+
+    /// All keys are sent at once. The browser gives them to the page one after another.
     fn chord(self: *Press, arena: Allocator, own: Chord) !void {
+        var calls: [2 * Chord.modifiers.len + 2]u32 = undefined;
+        var count: usize = 0;
+        var read: usize = 0;
+        errdefer for (calls[read..count]) |id| self.page.forget(id);
         var held: u4 = 0;
         for (Chord.modifiers) |modifier| if (own.held & modifier.bit != 0) {
             held |= modifier.bit;
-            try self.key(arena, "rawKeyDown", modifier.key, held, null);
+            calls[count] = try self.key("rawKeyDown", modifier.key, held, null);
+            count += 1;
         };
-        const command = own.command();
-        try self.key(arena, if (own.key.text == null) "rawKeyDown" else "keyDown", own.key, held, command);
-        try self.key(arena, "keyUp", own.key, held, null);
+        calls[count] = try self.key(if (own.key.text == null) "rawKeyDown" else "keyDown", own.key, held, own.command());
+        count += 1;
+        calls[count] = try self.key("keyUp", own.key, held, null);
+        count += 1;
         var index = Chord.modifiers.len;
         while (index > 0) {
             index -= 1;
             const modifier = Chord.modifiers[index];
             if (own.held & modifier.bit == 0) continue;
             held &= ~modifier.bit;
-            try self.key(arena, "keyUp", modifier.key, held, null);
+            calls[count] = try self.key("keyUp", modifier.key, held, null);
+            count += 1;
+        }
+        while (read < count) {
+            read += 1;
+            try self.awaitInput(arena, calls[read - 1]);
         }
     }
 
-    fn key(self: *Press, arena: Allocator, kind: []const u8, own: Key, held: u4, command: ?[]const u8) !void {
+    fn key(self: *Press, kind: []const u8, own: Key, held: u4, command: ?[]const u8) !u32 {
         const commands = [_][]const u8{command orelse ""};
-        _ = try callPage(self.page, arena, "Input.dispatchKeyEvent", .{
+        return self.page.send("Input.dispatchKeyEvent", .{
             .type = kind,
             .key = own.name,
             .code = own.code,
@@ -861,6 +972,7 @@ const Press = struct {
         };
         var arena_state: std.heap.ArenaAllocator = .init(page.gpa);
         defer arena_state.deinit();
+        self.awaitGuard(arena_state.allocator()) catch {};
         if (self.is_down) page.post("Input.dispatchMouseEvent", .{ .type = "mouseReleased", .x = self.at.?.x, .y = self.at.?.y, .button = "left", .clickCount = 1 }) catch {};
         _ = self.finish(arena_state.allocator()) catch {};
     }
@@ -1075,14 +1187,14 @@ test "a locator is written as it was made" {
     }
 }
 
-test "a request is a call in JavaScript" {
+test "a request is JSON in JavaScript" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const text = try script(arena_state.allocator(), .{ .op = .ready, .selector = .of(.{ .text = .{ .text = "a\"\u{2028}" } }), .action = .{ .fill = "x" }, .value = "x" });
-    try testing.expectStringEndsWith(text, ")({\"op\":\"ready\",\"selector\":{\"text\":{\"text\":\"a\\\"\u{2028}\",\"exact\":false}},\"is_part\":false,\"action\":\"fill\",\"attempt\":0,\"value\":\"x\",\"is_mouse\":false,\"expires_ms\":0})");
+    const text = try toJson(arena_state.allocator(), .{ .op = .start, .selector = .of(.{ .text = .{ .text = "a\"\u{2028}" } }), .action = .{ .fill = "x" }, .value = "x" });
+    try testing.expectEqualStrings("{\"op\":\"start\",\"selector\":{\"text\":{\"text\":\"a\\\"\u{2028}\",\"exact\":false}},\"is_part\":false,\"action\":\"fill\",\"attempt\":0,\"value\":\"x\",\"is_mouse\":false,\"expires_ms\":0}", text);
 }
 
 test "only some refusals say that the page is changing" {
-    for ([_][]const u8{ "Cannot find context with specified id", "Execution context was destroyed.", "Inspected target navigated or closed", "No frame for given id found" }) |text| try testing.expect(isBetweenPages(text));
+    for ([_][]const u8{ "Cannot find context with specified id", "Execution context was destroyed.", "Inspected target navigated or closed", "No frame for given id found", "uniqueContextId not found" }) |text| try testing.expect(isBetweenPages(text));
     try testing.expect(!isBetweenPages("Invalid parameters"));
 }

@@ -38,5 +38,6 @@
         .{ .path = "clients/python/tools/make_sync.py", .category = .sdk, .reason = "writes the blocking client from the asyncio one, for a package that is worked on with only Python" },
         .{ .path = "mcp/tests/mixed.html", .category = .fixture, .reason = "the page that the tests of the MCP server open in a browser" },
         .{ .path = "src/locator.js", .category = .embedded_shim, .reason = "finds and checks elements inside the page, where a browser runs only JavaScript; embedded with @embedFile" },
+        .{ .path = "src/next_guard.js", .category = .embedded_shim, .reason = "stops a press inside the page that comes after the one it was for, where a browser runs only JavaScript; embedded with @embedFile" },
     },
 }
