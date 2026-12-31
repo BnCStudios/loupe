@@ -487,13 +487,16 @@ test "a report is not written over its tests, and only as a whole" {
     const text = "{\"tests\":[{\"name\":\"n\",\"steps\":[{\"method\":\"page.goto\",\"params\":{\"url\":\"http://a/\"}}]}]}";
     try tmp.dir.writeFile(io, .{ .sub_path = "spec.json", .data = text });
     try tmp.dir.createDir(io, "in", .default_dir);
-    // Windows needs a right for links that point.
-    if (builtin.os.tag != .windows) try tmp.dir.symLink(io, "spec.json", "link.json", .{});
-    try Io.Dir.hardLink(tmp.dir, "spec.json", tmp.dir, "hard.json", io, .{});
+    // Windows needs a right for links that point, and `Io` makes no others there.
+    const has_links = builtin.os.tag != .windows;
+    if (has_links) {
+        try tmp.dir.symLink(io, "spec.json", "link.json", .{});
+        try Io.Dir.hardLink(tmp.dir, "spec.json", tmp.dir, "hard.json", io, .{});
+    }
     var environ: Environ.Map = .init(testing.allocator);
     defer environ.deinit();
-    for ([_][]const u8{ "spec.json", "in/../spec.json", "hard.json", "link.json" }) |name| {
-        if (builtin.os.tag == .windows and std.mem.eql(u8, name, "link.json")) continue;
+    for ([_][]const u8{ "spec.json", "in/../spec.json", "hard.json", "link.json" }, 0..) |name, index| {
+        if (!has_links and index >= 2) continue;
         errdefer std.debug.print("{s}\n", .{name});
         const json = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, name }, 0);
         var out: Io.Writer.Allocating = .init(testing.allocator);

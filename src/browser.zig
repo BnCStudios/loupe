@@ -322,7 +322,10 @@ pub const Browser = struct {
         defer arena_state.deinit();
         // Such a context lives in memory. The databases of a new profile are written
         // through to the disk first, which held up the first request for seconds.
-        const made = try self.control.callToMake(arena_state.allocator(), .context, "Target.createBrowserContext", .{ .disposeOnDetach = true }, timeout);
+        // A browser with pipes ends with them. If it also has to dispose of a context then, the
+        // Chrome of macOS never comes to an end.
+        const outlives = self.control.transport == .websocket;
+        const made = try self.control.callToMake(arena_state.allocator(), .context, "Target.createBrowserContext", .{ .disposeOnDetach = outlives }, timeout);
         const id = connection.string(connection.member(made, "browserContextId")) orelse return error.UnexpectedReply;
         errdefer self.dispose(id);
         return self.gpa.dupe(u8, id);
@@ -860,7 +863,7 @@ const FakeBrowser = struct {
 
 /// Gives a context after a while, and never a page in it.
 fn answerSlowly(fake: *FakeBrowser, pause_ms: i64) anyerror!void {
-    try testing.expect(std.mem.find(u8, try fake.loop.hear(), "Target.createBrowserContext") != null);
+    try testing.expect(std.mem.find(u8, try fake.loop.hear(), "\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":false}") != null);
     try testing.io.sleep(.fromMilliseconds(pause_ms), .awake);
     try fake.loop.write("{\"id\":1,\"result\":{\"browserContextId\":\"C\"}}\x00");
     try testing.expect(std.mem.find(u8, try fake.loop.hear(), "Target.createTarget") != null);
