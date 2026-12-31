@@ -515,6 +515,12 @@
     // event, so what counts is whether anything happened in the part that is meant.
     const changes = request.action === "fill" && !isTyped(target) ? new MutationObserver(() => (guard.has_change = true)) : null;
     changes?.observe(world.target, { childList: true, characterData: true, subtree: true });
+    // What `hold` waits for: the element of a click rests while the mouse is on its way to it,
+    // or the page has heard of its new selection. After a key, Chrome holds such events back
+    // until the next frame, and a task with them, but not the commands that come to us.
+    let rest = true;
+    if (request.is_mouse && request.attempt === 0) rest = isStill(target, 1);
+    else if (request.action === "fill") rest = scheduler.postTask(() => true);
     const guard = {
       token: request.token,
       state: "armed",
@@ -529,8 +535,7 @@
       has_input: false,
       has_change: false,
       point,
-      /// Whether the element rests while the mouse is on its way to it.
-      rest: request.is_mouse && request.attempt === 0 ? isStill(target, 1) : true,
+      rest,
       /// Whether what is meant took some input. An editor may have put another element in
       /// its place.
       hasTaken: () => (changes && world.target.isConnected ? guard.has_change || changes.takeRecords().length > 0 : guard.has_input),
@@ -576,9 +581,9 @@
     const { guard } = world;
     const isMine = () => world.guard === guard && guard?.token === request.token && !guard.is_next;
     if (!isMine()) return { status: "wait", reason: CHANGING };
+    if (!(await guard.rest)) return { status: "wait", reason: MOVING };
+    if (!isMine()) return { status: "wait", reason: CHANGING };
     if (request.is_mouse) {
-      if (!(await guard.rest)) return { status: "wait", reason: MOVING };
-      if (!isMine()) return { status: "wait", reason: CHANGING };
       const reason = whyNotReady(world.target) ?? aim(world.target).reason;
       if (reason) return { status: "wait", reason };
     }

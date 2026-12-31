@@ -872,6 +872,15 @@ test "text goes into its field and nowhere else" {
         try testing.expectError(error.ElementNotReady, page.locator("#c").fill(text, short));
         try stand.expectJson("$('c').textContent", "\"old\"");
     }
+    // Also after a key: Chrome holds the events of the page back then until the next frame, but
+    // not what we ask.
+    for (0..20) |_| {
+        try stand.show("<div id=c contenteditable>old</div><p id=a></p>", collapse ++ "Infinity; $('c').addEventListener('keyup', () => { $('a').textContent = 'new';" ++
+            "requestAnimationFrame(() => { const end = performance.now() + 60; while (performance.now() < end); }) })");
+        try page.locator("#c").press("ArrowLeft", long);
+        try testing.expectError(error.ElementNotReady, page.locator("#c").fill("new", .{ .timeout_ms = 1 }));
+        try stand.expectJson("$('c').textContent", "\"old\"");
+    }
     // Neither are spaces that are shown, but those between the blocks of an editor are not.
     for ([_][]const u8{ "<div id=c contenteditable style='white-space:pre'>  </div>", "<div id=c contenteditable>&nbsp;&nbsp;</div>" }) |html| {
         try stand.show(html, collapse ++ "Infinity");
