@@ -62,6 +62,28 @@ pub const Loader = struct {
     }
 };
 
+/// A world of `locator.js` in one document. The number of a context is given again by each
+/// process of the browser, and only `name` is the name of no other one.
+pub const World = struct {
+    id: i64,
+    name_buffer: [64]u8,
+    name_len: usize,
+    /// Whether `locator.js` is there already.
+    has_library: bool = false,
+
+    pub fn name(self: *const World) []const u8 {
+        return self.name_buffer[0..self.name_len];
+    }
+
+    /// Null if the name is none that can be kept.
+    fn of(id: i64, own_name: []const u8) ?World {
+        var self: World = .{ .id = id, .name_buffer = undefined, .name_len = own_name.len };
+        if (own_name.len == 0 or own_name.len > self.name_buffer.len) return null;
+        @memcpy(self.name_buffer[0..own_name.len], own_name);
+        return self;
+    }
+};
+
 /// One use of `Page.startNavigation`.
 pub const Navigation = struct { number: u32 };
 
@@ -93,6 +115,8 @@ pub const Page = struct {
     main_frame: []u8 = &.{},
     /// Of the document that the main frame shows, as far as that was read.
     loader: Loader = .{},
+    /// The last world of `locator.js` in the main frame that was heard of. It may have gone.
+    world: ?World = null,
     /// What `startNavigation` began last.
     started: Started = .{},
     /// Documents that the main frame showed since `navigate` began.
@@ -470,6 +494,25 @@ pub const Page = struct {
         return self.session.call(arena, method, params, try self.endOf(milliseconds(self.io, self.timeout_ms)), self);
     }
 
+    /// The first half of `call`, so that the next command need not wait for this one. The
+    /// browser takes them in their order. `receive` or `forget` has to follow.
+    pub fn send(self: *Page, method: []const u8, params: anytype) !u32 {
+        if (self.is_crashed) return error.PageCrashed;
+        return self.session.begin(method, params, try self.endOf(milliseconds(self.io, self.timeout_ms)), self);
+    }
+
+    /// The second half of `call`.
+    pub fn receive(self: *Page, arena: Allocator, id: u32) !Value {
+        errdefer self.forget(id);
+        if (self.is_crashed) return error.PageCrashed;
+        return self.session.wait(arena, id, try self.endOf(milliseconds(self.io, self.timeout_ms)), self);
+    }
+
+    /// Lets go of a command whose reply does not matter any more.
+    pub fn forget(self: *Page, id: u32) void {
+        self.session.connection.forget(id);
+    }
+
     /// Sends a command without waiting for its reply. `failedPosts` counts those that
     /// the browser refused.
     pub fn post(self: *Page, method: []const u8, params: anytype) !void {
@@ -577,6 +620,9 @@ pub const Page = struct {
             @"Page.lifecycleEvent",
             @"Runtime.consoleAPICalled",
             @"Runtime.exceptionThrown",
+            @"Runtime.executionContextCreated",
+            @"Runtime.executionContextDestroyed",
+            @"Runtime.executionContextsCleared",
         };
         switch (std.meta.stringToEnum(Event, method) orelse return) {
             .@"Inspector.targetCrashed" => {
@@ -613,6 +659,17 @@ pub const Page = struct {
                 if (!self.hasRoomForError()) return;
                 try self.addError(.page_error, try describeException(self.error_arena.allocator(), details), string(member(details, "url")) orelse "");
             },
+            .@"Runtime.executionContextCreated" => {
+                const context = member(params, "context");
+                if (!std.mem.eql(u8, string(member(context, "name")) orelse return, locators.world_name)) return;
+                if (!std.mem.eql(u8, string(member(member(context, "auxData"), "frameId")) orelse return, self.main_frame)) return;
+                self.world = .of(connections.integer(member(context, "id")) orelse return, string(member(context, "uniqueId")) orelse "");
+            },
+            .@"Runtime.executionContextDestroyed" => {
+                const world = self.world orelse return;
+                if (std.mem.eql(u8, string(member(params, "executionContextUniqueId")) orelse return, world.name())) self.world = null;
+            },
+            .@"Runtime.executionContextsCleared" => self.world = null,
             .@"Log.entryAdded" => {
                 const entry = member(params, "entry");
                 if (!std.mem.eql(u8, string(member(entry, "level")) orelse return, "error")) return;
@@ -771,6 +828,31 @@ test "errors that are only counted take no memory" {
     for (0..10_000) |index| try page.handleEvent(events[index % events.len][0], events[index % events.len][1]);
     try testing.expectEqual(capacity, page.error_arena.queryCapacity());
     try testing.expectEqual(10_000, page.errors_dropped);
+}
+
+test "a world is that of the document in the main frame, until it goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var main_frame = "F".*;
+    var page: Page = .{ .gpa = testing.allocator, .io = testing.io, .session = undefined, .timeout_ms = 1, .main_frame = &main_frame, .error_arena = .init(testing.allocator) };
+    const created = "Runtime.executionContextCreated";
+    const own = "{\"context\":{\"id\":3,\"uniqueId\":\"3.1\",\"name\":\"loupe\",\"auxData\":{\"frameId\":\"F\"}}}";
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ created, "{\"context\":{\"id\":1,\"uniqueId\":\"1.1\",\"name\":\"\",\"auxData\":{\"frameId\":\"F\"}}}", null },
+        .{ created, "{\"context\":{\"id\":2,\"uniqueId\":\"2.1\",\"name\":\"loupe\",\"auxData\":{\"frameId\":\"G\"}}}", null },
+        .{ created, own, "3.1" },
+        .{ "Runtime.executionContextDestroyed", "{\"executionContextId\":3,\"executionContextUniqueId\":\"3.7\"}", "3.1" },
+        .{ "Runtime.executionContextDestroyed", "{\"executionContextId\":3,\"executionContextUniqueId\":\"3.1\"}", null },
+        .{ created, own, "3.1" },
+        .{ "Runtime.executionContextsCleared", "{}", null },
+        .{ created, own, "3.1" },
+        .{ created, "{\"context\":{\"id\":3,\"uniqueId\":\"" ++ @as([65]u8, @splat('4')) ++ "\",\"name\":\"loupe\",\"auxData\":{\"frameId\":\"F\"}}}", null },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try page.handleEvent(case[0], try std.json.parseFromSliceLeaky(Value, arena, case[1], .{}));
+        if (case[2]) |name| try testing.expectEqualStrings(name, page.world.?.name()) else try testing.expectEqual(null, page.world);
+    }
 }
 
 test "console arguments and exceptions become text" {

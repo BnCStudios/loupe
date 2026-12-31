@@ -399,6 +399,9 @@ const fixed_args = [_][]const u8{
     // WebGL without a graphics card.
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
+    // But only for that. Without a card, the page itself is drawn much sooner without WebGL,
+    // whose start also held the page up for as long as a second.
+    "--disable-gpu-compositing",
 };
 
 /// Kills Chromium if it is still there, and ends the task that reads its stderr. On

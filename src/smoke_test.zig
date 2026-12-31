@@ -223,6 +223,30 @@ test "the viewport sets the size of a screenshot" {
     }
 }
 
+test "WebGL draws without a graphics card, and what it draws is in a screenshot" {
+    var stand: Stand = try .init();
+    defer stand.deinit();
+    try stand.goTo("/");
+    try stand.page.setViewport(200, 100, 1);
+    try stand.expect(
+        \\(async () => {
+        \\  document.body.innerHTML = "<canvas id=c width=200 height=100 style='display:block'></canvas>";
+        \\  const gl = document.getElementById("c").getContext("webgl2");
+        \\  gl.clearColor(0, 1, 0, 1);
+        \\  gl.clear(gl.COLOR_BUFFER_BIT);
+        \\  const pixel = new Uint8Array(4);
+        \\  gl.readPixels(5, 5, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        \\  for (let count = 0; count < 2; count++) await new Promise(requestAnimationFrame);
+        \\  return [...pixel];
+        \\})()
+    , "[0,255,0,255]");
+    const png = try stand.page.screenshotPng();
+    defer testing.allocator.free(png);
+    var picture = (try loupe.png.Picture.read(testing.allocator, png)).?;
+    defer picture.deinit(testing.allocator);
+    for ([_][2]usize{ .{ 3, 3 }, .{ 100, 50 }, .{ 196, 96 } }) |at| try testing.expectEqualSlices(u8, &.{ 0, 255, 0 }, &picture.at(at[0], at[1]));
+}
+
 test "a page that crashes is an error and not a wait" {
     var stand: Stand = try .init();
     defer stand.deinit();

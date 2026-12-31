@@ -331,6 +331,17 @@ test "an element that turns into another one while it is waited for is not press
     , &.{ "StaleRef", "ok[\"Save\"]", "ElementNotClickable" });
 }
 
+test "an element is scrolled to another place when the first one is covered" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    try stand.expect(
+        \\let s = show("<div style='position:fixed;top:0;left:0;right:0;height:80%'></div><button style='margin-top:3000px'>Save</button><div style='height:5000px'></div>")
+        \\click(s, at(s, "Save"))
+        \\return js("log")
+    , "[\"Save\"]");
+}
+
 test "a node that turns into another one right before the press is not pressed" {
     var stand: Stand = undefined;
     try stand.init();

@@ -320,23 +320,23 @@
     return { reason };
   };
 
-  /// Waits for the next animation frame, and says whether there was one. They can stop in
-  /// a tab that is not in front.
+  /// Waits until the next animation frame is over, with all that the page does in it, and
+  /// says whether there was one. They can stop in a tab that is not in front.
   const frame = () =>
     new Promise((done) => {
       const timer = setTimeout(done, FRAME_MS, false);
       requestAnimationFrame(() => {
         clearTimeout(timer);
-        done(true);
+        scheduler.postTask(() => done(true), { priority: "user-blocking" });
       });
     });
-  const isStill = async (element) => {
+  const isStill = async (element, frames) => {
     const box = () => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return [x, y, width, height].join();
     };
     const first = box();
-    for (let count = 0; count < 2; count++) {
+    for (let count = 0; count < frames; count++) {
       const isShowing = await frame();
       if (box() !== first) return false;
       // An animation stands where it is for some frames before it runs, and as long as
@@ -397,34 +397,6 @@
       return { status: "value", reason: `${describe(element)} does not take '${request.value}'` };
     if (request.action === "select" && !element.multiple && request.values.length !== 1) return { status: "value", reason: `${describe(element)} takes one option` };
     return null;
-  };
-
-  /// Waits a few frames, and says whether the element is ready. Changes nothing but
-  /// the position of the page.
-  const ready = async () => {
-    const found = pick();
-    if (found.status !== "ok") return found;
-    // The text of a label stands for its control, except for the mouse.
-    const { element: named } = found;
-    const element = request.action !== "click" && named.localName === "label" && named.control ? named.control : named;
-    const settled = settle(element);
-    if (settled) return settled;
-    const before = whyNotReady(element);
-    if (before) return { status: "wait", reason: before };
-    // A key needs no way for the mouse.
-    if (request.action !== "press") {
-      if (aim(element).reason) {
-        // What is fixed at one side of the view can cover some places and not others.
-        const block = ["center", "end", "start", "nearest"][request.attempt] ?? "center";
-        element.scrollIntoView({ block, inline: "center", behavior: "instant" });
-      }
-      if (!(await isStill(element))) return { status: "wait", reason: "it is moving" };
-    }
-    const after = whyNotReady(element) ?? (request.action === "press" ? null : aim(element).reason);
-    if (after) return { status: "wait", reason: after };
-    world.target = element;
-    world.named = named;
-    return { status: "ready" };
   };
 
   // The guard. Between a check and the press that follows it, the page can replace, move
@@ -509,17 +481,15 @@
   /// Whether what was found is `target` itself, or a label that is still in the page and for it.
   const isNamed = (target) => world.named === target || Boolean(world.named?.isConnected && world.named.control === target);
 
-  /// `target` is null in a document that came after the check, where every press is wrong.
   const arm = (target, point) => {
     world.guard?.disarm();
     // A key can click as well.
-    const types = request.is_mouse ? MOUSE_EVENTS : target ? [...KEY_EVENTS, "click"] : KEY_EVENTS;
+    const types = request.is_mouse ? MOUSE_EVENTS : [...KEY_EVENTS, "click"];
     const unshield = point && !point.hit.matches(FRAMES) ? shieldFrames() : () => {};
-    const at = point ?? request.point;
     const isRight = (event) => {
       unshield();
       const hit = event.composedPath()[0];
-      if (!target?.isConnected || !(hit instanceof Element) || isDisabled(target) || !belongs(hit, target) || !isNamed(world.target)) return false;
+      if (!target.isConnected || !(hit instanceof Element) || isDisabled(target) || !belongs(hit, target) || !isNamed(world.target)) return false;
       // The event is about the whole editor, whatever part of it is meant.
       if (request.action === "fill" && !isTyped(target) && !isSelected(world.target)) return false;
       if (!request.is_mouse) return true;
@@ -543,21 +513,29 @@
     };
     // The text can still go to another part of an editor, for all of which there is one
     // event, so what counts is whether anything happened in the part that is meant.
-    const changes = request.action === "fill" && target && !isTyped(target) ? new MutationObserver(() => (guard.has_change = true)) : null;
+    const changes = request.action === "fill" && !isTyped(target) ? new MutationObserver(() => (guard.has_change = true)) : null;
     changes?.observe(world.target, { childList: true, characterData: true, subtree: true });
+    // What `hold` waits for: the element of a click rests while the mouse is on its way to it,
+    // or the page has heard of its new selection. After a key, Chrome holds such events back
+    // until the next frame, and a task with them, but not the commands that come to us.
+    let rest = true;
+    if (request.is_mouse && request.attempt === 0) rest = isStill(target, 1);
+    else if (request.action === "fill") rest = scheduler.postTask(() => true);
     const guard = {
       token: request.token,
       state: "armed",
-      is_next: target === null,
+      /// Only that of `next_guard.js` is in a document that came after the check.
+      is_next: false,
       /// Whether it is about one node, and not about whatever a selector finds.
       is_node: node != null,
       /// What a label is for.
-      control: target?.control,
+      control: target.control,
       meant: request.meant,
       has_click: false,
       has_input: false,
       has_change: false,
-      point: at,
+      point,
+      rest,
       /// Whether what is meant took some input. An editor may have put another element in
       /// its place.
       hasTaken: () => (changes && world.target.isConnected ? guard.has_change || changes.takeRecords().length > 0 : guard.has_input),
@@ -571,7 +549,7 @@
     };
     const onEvent = (event) => {
       if (!event.isTrusted) return;
-      if (request.is_mouse && Math.hypot(event.clientX - at.x, event.clientY - at.y) > 1.5) return;
+      if (request.is_mouse && Math.hypot(event.clientX - point.x, event.clientY - point.y) > 1.5) return;
       if (guard.state === "armed" && FIRST_EVENTS.includes(event.type)) {
         const isGood = isRight(event) && isMeant(world.named, guard.meant);
         if (isGood && !isDeciding(event)) return;
@@ -585,9 +563,7 @@
         else if (event.type === "input") guard.has_input = true;
         else if (event.type === "click") guard.has_click = true;
       }
-      // A later document can get the end of a press alone: an earlier one had the start, or
-      // Chrome dropped it because nothing was painted yet. It says nothing about the press.
-      if (guard.state !== "missed" && guard.state !== "cut" && !guard.is_next) return;
+      if (guard.state !== "missed" && guard.state !== "cut") return;
       event.stopImmediatePropagation();
       // Without this one there would be no `mousedown`, whose default is to move the focus.
       if (event.type !== "pointerdown") event.preventDefault();
@@ -598,10 +574,19 @@
   };
 
   const CHANGED = "it changed right before the press";
+  const CHANGING = "the page is changing";
+  const MOVING = "it is moving";
   /// The last word before the press. What the element has to be like can be known only now.
-  const hold = () => {
+  const hold = async () => {
     const { guard } = world;
-    if (guard?.token !== request.token || guard.is_next) return { status: "wait", reason: "the page is changing" };
+    const isMine = () => world.guard === guard && guard?.token === request.token && !guard.is_next;
+    if (!isMine()) return { status: "wait", reason: CHANGING };
+    if (!(await guard.rest)) return { status: "wait", reason: MOVING };
+    if (!isMine()) return { status: "wait", reason: CHANGING };
+    if (request.is_mouse) {
+      const reason = whyNotReady(world.target) ?? aim(world.target).reason;
+      if (reason) return { status: "wait", reason };
+    }
     if (!isNamed(world.target)) return { status: "wait", reason: CHANGED };
     guard.meant = request.meant;
     return { status: "ready" };
@@ -687,17 +672,42 @@
     return tell(element);
   };
 
-  /// Looks once more at the element of `ready`, and then acts on it, or arms the guard for
-  /// the input that follows. Nothing of the page runs in between.
-  const start = () => {
-    const element = world.target;
-    if (!element) return { status: "wait", reason: "the page is changing" };
-    if (!isNamed(element) || !isMeant(world.named, request.meant)) return { status: "wait", reason: CHANGED };
+  /// Looks whether the element is ready, and then acts on it, or arms the guard for the input
+  /// that follows. The page runs in between only when a first try has failed: the mouse then
+  /// waits until the element rests, which `hold` finds out otherwise.
+  const start = async () => {
+    const found = pick();
+    if (found.status !== "ok") return found;
+    // The text of a label stands for its control, except for the mouse.
+    const { element: named } = found;
+    const element = request.action !== "click" && named.localName === "label" && named.control ? named.control : named;
     const settled = settle(element);
     if (settled) return settled;
-    const point = request.action === "press" ? {} : aim(element);
-    const reason = whyNotReady(element) ?? point.reason;
-    if (reason) return { status: "wait", reason };
+    const before = whyNotReady(element);
+    if (before) return { status: "wait", reason: before };
+    // A key needs no way for the mouse.
+    let point = {};
+    if (request.action !== "press") {
+      point = aim(element);
+      if (point.reason) {
+        // What is fixed at one side of the view can cover some places and not others.
+        const block = ["center", "end", "start", "nearest"][request.attempt] ?? "center";
+        element.scrollIntoView({ block, inline: "center", behavior: "instant" });
+        point = aim(element);
+      }
+    }
+    world.target = element;
+    world.named = named;
+    if (request.is_mouse && request.attempt > 0) {
+      if (!(await isStill(element, 2))) return { status: "wait", reason: MOVING };
+      const changed = settle(element);
+      if (changed) return changed;
+      const after = whyNotReady(element);
+      if (after) return { status: "wait", reason: after };
+      point = aim(element);
+    }
+    if (point.reason) return { status: "wait", reason: point.reason };
+    if (!isNamed(element) || !isMeant(named, request.meant)) return { status: "wait", reason: CHANGED };
     if (request.action === "fill") return startFill(element);
     if (request.action === "select") return select(element);
     if (request.action === "press") {
@@ -786,17 +796,12 @@
       return look();
     case "boxes":
       return boxes();
-    case "ready":
-      return ready();
     case "start":
       return start();
     case "hold":
       return hold();
     case "finish":
       return finish();
-    case "guard":
-      if (top === self) arm(null, null);
-      return;
     case "url":
       return { status: "ok", text: location.href };
   }
