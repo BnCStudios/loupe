@@ -37,11 +37,12 @@ How the browser is started is for the command line, and not for scripts:
 | `--no-sandbox` | as root and in containers, and only for pages that you trust |
 | `--profile-dir DIR` | where profiles are made and removed again; else the temporary directory |
 | `--max-snapshot-tokens N` | most tokens of each `page.snapshot` and `page.changes`, see [Limits of an answer](#limits-of-an-answer) |
-| `--pipe` | talk to Chromium over pipes, so that no port is open |
+| `--pipe` | does nothing any more: Chromium is always talked to over pipes, so that no port is open |
 | `--warm` | start Chromium at once, so that the first `session.open` is fast |
 
 Chromium starts with the first session. It is gone, with its profile, when stdin ends or on `SIGTERM`, `SIGINT` and
-`SIGHUP`. A script that runs when stdin ends has ten more seconds.
+`SIGHUP`. A script that runs when stdin ends has ten more seconds. When the server itself is killed, Chromium ends as well, and
+the next server with the same `--profile-dir` removes the profile. It leaves those alone that another server uses.
 
 With `--warm` Chromium starts with the server, in the background, together with one empty session that the first
 `session.open` gets. The server answers meanwhile, and a `session.open` that comes too early waits for that same start. Only
@@ -137,9 +138,12 @@ counts as in the window by where it is, also when the box hides it.
 whose parent is missing belongs to the nearest one above.
 
 A node that is missing was not seen, so that its ref is refused at that revision. `page.changes` without a limit takes that of
-`base`. The nodes that come or go with another limit are in `upsert` and `removed`, so that what you put together is still
+`base`, also when that revision is not kept any more. The nodes that come or go with another limit are in `upsert` and `removed`, so that what you put together is still
 exactly the snapshot of `revision`. If the changes have no room, the answer is `full`. A limit that has no room for even an empty
-answer is `InvalidArguments`, and the message says the least that has.
+answer is `InvalidArguments`, and the message says the least that has, or that `--max-snapshot-tokens` is too small for it.
+
+`url` and `title` end with `…` when they are cut: `url` after 2000 bytes, `title` after 300, and each after an eighth of the
+limit. All of the `url` is compared, so that another one is another revision. `page.eval` with `location.href` gives all of it.
 
 Without any limit nothing is left out before 2000 nodes or 256 KiB of text, and the JSON of that can be longer still. A script
 that returns more than 256 KiB of JSON gets `ResultTooLarge` instead of a result. So up to that much, which is about 131000
@@ -196,6 +200,8 @@ What is not the same for all arms:
 
 - `loupe-script` makes fewer calls, and what it reads does not go back over stdio.
 - A snapshot of loupe ends after 2000 nodes. That is about 330 of the 500 rows, and Bloodwright sends all of them.
+- Of each node the arms of loupe send `ref`, `role`, `name` and `value`, without `parent`, `after`, `states` and `attributes`.
+  Bloodwright sends its snapshot as its tool gives it. This favors loupe on large pages.
 - loupe types a text with one press after the other, each of which looks for the element again. Bloodwright has a tool for it.
 - A script that reads a text gets it from `innerText`, and Bloodwright has a tool for it.
 - The specs of `runner-40` do the same steps, but count the entries of a list in a JavaScript expression with `loupe test`.

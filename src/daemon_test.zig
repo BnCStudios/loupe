@@ -770,6 +770,8 @@ test "a benchmark of browsers that were started in all three ways" {
         "--scenario",                                                         "navigate",
         "--scenario",                                                         "fetch",
         "--transport",                                                        "pipe",
+        // Several browsers start at once, which took a cold machine more than half a minute.
+        "--timeout",                                                          "90000",
         "--no-sandbox",                                                       "--json",
         try std.fmt.allocPrintSentinel(arena, "{s}/report.json", .{root}, 0),
     }, &out.writer, &log.writer);

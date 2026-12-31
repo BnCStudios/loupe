@@ -13,7 +13,7 @@ const usage =
     \\  --chrome PATH       the Chromium to start; else CHROME, or the first one found
     \\  --no-sandbox        needed as root and in containers; only for pages that you trust
     \\  --profile-dir DIR   where profiles are made, and removed again; else the temporary directory
-    \\  --pipe              talk to Chromium over pipes, so that no port is open
+    \\  --pipe              does nothing: Chromium is always talked to over pipes
     \\  --warm              start Chromium at once, so that the first session.open is fast
     \\  --max-snapshot-tokens N
     \\                      most tokens of each snapshot, where 2 bytes of JSON count as one
@@ -35,6 +35,9 @@ pub fn main(init: std.process.Init) !u8 {
     var launch: loupe.LaunchOptions = .{
         .profile_parent = try std.fs.path.join(arena, &.{ temporary(init.environ_map), "loupe-mcp" }),
         .log = errors,
+        // One with an open port would go on when the server is killed.
+        .transport = .pipe,
+        .is_tied = true,
     };
     var is_warm = false;
     var max_snapshot_tokens: ?u32 = null;
@@ -65,7 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
                 max_snapshot_tokens = count;
             },
             .@"--no-sandbox" => launch.has_no_sandbox = true,
-            .@"--pipe" => launch.transport = .pipe,
+            .@"--pipe" => {},
             .@"--warm" => is_warm = true,
             .@"--version", .@"--help" => {
                 if (flag == .@"--help") try out.writeAll(usage) else try out.print("loupe-mcp {s}\n", .{loupe_mcp.version});
@@ -76,6 +79,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     catchSignals();
+    // Those of servers that were killed. Nobody has to wait for that.
+    var cleaning = try io.concurrent(loupe.removeStaleProfiles, .{ init.gpa, io, launch.profile_parent });
+    defer cleaning.cancel(io) catch {};
     var host: loupe_mcp.Host = .init(init.gpa, io, init.environ_map, .{ .launch = launch, .stop = &is_told_to_stop, .max_snapshot_tokens = max_snapshot_tokens });
     defer host.deinit();
     if (is_warm) host.warm();

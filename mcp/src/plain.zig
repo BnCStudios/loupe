@@ -514,7 +514,10 @@ pub const Plain = struct {
             \\  const isOdd = document.designMode !== "off" || document.fullscreenElement !== null
             \\    || document.querySelector("input[type=checkbox i]:indeterminate") !== null
             \\    || [...document.querySelectorAll("input:invalid, textarea:invalid, select:invalid")].some(isWrong)
-            \\    || [...document.querySelectorAll("select, option")].some((own) => getComputedStyle(own).appearance === "base-select" || getComputedStyle(own).textTransform !== "none")
+            \\    || [...document.querySelectorAll("select, option")].some((own) => {{
+            \\      const style = getComputedStyle(own);
+            \\      return style.appearance === "base-select" || style.textTransform !== "none" || (own.localName === "option" && (style.display === "none" || style.visibility !== "visible"));
+            \\    }})
             \\    || asked.some((index) => all[index] === undefined || getComputedStyle(all[index]).display !== "none");
             \\  return [isOdd, all.length, document.hasFocus(), isShown ? Array.prototype.indexOf.call(all, active) : -1];
             \\}})({f})

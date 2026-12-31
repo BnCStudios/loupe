@@ -4,6 +4,7 @@
 //! All files are checked before anything runs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Io = std.Io;
@@ -34,13 +35,15 @@ pub const usage = std.fmt.comptimePrint(
     \\  --profile-dir DIR  where profiles are made and removed again (default: the temporary
     \\                     directory)
     \\  --timeout MS       limit for each test (default: 30000)
-    \\  --json FILE        write a report as well
+    \\  --json FILE        write a report as well, also when no browser starts; it replaces the file
+    \\                     only when it is complete, and must not be one of the SPEC files
     \\
     \\A file is {{"tests":[{{"name":"...","steps":[{{"method":"...","params":{{...}}}}]}}]}}.
     \\A step is a method of loupe --pipe that acts on a page, waits or expects, such as
     \\page.goto, locator.click or expect.text, with its params but for the page.
     \\
-    \\Exit code: 0 if all tests passed, 1 if one failed, 2 if the arguments or a file are wrong.
+    \\Exit code: 0 if all tests passed, 1 if one failed or the browser kept something of them, 2 if
+    \\the arguments or a file are wrong.
     \\
 , .{ runner.MAX_WORKERS, MAX_DEFAULT_WORKERS });
 
@@ -137,6 +140,7 @@ fn parseArgs(arena: Allocator, environ_map: *const Environ.Map, args: []const [:
     var command: Command = .{ .options = .{ .workers = defaultWorkers(std.Thread.getCpuCount() catch 1) } };
     command.options.launch.profile_parent = daemon.temporaryDir(environ_map);
     command.options.launch.transport = .pipe;
+    command.options.launch.is_tied = true;
     var files: std.ArrayList([]const u8) = .empty;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -193,6 +197,48 @@ fn defaultWorkers(processors: usize) usize {
     return std.math.clamp(processors / 2, 1, MAX_DEFAULT_WORKERS);
 }
 
+/// Whether two paths lead to the same file, by whatever name or link.
+fn isSameFile(io: Io, a: []const u8, b: []const u8) Io.Cancelable!bool {
+    const one = Io.Dir.cwd().statFile(io, a, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    const other = Io.Dir.cwd().statFile(io, b, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    // The number alone can come twice, in two file systems.
+    return one.kind == .file and one.inode == other.inode and one.size == other.size and one.mtime.nanoseconds == other.mtime.nanoseconds;
+}
+
+/// Where the report goes. The file that is there stays as it is until the new one is complete.
+const Output = union(enum) {
+    atomic: Io.File.Atomic,
+    /// Such as a terminal or a pipe, which cannot be replaced.
+    direct: Io.File,
+
+    fn open(arena: Allocator, io: Io, path: []const u8) !Output {
+        const cwd = Io.Dir.cwd();
+        const kind = if (cwd.statFile(io, path, .{})) |stat| stat.kind else |err| if (err == error.FileNotFound) null else return err;
+        if (kind == .directory) return error.IsDir;
+        if (kind != null and kind != .file) return .{ .direct = try cwd.openFile(io, path, .{ .mode = .write_only }) };
+        // A link stays, and leads to the new file.
+        const target = if (kind == null) path else try cwd.realPathFileAlloc(io, path, arena);
+        return .{ .atomic = try cwd.createFileAtomic(io, target, .{ .replace = true }) };
+    }
+
+    fn write(self: *Output, io: Io, text: []const u8) !void {
+        switch (self.*) {
+            .atomic => |*own| {
+                try own.file.writeStreamingAll(io, text);
+                try own.replace(io);
+            },
+            .direct => |file| try file.writeStreamingAll(io, text),
+        }
+    }
+
+    fn close(self: *Output, io: Io) void {
+        switch (self.*) {
+            .atomic => |*own| own.deinit(io),
+            .direct => |file| file.close(io),
+        }
+    }
+};
+
 /// `stop` ends the run when a signal handler sets it.
 pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []const [:0]const u8, out: *Io.Writer, log: *Io.Writer, stop: ?*const std.atomic.Value(bool)) !u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -218,13 +264,18 @@ pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []con
             is_wrong = true;
         };
     }
+    if (command.json_path) |path| for (command.files) |file| if (try isSameFile(io, path, file)) {
+        is_wrong = true;
+        try log.print("--json {s}: is the same file as {s}, which has tests\n", .{ path, file });
+    };
     if (is_wrong) return 2;
     // Before the tests take their time.
-    const json: ?Io.File = if (command.json_path) |path| Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+    var json: ?Output = if (command.json_path) |path| Output.open(arena, io, path) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
         try log.print("{s}: cannot be written: {t}\n", .{ path, err });
         return 2;
     } else null;
-    defer if (json) |file| file.close(io);
+    defer if (json) |*output| output.close(io);
 
     const tests = try arena.alloc(runner.Test, cases.items.len);
     for (tests, cases.items) |*own, *case| own.* = .{ .name = case.name, .context = case, .call = Case.call };
@@ -233,16 +284,30 @@ pub fn main(gpa: Allocator, io: Io, environ_map: *const Environ.Map, args: []con
     var report = runner.run(gpa, io, environ_map, tests, command.options) catch |err| {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
         try log.print("\nloupe test: the browser did not start: {t}{s}{s}\n", .{ err, if (err == error.BrowserNotFound) ": " else "", if (err == error.BrowserNotFound) command.options.launch.executable orelse "name one with --chrome" else "" });
+        if (json) |*output| writeJson(arena, io, output, try toJsonWithoutBrowser(arena, err, cases.items, command.options), command.json_path.?, log) catch |other| if (other != error.NotWritten) return other;
         return 1;
     };
     defer report.deinit();
     try writeLines(arena, &report, cases.items, command.options.share_browser, out);
     try out.flush();
-    if (json) |file| {
-        const text = try std.json.Stringify.valueAlloc(arena, try toJson(arena, &report, cases.items, command.options.share_browser), .{ .whitespace = .indent_2 });
-        try file.writeStreamingAll(io, text);
+    var is_good = report.failedCount() == 0 and !report.is_stopped and (report.contexts_left orelse 0) == 0;
+    if (json) |*output| {
+        const own = try toJson(arena, &report, cases.items, command.options.share_browser);
+        writeJson(arena, io, output, own, command.json_path.?, log) catch |err| {
+            if (err != error.NotWritten) return err;
+            is_good = false;
+        };
     }
-    return if (report.failedCount() == 0 and !report.is_stopped) 0 else 1;
+    return if (is_good) 0 else 1;
+}
+
+fn writeJson(arena: Allocator, io: Io, output: *Output, report: JsonReport, path: []const u8, log: *Io.Writer) !void {
+    const text = try std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
+    output.write(io, text) catch |err| {
+        if (err == error.Canceled) return err;
+        try log.print("{s}: cannot be written: {t}\n", .{ path, err });
+        return error.NotWritten;
+    };
 }
 
 fn writeLines(arena: Allocator, report: *const runner.Report, cases: []const Case, is_shared: bool, out: *Io.Writer) !void {
@@ -254,6 +319,8 @@ fn writeLines(arena: Allocator, report: *const runner.Report, cases: []const Cas
         if (case.at > 0) try out.print("step {d} {s}: ", .{ case.at, case.steps[case.at - 1].method });
         try out.print("{t}{s}{s}\n", .{ err, if (result.problem.len > 0) ": " else "", try oneLine(arena, result.problem) });
     }
+    const left = report.contexts_left orelse 0;
+    if (left > 0) try out.print("FAIL: the browser did not remove {d} context{s} of the tests\n", .{ left, plural(left) });
     const failed = report.failedCount();
     if (report.is_stopped) try out.writeAll("stopped by a signal: ");
     try out.print("{d} passed, {d} {s} ({d} worker{s}, ", .{ report.results.len - failed, failed, if (report.is_stopped) "failed or not run" else "failed", report.workers, plural(report.workers) });
@@ -285,6 +352,12 @@ const JsonReport = struct {
     sharedBrowser: bool,
     browsersStarted: usize,
     durationMs: f64,
+    /// By a signal. The tests that were not over by then are `failed` with `Canceled`.
+    stopped: bool = false,
+    /// What the browsers did not remove although they were asked to. Null if they did not say.
+    contextsLeft: ?usize = null,
+    /// Why no browser started, and then no test ran.
+    @"error": ?[]const u8 = null,
     tests: []const JsonTest,
 
     const JsonTest = struct {
@@ -318,6 +391,23 @@ fn toJson(arena: Allocator, report: *const runner.Report, cases: []const Case, i
         .sharedBrowser = is_shared,
         .browsersStarted = report.browsers_started,
         .durationMs = toMs(report.duration_ns),
+        .stopped = report.is_stopped,
+        .contextsLeft = report.contexts_left,
+        .tests = tests,
+    };
+}
+
+fn toJsonWithoutBrowser(arena: Allocator, err: anyerror, cases: []const Case, options: runner.Options) Allocator.Error!JsonReport {
+    const tests = try arena.alloc(JsonReport.JsonTest, cases.len);
+    for (tests, cases) |*own, case| own.* = .{ .file = case.file, .name = case.name, .passed = false, .durationMs = 0, .@"error" = @errorName(err) };
+    return .{
+        .passed = 0,
+        .failed = cases.len,
+        .workers = @min(options.workers, cases.len),
+        .sharedBrowser = options.share_browser,
+        .browsersStarted = 0,
+        .durationMs = 0,
+        .@"error" = @errorName(err),
         .tests = tests,
     };
 }
@@ -385,6 +475,64 @@ test "what is wrong with a file is said with its test and step, all at once" {
     );
 }
 
+test "a report is not written over its tests, and only as a whole" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const spec = try std.fs.path.join(arena, &.{ root, "spec.json" });
+    const text = "{\"tests\":[{\"name\":\"n\",\"steps\":[{\"method\":\"page.goto\",\"params\":{\"url\":\"http://a/\"}}]}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "spec.json", .data = text });
+    try tmp.dir.createDir(io, "in", .default_dir);
+    // Windows needs a right for links that point, and `Io` makes no others there.
+    const has_links = builtin.os.tag != .windows;
+    if (has_links) {
+        try tmp.dir.symLink(io, "spec.json", "link.json", .{});
+        try Io.Dir.hardLink(tmp.dir, "spec.json", tmp.dir, "hard.json", io, .{});
+    }
+    var environ: Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    for ([_][]const u8{ "spec.json", "in/../spec.json", "hard.json", "link.json" }, 0..) |name, index| {
+        if (!has_links and index >= 2) continue;
+        errdefer std.debug.print("{s}\n", .{name});
+        const json = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, name }, 0);
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var log: Io.Writer.Allocating = .init(testing.allocator);
+        defer log.deinit();
+        try testing.expectEqual(2, try main(testing.allocator, io, &environ, &.{ "--json", json, "--chrome", "no-such-browser", try arena.dupeSentinel(u8, spec, 0) }, &out.writer, &log.writer, null));
+        try testing.expect(std.mem.find(u8, log.written(), "is the same file as ") != null);
+        try testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, "spec.json", arena, .limited(1024)));
+    }
+
+    const report = try std.fmt.allocPrintSentinel(arena, "{s}/report.json", .{root}, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "report.json", .data = "old" });
+    {
+        var output: Output = try .open(arena, io, report);
+        defer output.close(io);
+        try testing.expectEqualStrings("old", try tmp.dir.readFileAlloc(io, "report.json", arena, .limited(1024)));
+    }
+    try testing.expectEqualStrings("old", try tmp.dir.readFileAlloc(io, "report.json", arena, .limited(1024)));
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var log: Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    try testing.expectEqual(1, try main(testing.allocator, io, &environ, &.{ "--json", report, "--profile-dir", try arena.dupeSentinel(u8, root, 0), "--chrome", "no-such-browser", try arena.dupeSentinel(u8, spec, 0) }, &out.writer, &log.writer, null));
+    const got = try std.json.parseFromSliceLeaky(struct { passed: usize, failed: usize, @"error": []const u8, tests: []const struct { name: []const u8, passed: bool, @"error": []const u8 } }, arena, try tmp.dir.readFileAlloc(io, "report.json", arena, .limited(4096)), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(0, got.passed);
+    try testing.expectEqual(1, got.failed);
+    try testing.expectEqualStrings("BrowserNotFound", got.@"error");
+    try testing.expectEqualStrings("BrowserNotFound", got.tests[0].@"error");
+    // No other file is left.
+    var count: usize = 0;
+    var entries = tmp.dir.iterate();
+    while (try entries.next(io)) |_| count += 1;
+    try testing.expectEqual(@as(usize, if (has_links) 5 else 3), count);
+}
+
 test "arguments are checked" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -440,6 +588,10 @@ test "a report has a line for each failure, and one for all" {
         \\
     , out.written());
     out.clearRetainingCapacity();
+    report.contexts_left = 2;
+    try writeLines(arena, &report, &cases, true, &out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\nFAIL: the browser did not remove 2 contexts of the tests\n1 passed, ") != null);
+    out.clearRetainingCapacity();
     report.workers = 1;
     report.is_stopped = true;
     results[2].err = error.Canceled;
@@ -447,5 +599,6 @@ test "a report has a line for each failure, and one for all" {
     try testing.expect(std.mem.endsWith(u8, out.written(), "\nstopped by a signal: 1 passed, 2 failed or not run (1 worker, 1 browser) in 12 ms\n"));
     const text = try std.json.Stringify.valueAlloc(arena, try toJson(arena, &report, &cases, true), .{});
     try testing.expect(std.mem.find(u8, text, "{\"file\":\"a.json\",\"name\":\"one\",\"passed\":true,\"durationMs\":1.5,\"step\":null,") != null);
+    try testing.expect(std.mem.find(u8, text, "\"stopped\":true,\"contextsLeft\":2,") != null);
     try testing.expect(std.mem.find(u8, text, "\"step\":2,\"method\":\"expect.text\",\"error\":\"ExpectationFailed\",\"problem\":\"expected \\\"a\\\"\\nFAIL\"") != null);
 }

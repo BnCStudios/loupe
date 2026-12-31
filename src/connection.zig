@@ -21,6 +21,10 @@ pub const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PUMPED: usize = 1024;
 /// Longest wait for the browser to take a command that nobody waits for.
 pub const POST_MS: u32 = 5_000;
+/// How often the browser is asked to remove a context that it does not want to remove, and how
+/// long to wait before it is asked again.
+pub const MAX_REFUSALS: usize = 3;
+pub const REFUSAL_PAUSE_MS: u32 = 100;
 
 /// Events without which a page would wait for something that never comes, or
 /// something in the browser would wait for an answer that never comes.
@@ -209,6 +213,26 @@ pub const Connection = struct {
         };
     }
 
+    /// Removes a context, and asks again when the browser refuses. Returns whether it is known
+    /// to be gone. With a hub that goes on asking when this has returned.
+    pub fn dispose(self: *Connection, context: []const u8, timeout: Io.Timeout) bool {
+        const deadline = timeout.toDeadline(self.io);
+        var refusals: usize = 0;
+        while (true) {
+            self.remove(.context, context, deadline) catch |err| {
+                // Then the browser has let go of it by itself, or is about to.
+                if (err == error.ConnectionClosed) return true;
+                if (err != error.BrowserRefused) return false;
+                if (isNoContext(self.root.problem)) return true;
+                refusals += 1;
+                if (self.transport == .hub or refusals == MAX_REFUSALS or isOver(self.io, deadline)) return false;
+                self.io.sleep(.fromMilliseconds(REFUSAL_PAUSE_MS), .awake) catch return false;
+                continue;
+            };
+            return true;
+        }
+    }
+
     /// Waits until everything is removed that was made too late.
     pub fn settle(self: *Connection, timeout: Io.Timeout) void {
         var has_waited = false;
@@ -364,7 +388,11 @@ pub const Connection = struct {
                 self.forget(id);
                 const result = member(try parse(Value, arena, bytes), "result");
                 switch (made) {
-                    .context => if (string(member(result, "browserContextId"))) |own| try self.root.post("Target.disposeBrowserContext", .{ .browserContextId = own }),
+                    .context => if (string(member(result, "browserContextId"))) |own| {
+                        const params = .{ .browserContextId = own };
+                        // A hub asks again by itself.
+                        if (self.transport == .hub) try self.root.post("Target.disposeBrowserContext", params) else try self.root.postOr("Target.disposeBrowserContext", params, "Target.disposeBrowserContext", params);
+                    },
                     .target => if (string(member(result, "targetId"))) |own| try self.root.post("Target.closeTarget", .{ .targetId = own }),
                 }
             },
@@ -388,6 +416,11 @@ pub const Connection = struct {
         }
     }
 };
+
+/// Whether the browser says that there is no such context, or not any more.
+pub fn isNoContext(problem: []const u8) bool {
+    return std.mem.startsWith(u8, problem, "Failed to find context");
+}
 
 const End = enum { @"Inspector.targetCrashed", @"Inspector.detached", @"Target.targetCrashed", @"Target.detachedFromTarget" };
 
@@ -1427,6 +1460,10 @@ test "what was made too late is removed again" {
         "{\"id\":3,\"method\":\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"C1\"}}",
         "{\"id\":4,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"T1\"}}",
     }) |command| try rig.expectCommand(command);
+    // The browser is asked for the context once more.
+    try rig.loop.write("{\"id\":3,\"error\":{\"message\":\"not now\"}}\x00{\"id\":4,\"result\":{}}\x00");
+    try testing.expect(!try rig.connection.root.pump(milliseconds(testing.io, 100), {}));
+    try rig.expectCommand("{\"id\":5,\"method\":\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"C1\"}}");
     try testing.expectEqual(0, rig.connection.pending.count());
 }
 

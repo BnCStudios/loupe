@@ -98,7 +98,8 @@ const Tab = struct {
     /// Reads the page, and makes a revision of it if it is not as the last one. With
     /// `max_bytes` it has only the nodes for which an answer has room, and those are all
     /// that the caller has seen then.
-    fn look(self: *Tab, gpa: Allocator, max_bytes: ?usize) !*const views.History.Revision {
+    fn look(self: *Tab, host: *const Host, max_bytes: ?usize) !*const views.History.Revision {
+        const gpa = host.gpa;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         // Holds the nodes that are left out as well.
@@ -111,9 +112,13 @@ const Tab = struct {
             try self.documents.append(gpa, own);
             break :new @as(u32, @intCast(self.documents.items.len));
         };
-        const view: views.View = .{ .document = document, .url = seen.frame.url, .title = seen.title, .nodes = seen.nodes, .cut = seen.cut, .cut_controls = seen.cut_controls, .max_bytes = max_bytes };
+        // Both of any length still leave most of the answer for the nodes.
+        const share = @min(views.MAX_URL_BYTES, (max_bytes orelse std.math.maxInt(usize)) / 8);
+        const url: views.Text = try .within(arena.allocator(), seen.frame.url, share);
+        const title: views.Text = try .within(arena.allocator(), seen.title, share);
+        const view: views.View = .{ .document = document, .url = url, .title = title, .nodes = seen.nodes, .cut = seen.cut, .cut_controls = seen.cut_controls, .max_bytes = max_bytes };
         // Before `add` gets the arena, which it copies.
-        const own = if (max_bytes == null) view else try PageTools.fit(arena.allocator(), scratch.allocator(), self, view);
+        const own = if (max_bytes == null) view else try PageTools.fit(arena.allocator(), scratch.allocator(), self, view, host.options.maxSnapshotBytes());
         return self.history.add(arena, own);
     }
 };
@@ -236,6 +241,10 @@ pub const Options = struct {
     resume_ms: u32 = 20_000,
     /// Most tokens of a snapshot, also if a script asks for more or does not ask.
     max_snapshot_tokens: ?u32 = null,
+
+    fn maxSnapshotBytes(self: Options) ?usize {
+        return @as(usize, self.max_snapshot_tokens orelse return null) *| budget.TOKEN_BYTES;
+    }
 };
 
 /// Starts Chromium and makes one session with a tab, in a task of its own. It has nothing
@@ -784,10 +793,10 @@ pub const PageTools = struct {
     /// the program, and `usual` if it does not ask.
     fn limitOf(call: *Call, max_tokens: ?u32, max_bytes: ?u32, usual: ?usize) ?usize {
         const none = std.math.maxInt(usize);
-        const by_tokens: usize = if (max_tokens) |tokens| @as(usize, tokens) * budget.TOKEN_BYTES else none;
+        const by_tokens: usize = if (max_tokens) |tokens| @as(usize, tokens) *| budget.TOKEN_BYTES else none;
         const by_bytes: usize = max_bytes orelse none;
         const asked: usize = @min(by_tokens, by_bytes);
-        const own: usize = if (call.context(Host).options.max_snapshot_tokens) |tokens| @as(usize, tokens) * budget.TOKEN_BYTES else none;
+        const own: usize = call.context(Host).options.maxSnapshotBytes() orelse none;
         const limit: usize = @min(if (asked == none) usual orelse none else asked, own);
         return if (limit == none) null else limit;
     }
@@ -821,13 +830,14 @@ pub const PageTools = struct {
         };
         const truncated: ?Truncated = .of(view);
         const cut = std.math.lossyCast(u32, view.cut);
-        const whole: Snapshot = .{ .page = tab.name, .url = view.url, .title = view.title, .revision = most, .nodes = &.{}, .cut = cut, .truncated = truncated };
-        const since: Changes = .{ .page = tab.name, .url = view.url, .title = view.title, .full = true, .why = why, .base = null, .revision = most, .upsert = &.{}, .removed = &.{}, .cut = cut, .truncated = truncated };
+        const whole: Snapshot = .{ .page = tab.name, .url = view.url.shown, .title = view.title.shown, .revision = most, .nodes = &.{}, .cut = cut, .truncated = truncated };
+        const since: Changes = .{ .page = tab.name, .url = view.url.shown, .title = view.title.shown, .full = true, .why = why, .base = null, .revision = most, .upsert = &.{}, .removed = &.{}, .cut = cut, .truncated = truncated };
         return @max(try lengthOf(scratch, whole), try lengthOf(scratch, since));
     }
 
     /// The part of `view`, which has all nodes of the page, that its limit has room for.
-    fn fit(arena: Allocator, scratch: Allocator, tab: *Tab, view: views.View) !views.View {
+    /// `most` is the limit of the program, which is above that of the view.
+    fn fit(arena: Allocator, scratch: Allocator, tab: *Tab, view: views.View, most: ?usize) !views.View {
         const max = view.max_bytes.?;
         const own = try scratch.alloc(usize, view.nodes.len);
         var node_state: std.heap.ArenaAllocator = .init(scratch);
@@ -853,7 +863,13 @@ pub const PageTools = struct {
             part.cut_controls = view.nodes.len;
             const least = try frameLength(scratch, tab, part);
             if (max < least) {
-                try tab.page.setProblem(try std.fmt.allocPrint(scratch, "the limit of {d} bytes has no room for even an answer without nodes; the least here is `max_tokens` {d} or `max_bytes` {d}", .{ max, (least + budget.TOKEN_BYTES - 1) / budget.TOKEN_BYTES, least }));
+                const tokens = (least + budget.TOKEN_BYTES - 1) / budget.TOKEN_BYTES;
+                // Then asking for more is of no use.
+                const problem = if (most != null and most.? < least)
+                    try std.fmt.allocPrint(scratch, "this server was started with --max-snapshot-tokens {d}, which has no room for even an answer without nodes, and neither `max_tokens` nor `max_bytes` can raise it; it would have to be started with at least {d}. Use locators or page.eval", .{ most.? / budget.TOKEN_BYTES, tokens })
+                else
+                    try std.fmt.allocPrint(scratch, "the limit of {d} bytes has no room for even an answer without nodes; the least here is `max_tokens` {d} or `max_bytes` {d}", .{ max, tokens, least });
+                try tab.page.setProblem(problem);
                 return error.InvalidArguments;
             }
             part.nodes = try budget.choose(scratch, scratch, view.nodes, costs, max - least);
@@ -865,8 +881,6 @@ pub const PageTools = struct {
         const nodes = try arena.alloc(views.Node, part.nodes.len);
         for (nodes, part.nodes) |*to, node| to.* = try node.dupe(arena);
         part.nodes = nodes;
-        part.url = try arena.dupe(u8, view.url);
-        part.title = try arena.dupe(u8, view.title);
         return part;
     }
 
@@ -874,12 +888,12 @@ pub const PageTools = struct {
 
     pub fn snapshot(call: *Call, args: struct { page: []const u8, max_tokens: ?u32 = null, max_bytes: ?u32 = null }) !Snapshot {
         const tab = try tabOf(call, args.page);
-        const revision = tab.look(call.context(Host).gpa, limitOf(call, args.max_tokens, args.max_bytes, null)) catch |err| return failed(call, tab, err);
+        const revision = tab.look(call.context(Host), limitOf(call, args.max_tokens, args.max_bytes, null)) catch |err| return failed(call, tab, err);
         const view = revision.view;
         return .{
             .page = tab.name,
-            .url = view.url,
-            .title = view.title,
+            .url = view.url.shown,
+            .title = view.title.shown,
             .revision = revision.number,
             .nodes = try show(call.arena, tab, view.document, view.nodes),
             .cut = std.math.lossyCast(u32, view.cut),
@@ -907,8 +921,8 @@ pub const PageTools = struct {
         const tab = try tabOf(call, args.page);
         // Now, because the next revision may get this number.
         const early = try tab.history.find(arena, args.base);
-        const limit = limitOf(call, args.max_tokens, args.max_bytes, if (early == .revision) early.revision.view.max_bytes else null);
-        const now = tab.look(call.context(Host).gpa, limit) catch |err| return failed(call, tab, err);
+        const limit = limitOf(call, args.max_tokens, args.max_bytes, tab.history.budgetOf(args.base));
+        const now = tab.look(call.context(Host), limit) catch |err| return failed(call, tab, err);
         const found = if (early == .missing) early else try tab.history.find(arena, args.base);
         const why: ?[]const u8 = switch (found) {
             .missing => |text| text,
@@ -928,8 +942,8 @@ pub const PageTools = struct {
         for (removed, delta.removed) |*out, id| out.* = try refText(arena, tab, now.view.document, id);
         return .{
             .page = tab.name,
-            .url = now.view.url,
-            .title = now.view.title,
+            .url = now.view.url.shown,
+            .title = now.view.title.shown,
             .full = why != null,
             .why = why,
             .base = if (why == null) base else null,

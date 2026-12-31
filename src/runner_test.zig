@@ -89,7 +89,7 @@ const Stand = struct {
         var report = try loupe.runner.run(testing.allocator, testing.io, &self.environ, tests, given);
         errdefer report.deinit();
         try testing.expectEqual(0, try self.countProfiles());
-        if (given.share_browser) try testing.expectEqual(0, report.contexts_left orelse 0);
+        try testing.expectEqual(0, report.contexts_left orelse 0);
         return report;
     }
 
@@ -204,7 +204,7 @@ test "tests at the same time share nothing, in one browser or in several" {
         try expectPassed(&report);
         const browsers: usize = if (is_shared) 1 else workers;
         try testing.expectEqual(browsers, report.browsers_started);
-        try testing.expectEqual(@as(?usize, if (is_shared) 0 else null), report.contexts_left);
+        try testing.expectEqual(0, report.contexts_left);
         for (neighbors) |own| {
             try testing.expectEqual(browsers, own.browsers);
             if (builtin.os.tag == .linux) try testing.expectEqual(browsers, own.roots);
@@ -280,7 +280,7 @@ test "a test that fails, hangs or crashes its page leaves the others alone" {
         }
         // None of them is a reason for another browser.
         try testing.expectEqual(@as(usize, if (is_shared) 1 else 4), report.browsers_started);
-        if (is_shared) try testing.expectEqual(0, report.contexts_left);
+        try testing.expectEqual(0, report.contexts_left);
         try testing.expectEqual(0, try countChildren());
     }
 }
@@ -411,6 +411,50 @@ test "a run that is stopped does not wait for a browser that hangs" {
         try testing.expect(ms < 5_000);
         try testing.expectEqual(0, try countChildren());
     }
+}
+
+fn freeze(page: *loupe.Page) !void {
+    try visit(page);
+    try testing.expect(try eachChild(.STOP) > 0);
+}
+
+test "a browser that hangs is replaced, although nobody stops the run" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |is_shared| {
+        errdefer std.debug.print("shared: {}\n", .{is_shared});
+        var stand: Stand = try .init("/");
+        defer stand.deinit();
+        home = stand.url;
+        const tests = [_]loupe.runner.Test{ .of("visit", visit), .of("freeze", freeze), .of("visit", visit), .of("visit", visit) };
+        var options = stand.options(1, is_shared);
+        options.timeout_ms = 5_000;
+        var report = try stand.run(&tests, options);
+        defer report.deinit();
+        try expectPassed(&report);
+        try testing.expectEqual(2, report.browsers_started);
+        try testing.expectEqual(0, try countChildren());
+    }
+}
+
+/// Is done just after its time is up, and before it is stopped.
+fn passLate(page: *loupe.Page) !void {
+    try visit(page);
+    const left = page.cutoff.toDurationFromNow(testing.io).?.raw;
+    try testing.io.sleep(.fromNanoseconds(left.nanoseconds + 300 * std.time.ns_per_ms), .awake);
+}
+
+test "a test that passes after its time has failed" {
+    var stand: Stand = try .init("/");
+    defer stand.deinit();
+    home = stand.url;
+    const tests = [_]loupe.runner.Test{ .of("visit", visit), .of("late", passLate), .of("visit", visit) };
+    var options = stand.options(1, true);
+    options.timeout_ms = 5_000;
+    var report = try stand.run(&tests, options);
+    defer report.deinit();
+    try testing.expectEqual(1, report.failedCount());
+    try testing.expectEqual(error.Timeout, report.results[1].err.?);
+    try testing.expectEqualStrings("the test took longer than 5000 ms", report.results[1].problem);
 }
 
 // The program.

@@ -8,6 +8,7 @@
 pub const version = "0.1.0";
 
 pub const bench = @import("bench.zig");
+pub const bound = @import("bound.zig");
 pub const browser = @import("browser.zig");
 pub const connection = @import("connection.zig");
 pub const daemon = @import("daemon.zig");
@@ -35,6 +36,7 @@ pub const SharedBrowser = browser.SharedBrowser;
 pub const LaunchOptions = browser.Options;
 pub const ConnectOptions = browser.ConnectOptions;
 pub const findExecutable = browser.findExecutable;
+pub const removeStaleProfiles = browser.removeStaleProfiles;
 
 pub const Navigation = page.Navigation;
 pub const Page = page.Page;
@@ -56,6 +58,7 @@ pub const cross_origin_isolation = static_server.cross_origin_isolation;
 
 test {
     _ = bench;
+    _ = bound;
     _ = browser;
     _ = connection;
     _ = daemon;

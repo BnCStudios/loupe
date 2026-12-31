@@ -667,6 +667,56 @@ test "an answer is never longer than its limit" {
     try stand.expectParts(try std.fmt.allocPrint(arena, "[why(() => page.snapshot({{ page: p, max_bytes: {d} }})), why(() => page.snapshot({{ page: p, max_bytes: {d} }}))]", .{ least, least - 1 }), &.{ "ok", "InvalidArguments" });
 }
 
+test "a long address does not take the room of the page" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    stand.names = try std.mem.concat(stand.arena(), u8, &.{ stand.names, long_page });
+    const lengthen =
+        \\fn lengthen(end) { js(`history.replaceState(0, '', '/?' + 'x'.repeat(5000) + '${end}'); document.title = 't'.repeat(5000); 0`) }
+        \\
+    ;
+    stand.names = try std.mem.concat(stand.arena(), u8, &.{ stand.names, lengthen });
+    // The program has the least that a client is told to use.
+    stand.host.options.max_snapshot_tokens = 400;
+    try stand.expect(
+        \\page.goto({ page: p, url: site + "/" })
+        \\long()
+        \\lengthen("a")
+        \\let s = page.snapshot({ page: p })
+        \\let same = page.changes({ page: p, base: s.revision })
+        \\lengthen("b")
+        \\let other = page.changes({ page: p, base: s.revision })
+        \\return [len(to_json(s)) <= 800, len(s.nodes) > 0, s.url.ends_with("x\u{2026}"), len(s.url) < 110, s.title.ends_with("t\u{2026}"), same.revision == s.revision, other.revision == s.revision + 1, len(other.upsert), other.url == s.url]
+    , "[true,true,true,true,true,true,true,0,true]");
+    stand.host.options.max_snapshot_tokens = null;
+    try stand.expect("let s = page.snapshot({ page: p })\nreturn [len(s.url) > 1990, len(s.url) < 2010]", "[true,true]");
+    // What cannot help is not advised.
+    stand.host.options.max_snapshot_tokens = 50;
+    const problem = (try stand.run("why(() => page.snapshot({ page: p, max_tokens: 4000 }))")).string;
+    try testing.expect(std.mem.find(u8, problem, "--max-snapshot-tokens 50, which has no room") != null);
+    try testing.expect(std.mem.find(u8, problem, "the least here is") == null);
+}
+
+test "a limit holds for changes also when its revision is not kept any more" {
+    var stand: Stand = undefined;
+    try stand.init();
+    defer stand.deinit();
+    stand.names = try std.mem.concat(stand.arena(), u8, &.{ stand.names, long_page });
+    const c = try stand.run(
+        \\long()
+        \\let s = page.snapshot({ page: p, max_tokens: 1000 })
+        \\for i in 0..20 { js(`document.querySelector('p').textContent = '${i}'; 0`); page.snapshot({ page: p, max_bytes: 100000 }) }
+        \\return page.changes({ page: p, base: s.revision })
+    );
+    try testing.expect(c.get("full").?.bool);
+    try testing.expect(std.mem.find(u8, c.get("why").?.string, "is too old") != null);
+    try testing.expectEqual(1000, c.get("truncated").?.get("max_tokens").?.int);
+    try testing.expect((try toJson(stand.arena(), c)).len <= 2000);
+    // With a base that never was it is the last one.
+    try stand.expect("page.changes({ page: p, base: 999 }).truncated.max_tokens", "1000");
+}
+
 test "what can be used in the window comes first" {
     var stand: Stand = undefined;
     try stand.init();

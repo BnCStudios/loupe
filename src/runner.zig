@@ -7,7 +7,8 @@
 //! When a browser dies, the tests that ran in it fail with `error.ConnectionClosed`. They are
 //! not run again, because one of them may be the reason. The others get a new browser, but
 //! not more often than `MAX_RESTARTS`: a shared one for the whole run, and otherwise each
-//! worker. After that, tests that are left fail with `error.BrowserGone`.
+//! worker. After that, tests that are left fail with `error.BrowserGone`. A browser that opens
+//! no page in time and does not answer anything else either is killed, and then it is dead too.
 //!
 //! A run that is stopped kills its browsers first. Pages and contexts that would be closed in
 //! good order otherwise go with them, and no wait for an answer holds up the end.
@@ -31,8 +32,11 @@ const STOP_CHECK_MS: u32 = 50;
 /// Longest wait for a browser that opens no pages any more to go. One that closes in good
 /// order takes seconds for that.
 const CLOSING_MS: u32 = 10_000;
-/// Longest wait for a browser to tell which contexts are left.
+/// Longest wait for a browser to tell which contexts are left, and until none is.
 const COUNT_MS: u32 = 5_000;
+const COUNT_PAUSE_MS: i64 = 100;
+/// What a browser that opened no page in time gets to say anything at all.
+const PROBE_MS: u32 = 3_000;
 
 pub const Test = struct {
     name: []const u8,
@@ -59,9 +63,11 @@ pub const Options = struct {
     /// Whether all workers use one browser. That always uses pipes, whatever `launch` says.
     share_browser: bool = false,
     launch: browsers.Options = .{},
-    /// Limit for each test, with the time to open its page. All that a test asks of its page
-    /// fails after that with `error.Timeout`, and any other wait of `std.Io` is cancelled a
-    /// little later. A test that does neither goes on, and so does its worker.
+    /// Limit for each test, with the time to open its context and its page. All that a test asks
+    /// of its page fails after that with `error.Timeout`, and any other wait of `std.Io` is
+    /// cancelled a little later. A test that does neither goes on, and so does its worker. One
+    /// that passes too late has failed. The time begins anew only for a test that had no page
+    /// yet when its browser died or hung, and gets another browser.
     timeout_ms: u32 = 30_000,
     /// Ends the run when it is set, such as by a signal handler.
     stop: ?*const std.atomic.Value(bool) = null,
@@ -85,8 +91,8 @@ pub const Report = struct {
     /// With the start and the end of the browsers.
     duration_ns: u64,
     is_stopped: bool,
-    /// How many contexts a shared browser still had when all workers had left it. Null if
-    /// nobody could tell, or if there was none at the end.
+    /// How many contexts the browsers still had when all workers had left them, although each
+    /// was asked to remove them all. Null if none of them could tell. One that died has none.
     contexts_left: ?usize,
 
     pub fn deinit(self: *Report) void {
@@ -129,7 +135,8 @@ pub fn run(gpa: Allocator, io: Io, environ_map: *const Environ.Map, tests: []con
         error.Stopped => report.is_stopped = true,
         else => |e| return e,
     };
-    report.contexts_left = state.closeShared();
+    state.closeShared();
+    report.contexts_left = state.contexts_left;
     report.browsers_started = state.started;
     if (state.started == 0 and !report.is_stopped) if (state.start_error) |err| {
         if (options.launch.log) |log| log.writeAll(state.start_problem) catch {};
@@ -181,9 +188,10 @@ const Run = struct {
     started: usize = 0,
     start_error: ?anyerror = null,
     start_problem: []u8 = &.{},
+    contexts_left: ?usize = null,
 
     fn deinit(self: *Run) void {
-        _ = self.closeShared();
+        self.closeShared();
         self.gpa.free(self.start_problem);
     }
 
@@ -239,14 +247,22 @@ const Run = struct {
         };
     }
 
-    /// Without a worker that still uses it. Returns how many contexts were left.
-    fn closeShared(self: *Run) ?usize {
-        const own = self.shared orelse return null;
+    /// Without a worker that still uses it.
+    fn closeShared(self: *Run) void {
+        const own = self.shared orelse return;
         self.shared = null;
         std.debug.assert(own.users == 0);
-        const count = countContexts(&own.browser.browser) catch null;
+        self.noteContexts(&own.browser.browser);
         self.destroyShared(own);
-        return count;
+    }
+
+    /// Before a browser is ended that all have left.
+    fn noteContexts(self: *Run, browser: *Browser) void {
+        if (browser.control.isClosed()) return;
+        const count = countContexts(browser) catch return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.contexts_left = (self.contexts_left orelse 0) + count;
     }
 
     fn destroyShared(self: *Run, own: *Shared) void {
@@ -265,12 +281,20 @@ const Run = struct {
     }
 };
 
+/// Those that are still there after some time, because one may be on its way out.
 fn countContexts(browser: *Browser) !usize {
     var arena_state: std.heap.ArenaAllocator = .init(browser.gpa);
     defer arena_state.deinit();
-    const reply = try browser.control.call(arena_state.allocator(), "Target.getBrowserContexts", struct {}{}, milliseconds(browser.io, COUNT_MS), {});
-    const list = connection.member(reply, "browserContextIds") orelse return error.UnexpectedReply;
-    return if (list == .array) list.array.items.len else error.UnexpectedReply;
+    const until = milliseconds(browser.io, COUNT_MS);
+    while (true) {
+        _ = arena_state.reset(.retain_capacity);
+        const reply = try browser.control.call(arena_state.allocator(), "Target.getBrowserContexts", struct {}{}, milliseconds(browser.io, COUNT_MS), {});
+        const list = connection.member(reply, "browserContextIds") orelse return error.UnexpectedReply;
+        if (list != .array) return error.UnexpectedReply;
+        const count = list.array.items.len;
+        if (count == 0 or isPast(browser.io, until)) return count;
+        try browser.io.sleep(.fromMilliseconds(COUNT_PAUSE_MS), .awake);
+    }
 }
 
 const Worker = struct {
@@ -313,24 +337,28 @@ const Worker = struct {
         // Whoever comes first starts it, and the others wait for that.
         try state.mutex.lock(state.io);
         defer state.mutex.unlock(state.io);
-        if (state.shared) |own| if (own.browser.isClosed()) {
-            state.shared = null;
-            // Else by the last one who leaves.
-            if (own.users == 0) state.destroyShared(own);
-        };
-        const own = state.shared orelse made: {
-            if (state.start_error) |err| return err;
-            if (state.started > MAX_RESTARTS) return error.BrowserGone;
-            const own = try state.gpa.create(Shared);
-            errdefer state.gpa.destroy(own);
-            own.* = .{ .browser = try self.launchLocked(browsers.SharedBrowser) };
-            state.include(&own.browser.browser);
-            state.shared = own;
-            break :made own;
-        };
-        self.browser = try own.browser.open();
-        self.shared = own;
-        own.users += 1;
+        while (true) {
+            if (state.shared) |own| if (own.browser.isClosed()) {
+                state.shared = null;
+                // Else by the last one who leaves.
+                if (own.users == 0) state.destroyShared(own);
+            };
+            const own = state.shared orelse made: {
+                if (state.start_error) |err| return err;
+                if (state.started > MAX_RESTARTS) return error.BrowserGone;
+                const own = try state.gpa.create(Shared);
+                errdefer state.gpa.destroy(own);
+                own.* = .{ .browser = try self.launchLocked(browsers.SharedBrowser) };
+                state.include(&own.browser.browser);
+                state.shared = own;
+                break :made own;
+            };
+            // One that died since then is found closed the next time.
+            self.browser = own.browser.open() catch |err| if (err == error.ConnectionClosed) continue else return err;
+            self.shared = own;
+            own.users += 1;
+            return;
+        }
     }
 
     fn launch(self: *Worker, comptime T: type) !T {
@@ -364,6 +392,7 @@ const Worker = struct {
         const protection = state.io.swapCancelProtection(.blocked);
         defer _ = state.io.swapCancelProtection(protection);
         if (self.browser) |*browser| {
+            if (self.shared == null) state.noteContexts(browser);
             state.leaveOut(browser);
             browser.deinit();
         }
@@ -380,13 +409,15 @@ const Worker = struct {
         const io = self.state.io;
         const timeout_ms = self.state.options.timeout_ms;
         var start_at: Io.Clock.Timestamp = undefined;
+        var limit: Io.Timeout = undefined;
         var page = while (true) {
             start_at = .now(io, .awake);
+            limit = after(start_at, timeout_ms);
             const browser = &self.browser.?;
             browser.timeout_ms = @min(self.state.options.launch.timeout_ms, timeout_ms);
-            break browser.openPage() catch |err| {
-                // It died after the last test, and this one had no part in it.
-                if (isGoing(browser, err) and !self.state.is_stopping.load(.acquire)) {
+            break browser.openPageUntil(limit) catch |err| {
+                // It died or hung after the last test, and this one had no part in it.
+                if (self.isGoing(err) and !self.state.is_stopping.load(.acquire)) {
                     self.enter() catch |other| return self.finish(result, start_at, other, "the browser died, and there is no other one");
                     continue;
                 }
@@ -398,20 +429,24 @@ const Worker = struct {
             defer _ = io.swapCancelProtection(protection);
             page.deinit();
         }
-        const limit = after(start_at, timeout_ms);
         const last = after(start_at, timeout_ms +| GRACE_MS);
         page.cutoff = limit;
         const Body = struct {
-            fn run(body: *const Test, on: *Page, is_done: *Io.Event, own_io: Io) anyerror!void {
-                defer is_done.set(own_io);
+            fn run(body: *const Test, on: *Page, is_done: *Io.Event, is_past: *bool, own_io: Io, end: Io.Timeout) anyerror!void {
+                defer {
+                    is_past.* = isPast(own_io, end);
+                    is_done.set(own_io);
+                }
                 return body.call(body.context, on);
             }
         };
         var is_done: Io.Event = .unset;
+        // Whether it ended after the limit, by itself or not.
+        var is_past = false;
         var is_late = false;
         const outcome: anyerror!void = outcome: {
             if (self.state.is_stopping.load(.acquire)) break :outcome error.Canceled;
-            var task = io.concurrent(Body.run, .{ own, &page, &is_done, io }) catch |err| break :outcome err;
+            var task = io.concurrent(Body.run, .{ own, &page, &is_done, &is_past, io, limit }) catch |err| break :outcome err;
             is_done.waitTimeout(io, last) catch |err| {
                 is_late = err == error.Timeout;
                 break :outcome task.cancel(io);
@@ -419,10 +454,10 @@ const Worker = struct {
             break :outcome task.await(io);
         };
         const err: ?anyerror = if (outcome) |_| null else |err| err;
-        const has_stopped = is_late and (err == null or err.? == error.Canceled);
-        if (!has_stopped and (err == null or err.? != error.Timeout or !isPast(io, limit))) return self.finish(result, start_at, err, page.problem());
-        // The page may know what the test was waiting for.
-        const words = page.problem();
+        const took_too_long = is_past and (err == null or err.? == error.Timeout or (is_late and err.? == error.Canceled));
+        if (!took_too_long) return self.finish(result, start_at, err, page.problem());
+        // The page may know what the test was waiting for, unless it was for nothing.
+        const words = if (err == null) "" else page.problem();
         const text = std.fmt.allocPrint(self.state.gpa, "the test took longer than {d} ms{s}{s}", .{ timeout_ms, if (words.len > 0) ": " else "", words }) catch &.{};
         defer self.state.gpa.free(text);
         self.finish(result, start_at, error.Timeout, text);
@@ -436,28 +471,51 @@ const Worker = struct {
         // Without memory for the words, the error alone is better than nothing.
         if (err != null) result.problem = self.state.gpa.dupe(u8, problem) catch &.{};
     }
+
+    /// Whether a page could not be opened because the browser has gone, or is about to. Kills one
+    /// that hangs. When it returns true, the connection is closed.
+    fn isGoing(self: *Worker, err: anyerror) bool {
+        switch (err) {
+            error.ConnectionClosed => return true,
+            error.Canceled, error.OutOfMemory => return false,
+            else => {},
+        }
+        const browser = &self.browser.?;
+        const problem = browser.gpa.dupe(u8, browser.problem()) catch null;
+        defer if (problem) |text| browser.gpa.free(text);
+        // It may only be slow, or the limit is short.
+        if ((err != error.Timeout or self.endHung()) and hasEnded(browser)) return true;
+        if (problem) |text| browser.control.root.setProblem(text) catch {};
+        return false;
+    }
+
+    /// Kills the browser if it answers nothing, and returns whether it did.
+    fn endHung(self: *Worker) bool {
+        const browser = &self.browser.?;
+        var arena_state: std.heap.ArenaAllocator = .init(browser.gpa);
+        defer arena_state.deinit();
+        if (browser.control.call(arena_state.allocator(), "Browser.getVersion", struct {}{}, milliseconds(browser.io, PROBE_MS), {})) |_| return false else |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return false,
+            else => {},
+        }
+        // That of a worker does not own the process, if it is a shared one.
+        if (self.shared) |own| own.browser.browser.abort() else browser.abort();
+        return true;
+    }
 };
 
 fn after(start_at: Io.Clock.Timestamp, count: u32) Io.Timeout {
     return .{ .deadline = start_at.addDuration(.{ .raw = .fromMilliseconds(count), .clock = .awake }) };
 }
 
-/// Whether a page could not be opened because the browser has gone, or is about to.
-fn isGoing(browser: *Browser, err: anyerror) bool {
-    switch (err) {
-        error.ConnectionClosed => return true,
-        error.Canceled, error.OutOfMemory, error.Timeout => return false,
-        else => {},
-    }
-    const problem = browser.gpa.dupe(u8, browser.problem()) catch null;
-    defer if (problem) |text| browser.gpa.free(text);
+/// Waits until the connection is closed, if that does not take too long.
+fn hasEnded(browser: *Browser) bool {
     const until = milliseconds(browser.io, CLOSING_MS);
-    while (!isPast(browser.io, until)) _ = browser.control.root.pump(until, {}) catch |other| switch (other) {
-        error.Canceled => return false,
-        else => if (browser.control.isClosed()) return true,
-    };
-    if (problem) |text| browser.control.root.setProblem(text) catch {};
-    return false;
+    while (!isPast(browser.io, until)) {
+        if (browser.control.isClosed()) return true;
+        _ = browser.control.root.pump(until, {}) catch |err| if (err == error.Canceled) return false;
+    }
+    return browser.control.isClosed();
 }
 
 fn isPast(io: Io, limit: Io.Timeout) bool {

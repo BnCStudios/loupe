@@ -125,11 +125,11 @@ pub const Page = struct {
     };
 
     /// For `Browser`. Opens a tab in a context, or in that of the browser when
-    /// `context_id` is empty. When it fails, the tab is closed again.
-    pub fn open(connection: *Connection, context_id: []const u8, timeout_ms: u32) !Page {
+    /// `context_id` is empty, until `end` at the latest. When it fails, the tab is closed again.
+    pub fn open(connection: *Connection, context_id: []const u8, timeout_ms: u32, end: Io.Timeout) !Page {
         const gpa = connection.gpa;
         const io = connection.io;
-        const timeout = milliseconds(io, timeout_ms);
+        const timeout = end.toDeadline(io);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -165,10 +165,10 @@ pub const Page = struct {
     pub fn deinit(self: *Page) void {
         const connection = self.session.connection;
         const timeout = milliseconds(self.io, CLOSE_MS);
-        // It has gone already if the connection has, or the tab or its context.
         if (self.owns_context) {
-            connection.remove(.context, self.context_id, timeout) catch {};
+            _ = connection.dispose(self.context_id, timeout);
         } else {
+            // It has gone already if the connection has, or the tab.
             connection.remove(.target, self.session.target, timeout) catch {};
         }
         self.destroy();

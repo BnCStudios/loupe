@@ -933,6 +933,7 @@ const methods = struct {
             .has_no_sandbox = p.hasNoSandbox,
             .profile_parent = p.profileParent orelse temporaryDir(d.environ_map),
             .timeout_ms = p.timeoutMs,
+            .is_tied = true,
             .log = &log.writer,
         }) catch |err| {
             d.gpa.destroy(entry);

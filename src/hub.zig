@@ -38,6 +38,9 @@ const MAX_STRAYS: usize = 256;
 const MAX_STRAY_BYTES: usize = 1024 * 1024;
 /// Longest time to wait for the browser to remove the contexts of a port.
 const LEAVE_MS: u32 = 5_000;
+/// Most times that the browser may refuse to remove a context. Then it is left there, and only
+/// `Target.getBrowserContexts` says so.
+const MAX_REFUSALS: usize = connection.MAX_REFUSALS;
 
 pub const Command = struct {
     id: u32,
@@ -115,6 +118,14 @@ pub const Hub = struct {
         /// Null once it has left, and then the context has to go too.
         port: ?*Port,
         is_asked: bool = false,
+        /// How often the browser did not want to remove it, and when it is asked again.
+        refusals: usize = 0,
+        next_try: Io.Timeout = .none,
+
+        /// Whether it is going to be removed, or may be on its way.
+        fn isLeaving(self: *const Context) bool {
+            return self.port == null and self.refusals < MAX_REFUSALS;
+        }
     };
 
     /// Takes over the files of `client`, unless it fails, and returns the first port. The hub
@@ -264,7 +275,7 @@ pub const Hub = struct {
         } else .null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (head.id) |id| return self.routeReply(id, own, member(message, "result"));
+        if (head.id) |id| return self.routeReply(id, own, message);
         const method = head.method orelse return;
         if (head.sessionId) |id| {
             const session = self.find(id) orelse return self.keepStray(own);
@@ -281,7 +292,8 @@ pub const Hub = struct {
         return if (self.pending.get(id)) |own| own.kind else .plain;
     }
 
-    fn routeReply(self: *Hub, id: u32, bytes: []const u8, result: ?Value) Allocator.Error!void {
+    fn routeReply(self: *Hub, id: u32, bytes: []const u8, message: Value) Allocator.Error!void {
+        const result = member(message, "result");
         const own = (self.pending.fetchSwapRemove(id) orelse return).value;
         defer self.gpa.free(own.context);
         // Before those that it lets go of, such as events that came too early.
@@ -300,8 +312,20 @@ pub const Hub = struct {
                 self.contexts.appendAssumeCapacity(.{ .id = try self.gpa.dupe(u8, name), .port = own.port });
                 self.is_swept.broadcast(self.io);
             },
-            .remove_context => self.forgetContext(own.context),
+            .remove_context => if (result != null or connection.isNoContext(string(member(member(message, "error"), "message")) orelse "")) self.forgetContext(own.context) else self.keepContext(own.context),
         }
+    }
+
+    /// The browser did not remove it, so that it still has to go, whoever asked.
+    fn keepContext(self: *Hub, id: []const u8) void {
+        for (self.contexts.items) |*context| if (std.mem.eql(u8, context.id, id)) {
+            context.port = null;
+            context.is_asked = false;
+            context.refusals += 1;
+            context.next_try = milliseconds(self.io, connection.REFUSAL_PAUSE_MS);
+            if (context.refusals == MAX_REFUSALS) std.log.warn("the browser does not remove a context, which stays until it ends", .{});
+        };
+        self.is_swept.broadcast(self.io);
     }
 
     fn forgetContext(self: *Hub, id: []const u8) void {
@@ -426,10 +450,13 @@ pub const Hub = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (!self.is_closed) {
+            var pause: Io.Timeout = .none;
             const context = for (self.contexts.items) |*own| {
-                if (own.port == null and !own.is_asked) break own;
+                if (!own.isLeaving() or own.is_asked) continue;
+                if (own.refusals == 0 or websocket.isOver(self.io, own.next_try)) break own;
+                pause = websocket.earlier(self.io, pause, own.next_try);
             } else {
-                self.is_swept.wait(self.io, &self.mutex) catch return;
+                self.is_swept.waitTimeout(self.io, &self.mutex, pause) catch |err| if (err == error.Canceled) return;
                 continue;
             };
             context.is_asked = true;
@@ -473,9 +500,10 @@ pub const Hub = struct {
         self.write(id, text, milliseconds(self.io, connection.POST_MS)) catch |err| return if (err == error.Timeout) error.Timeout else error.ConnectionClosed;
     }
 
-    /// Whether something of those that left is still there, or on its way.
+    /// Whether something of those that left is still there, or on its way. What the browser
+    /// does not want to remove does not count.
     fn hasLeftovers(self: *const Hub) bool {
-        for (self.contexts.items) |own| if (own.port == null) return true;
+        for (self.contexts.items) |*own| if (own.isLeaving()) return true;
         for (self.pending.values()) |own| if (own.port == null and own.kind == .make_context) return true;
         return false;
     }
@@ -1042,6 +1070,46 @@ test "the contexts of a worker that leaves are removed, also those that are stil
     defer reply.cancel(testing.io) catch {};
     _ = try rig.workers[1].call(arena, "B.b", struct {}{}, soon(), {});
     try testing.expectEqual(0, rig.ports[1].inbox.len);
+}
+
+test "a context that the browser does not want to remove is not forgotten, and asked for again" {
+    // It says that it gives up.
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    const refused = "\"error\":{\"code\":-32000,\"message\":\"not now\"}";
+    const gone = "\"error\":{\"code\":-32000,\"message\":\"Failed to find context with id C1\"}";
+    // What the browser says each time, and how many contexts it is known to have then.
+    for ([_]struct { []const []const u8, usize }{
+        .{ &.{ refused, "\"result\":{}" }, 0 },
+        .{ &.{ refused, refused, gone }, 0 },
+        .{ &.{gone}, 0 },
+        // It is left in peace at some time, and nobody waits for it.
+        .{ &.{ refused, refused, refused }, 1 },
+    }) |case| for ([_]bool{ true, false }) |is_asked_by_worker| {
+        var rig: Rig = try .init();
+        defer rig.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        try rig.makeContext(0, arena_state.allocator(), "C1");
+        const Browser = struct {
+            fn run(loop: *pipe.Loop, answers: []const []const u8) anyerror!void {
+                for (answers, 2..) |own, id| {
+                    var buffer: [2][128]u8 = undefined;
+                    try answer(loop, try std.mem.print(&buffer[0], "\"id\":{d},\"method\":\"Target.disposeBrowserContext\",\"params\":{{\"browserContextId\":\"C1\"}}", .{id}), try std.mem.print(&buffer[1], "{{\"id\":{d},{s}}}\x00", .{ id, own }));
+                }
+            }
+        };
+        var task = try testing.io.concurrent(Browser.run, .{ &rig.loop, case[0] });
+        defer task.cancel(testing.io) catch {};
+        if (is_asked_by_worker) try testing.expectEqual(case[0].len == 1, rig.workers[0].dispose("C1", soon()));
+        const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+        rig.leave(0);
+        try task.await(testing.io);
+        try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < LEAVE_MS / 2);
+        try testing.expectEqual(case[1], rig.hub.contexts.items.len);
+        try testing.expect(!rig.hub.hasLeftovers());
+    };
 }
 
 fn waitForever(worker: *Connection, has_begun: *Io.Event) anyerror!void {
