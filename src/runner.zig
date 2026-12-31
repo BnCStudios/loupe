@@ -37,6 +37,8 @@ const COUNT_MS: u32 = 5_000;
 const COUNT_PAUSE_MS: i64 = 100;
 /// What a browser that opened no page in time gets to say anything at all.
 const PROBE_MS: u32 = 3_000;
+/// How long before its time a wait can end. On macOS it is up to a millisecond.
+const EARLY_MS: u32 = 5;
 
 pub const Test = struct {
     name: []const u8,
@@ -424,7 +426,7 @@ const Worker = struct {
                 if (err != error.Timeout) return self.finish(result, start_at, err, browser.problem());
                 // The browser has no words for that.
                 const gpa = self.state.gpa;
-                const text = (if (isPast(io, limit))
+                const text = (if (isNearly(io, limit))
                     std.fmt.allocPrint(gpa, "the test took longer than {d} ms: its page did not open", .{timeout_ms})
                 else
                     std.fmt.allocPrint(gpa, "its page did not open in {d} ms", .{browser.timeout_ms})) catch &.{};
@@ -441,11 +443,12 @@ const Worker = struct {
         page.cutoff = limit;
         const Body = struct {
             fn run(body: *const Test, on: *Page, is_done: *Io.Event, is_past: *bool, own_io: Io, end: Io.Timeout) anyerror!void {
-                defer {
-                    is_past.* = isPast(own_io, end);
-                    is_done.set(own_io);
-                }
-                return body.call(body.context, on);
+                defer is_done.set(own_io);
+                body.call(body.context, on) catch |err| {
+                    is_past.* = if (err == error.Timeout) isNearly(own_io, end) else isPast(own_io, end);
+                    return err;
+                };
+                is_past.* = isPast(own_io, end);
             }
         };
         var is_done: Io.Event = .unset;
@@ -528,6 +531,12 @@ fn hasEnded(browser: *Browser) bool {
 
 fn isPast(io: Io, limit: Io.Timeout) bool {
     return @import("websocket.zig").isOver(io, limit);
+}
+
+/// Whether a wait that has just ended can have been for `limit`.
+fn isNearly(io: Io, limit: Io.Timeout) bool {
+    const left = limit.toDurationFromNow(io) orelse return false;
+    return left.raw.nanoseconds <= EARLY_MS * std.time.ns_per_ms;
 }
 
 const testing = std.testing;

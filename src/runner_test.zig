@@ -443,18 +443,26 @@ fn passLate(page: *loupe.Page) !void {
     try testing.io.sleep(.fromNanoseconds(left.nanoseconds + 300 * std.time.ns_per_ms), .awake);
 }
 
+/// As a wait for the end of the test that ends a moment too soon, which happens on macOS.
+fn endEarly(page: *loupe.Page) !void {
+    while (page.cutoff.toDurationFromNow(testing.io).?.raw.nanoseconds > 4 * std.time.ns_per_ms) {}
+    return error.Timeout;
+}
+
 test "a test that passes after its time has failed" {
     var stand: Stand = try .init("/");
     defer stand.deinit();
     home = stand.url;
-    const tests = [_]loupe.runner.Test{ .of("visit", visit), .of("late", passLate), .of("visit", visit) };
+    const tests = [_]loupe.runner.Test{ .of("visit", visit), .of("late", passLate), .of("early", endEarly), .of("visit", visit) };
     var options = stand.options(1, true);
     options.timeout_ms = 5_000;
     var report = try stand.run(&tests, options);
     defer report.deinit();
-    try testing.expectEqual(1, report.failedCount());
-    try testing.expectEqual(error.Timeout, report.results[1].err.?);
-    try testing.expectEqualStrings("the test took longer than 5000 ms", report.results[1].problem);
+    try testing.expectEqual(2, report.failedCount());
+    for (report.results[1..3]) |result| {
+        try testing.expectEqual(error.Timeout, result.err.?);
+        try testing.expectEqualStrings("the test took longer than 5000 ms", result.problem);
+    }
 }
 
 test "a test whose page does not open in time says so" {
