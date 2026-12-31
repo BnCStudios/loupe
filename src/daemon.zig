@@ -2021,7 +2021,8 @@ test "a page that failed many times is still looked after, until it is gone" {
         try testing.expectEqual(pause_ms, entry.pause_ms);
         try testing.expect(!try d.pumpPages());
         try testing.expectEqual(pause_ms, entry.pause_ms);
-        try testing.io.sleep(.fromMilliseconds(pause_ms + 1), .awake);
+        // A sleep can end before the clock says so.
+        while (!isOver(testing.io, entry.paused_until.?)) try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
     try stand.pump(&stand.fake.dialogs);
     try testing.expectEqual(0, entry.pause_ms);
