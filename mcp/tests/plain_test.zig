@@ -131,6 +131,10 @@ const special = [_]Case{
     .{ "<details><summary>a</summary>b</details>", "" },
     .{ "<p>a</p><p>b</p><section hidden aria-owns=x></section><b id=x>c</b>", "" },
     .{ "<select style='text-transform:uppercase'><option>s</select>", "" },
+    .{ "<select><option value='' selected hidden>Choose</option><option>A</option></select>", "" },
+    .{ "<select><option>A</option><option style='display:none'>B</option></select>", "" },
+    .{ "<select><option>A</option><option style='visibility:hidden'>B</option></select>", "" },
+    .{ "<style>.gone { display: none }</style><select><option>A</option><option class=gone>B</option></select>", "" },
     .{ "<p style='display:grid'>a</p><p title=t></p>", "" },
     .{ "<input placeholder=' '>", "" },
     .{ "<svg><title>x</title></svg><p>x</p>", "" },
@@ -244,7 +248,7 @@ const grower =
     \\        case "button": if (next(8) === 0) child.disabled = true; if (next(5) === 0) child.setAttribute("aria-expanded", pick(["true", "false"])); if (next(5) === 0) child.setAttribute("aria-label", pick(["x", "one two", " y "])); fillInline(child); break;
     \\        case "input": child.type = pick(["text", "text", "search", "email", "checkbox", "radio", "password", "button", "hidden", "number"]); if (next(2)) child.value = pick(["7", " a  b", "x@y"]); if (next(3) === 0) child.checked = true; if (next(3) === 0) child.placeholder = "ph"; if (next(3) === 0) child.setAttribute("aria-label", "al"); if (next(6) === 0) child.required = true; break;
     \\        case "textarea": child.value = pick(words); break;
-    \\        case "select": child.innerHTML = "<option>S <option>  M  x"; child.selectedIndex = next(2); break;
+    \\        case "select": child.innerHTML = "<option>S <option>  M  x"; child.selectedIndex = next(2); if (seed % 7 === 0) child.options[seed % 2].hidden = true; break;
     \\        case "img": child.src = "data:image/gif;base64,R0lGODlhAQABAAAAACw="; if (next(10)) child.alt = pick(["pic", " two words "]); break;
     \\        case "label": { const field = make(pick(["input", "textarea", "select"])); if (field.localName === "select") field.innerHTML = "<option>S"; if (next(3)) { text(child); fillInline(child); child.append(field); if (next(3) === 0) text(child); } else { field.id = "f" + next(99999); child.htmlFor = field.id; text(child); child.after(field); } break; }
     \\        case "p": case "h1": case "h3": next(3) ? fillInline(child) : fill(child, depth + 1); break;

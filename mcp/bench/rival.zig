@@ -632,7 +632,7 @@ fn listArms(arena: Allocator, command: *const Command, browser: []const u8) Allo
     var arms: std.ArrayList(Arm) = .empty;
     const own = try arena.dupe([]const u8, &.{ command.loupe_mcp, "--chrome", browser });
     const warm = try arena.dupe([]const u8, &.{ command.loupe_mcp, "--chrome", browser, "--warm" });
-    try arms.append(arena, .{ .name = "loupe", .about = "loupe-mcp, one `exec` for each step; its snapshots end after 2000 nodes", .kind = .loupe, .argv = own });
+    try arms.append(arena, .{ .name = "loupe", .about = "loupe-mcp, one `exec` for each step; its snapshots end after 2000 nodes, and only ref, role, name and value of each are sent", .kind = .loupe, .argv = own });
     try arms.append(arena, .{ .name = "loupe-warm", .about = "the same with --warm, after 800 ms alone", .kind = .loupe, .argv = warm, .is_warm = true });
     try arms.append(arena, .{ .name = "loupe-script", .about = "loupe-mcp, all steps in one `exec`: fewer calls than the other arms, and snapshots stay in the server", .kind = .loupe_script, .argv = own });
     if (command.baseline) |path| try arms.append(arena, .{ .name = "loupe-baseline", .about = "an older loupe-mcp, one `exec` for each step", .kind = .loupe, .argv = try arena.dupe([]const u8, &.{ path, "--chrome", browser }) });

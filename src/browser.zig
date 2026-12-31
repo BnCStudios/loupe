@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Io = std.Io;
+const bound = @import("bound.zig");
 const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
 const hubs = @import("hub.zig");
@@ -23,6 +24,9 @@ const DISPOSE_MS: u32 = 5_000;
 const LAST_WORDS_MS: u32 = 1_000;
 const WIPE_TRIES: usize = 40;
 const WIPE_PAUSE_MS: i64 = 50;
+/// In each profile, and locked for as long as somebody has it.
+const LOCK_NAME = "loupe.lock";
+const TOKEN_BYTES: usize = 8;
 
 /// Names the executable instead of the usual places.
 pub const env_name = "CHROME";
@@ -49,6 +53,10 @@ pub const Options = struct {
     } = .websocket,
     /// Limit for the start, and for each command of a page.
     timeout_ms: u32 = 30_000,
+    /// Whether Linux kills Chromium when the thread that starts it ends, however that ends. For
+    /// programs whose threads last as long as they do, as those of `Io.Threaded` do. Windows
+    /// always ends Chromium with the program. Elsewhere only one with pipes leaves by itself.
+    is_tied: bool = false,
     /// Gets the last words of a Chromium that did not start.
     log: ?*Io.Writer = null,
 };
@@ -66,7 +74,7 @@ pub const Context = struct {
 
     /// Opens an empty tab. Close it with `Page.deinit` before the context.
     pub fn newPage(self: *Context) !Page {
-        return .open(self.browser.control, self.id, self.browser.timeout_ms);
+        return .open(self.browser.control, self.id, self.browser.timeout_ms, milliseconds(self.browser.io, self.browser.timeout_ms));
     }
 
     /// Removes the cookies and the storage, unless they are those that the browser
@@ -85,9 +93,12 @@ pub const Browser = struct {
     io: Io,
     /// Without an id if this did not start the browser.
     process: std.process.Child,
+    job: bound.Job = .{},
     /// Absolute path of the directory that belongs to this browser alone. Empty if
     /// this did not start the browser.
     profile: []u8,
+    /// Says that the profile is in use, where files can be locked.
+    lock: ?Io.File = null,
     /// Null if this did not start the browser.
     stderr: ?*Stderr,
     /// Shared by all pages.
@@ -106,6 +117,9 @@ pub const Browser = struct {
         const profile = try makeProfile(gpa, io, options.profile_parent);
         errdefer gpa.free(profile);
         errdefer wipe(io, profile);
+        // Some file systems have no locks. Then nobody finds out that it is stale.
+        const lock = lockProfile(io, profile) catch null;
+        errdefer if (lock) |own| own.close(io);
 
         const has_pipe = options.transport == .pipe;
         const pair: ?pipe.Pair = if (has_pipe and builtin.os.tag == .windows) try .init(io) else null;
@@ -131,15 +145,17 @@ pub const Browser = struct {
         if (options.has_no_sandbox) try argv.append(gpa, "--no-sandbox");
         try argv.appendSlice(gpa, options.extra_args);
         try argv.append(gpa, "about:blank");
-        var process = try std.process.spawn(io, .{
+        var started = try bound.spawn(gpa, io, .{
             .argv = argv.items,
             .environ_map = environ_map,
             .stdin = if (is_dup) .pipe else .ignore,
             .stdout = if (is_dup) .pipe else .ignore,
             .stderr = .pipe,
             .inherit_files = if (pair) |*own| &own.theirs else &.{},
-        });
-        errdefer end(io, &process);
+        }, options.is_tied);
+        errdefer started.job.close();
+        const process = &started.child;
+        errdefer end(io, process);
         if (pair) |own| {
             own.closeTheirs(io);
             untaken = null;
@@ -152,8 +168,8 @@ pub const Browser = struct {
         // The task has to be over before `end` closes the pipe.
         errdefer {
             // Nobody has asked it to leave, and it may be hung.
-            kill(&process);
-            stop(io, &process, stderr);
+            kill(process);
+            stop(io, process, stderr);
         }
 
         const timeout = milliseconds(io, options.timeout_ms);
@@ -173,8 +189,10 @@ pub const Browser = struct {
         return .{
             .gpa = gpa,
             .io = io,
-            .process = process,
+            .process = process.*,
+            .job = started.job,
             .profile = profile,
+            .lock = lock,
             .stderr = stderr,
             .control = control,
             .timeout_ms = options.timeout_ms,
@@ -244,8 +262,10 @@ pub const Browser = struct {
             if (builtin.os.tag == .windows) self.control.root.post("Browser.close", struct {}{}) catch {};
             stop(self.io, &self.process, stderr);
             end(self.io, &self.process);
+            self.job.close();
             self.gpa.destroy(stderr);
             dropSocket(self.io, self.profile);
+            if (self.lock) |lock| lock.close(self.io);
             wipe(self.io, self.profile);
         } else self.control.settle(milliseconds(self.io, DISPOSE_MS));
         self.control.destroy();
@@ -269,10 +289,18 @@ pub const Browser = struct {
     /// Opens an empty tab with cookies and storage of its own, which are gone after
     /// `Page.deinit`. Close it before the browser.
     pub fn openPage(self: *Browser) !Page {
-        const id = try self.makeContext();
+        return self.openPageUntil(.none);
+    }
+
+    /// As `openPage`, and all of it has to be done at `end`, if that comes before the limit
+    /// for a command.
+    pub fn openPageUntil(self: *Browser, end_at: Io.Timeout) !Page {
+        // One limit for the context and the page, so that they do not add up.
+        const timeout = websocket.earlier(self.io, milliseconds(self.io, self.timeout_ms), end_at);
+        const id = try self.makeContext(timeout);
         defer self.gpa.free(id);
         errdefer self.dispose(id);
-        var page: Page = try .open(self.control, id, self.timeout_ms);
+        var page: Page = try .open(self.control, id, self.timeout_ms, timeout);
         page.owns_context = true;
         return page;
     }
@@ -280,7 +308,7 @@ pub const Browser = struct {
     /// Makes a context for pages that share cookies and storage. The browser must
     /// not move while it is in use.
     pub fn newContext(self: *Browser) !Context {
-        return .{ .browser = self, .id = try self.makeContext() };
+        return .{ .browser = self, .id = try self.makeContext(milliseconds(self.io, self.timeout_ms)) };
     }
 
     /// The context that the browser starts with, which for a browser of a person has
@@ -289,12 +317,12 @@ pub const Browser = struct {
         return .{ .browser = self, .id = &.{} };
     }
 
-    fn makeContext(self: *Browser) ![]u8 {
+    fn makeContext(self: *Browser, timeout: Io.Timeout) ![]u8 {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         // Such a context lives in memory. The databases of a new profile are written
         // through to the disk first, which held up the first request for seconds.
-        const made = try self.control.callToMake(arena_state.allocator(), .context, "Target.createBrowserContext", .{ .disposeOnDetach = true }, milliseconds(self.io, self.timeout_ms));
+        const made = try self.control.callToMake(arena_state.allocator(), .context, "Target.createBrowserContext", .{ .disposeOnDetach = true }, timeout);
         const id = connection.string(connection.member(made, "browserContextId")) orelse return error.UnexpectedReply;
         errdefer self.dispose(id);
         return self.gpa.dupe(u8, id);
@@ -302,8 +330,7 @@ pub const Browser = struct {
 
     fn dispose(self: *Browser, context_id: []const u8) void {
         if (context_id.len == 0) return;
-        // It has gone already if the connection has.
-        self.control.remove(.context, context_id, milliseconds(self.io, DISPOSE_MS)) catch {};
+        _ = self.control.dispose(context_id, milliseconds(self.io, DISPOSE_MS));
     }
 };
 
@@ -454,7 +481,7 @@ fn parseAddress(text: []const u8) ?struct { u16, []const u8 } {
 const private_dir: Io.Dir.Permissions = if (Io.Dir.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir;
 
 fn makeProfile(gpa: Allocator, io: Io, parent: []const u8) ![]u8 {
-    var token: [8]u8 = undefined;
+    var token: [TOKEN_BYTES]u8 = undefined;
     io.random(&token);
     const path = try std.fmt.allocPrint(gpa, "{s}/{x}", .{ parent, &token });
     defer gpa.free(path);
@@ -467,6 +494,43 @@ fn makeProfile(gpa: Allocator, io: Io, parent: []const u8) ![]u8 {
     const real = try cwd.realPathFileAlloc(io, path, gpa);
     defer gpa.free(real);
     return gpa.dupe(u8, real);
+}
+
+fn lockProfile(io: Io, profile: []const u8) !Io.File {
+    var dir = try Io.Dir.cwd().openDir(io, profile, .{});
+    defer dir.close(io);
+    // It has its name only once it is locked, so that nobody finds one that is not.
+    const lock = try dir.createFile(io, LOCK_NAME ++ ".new", .{ .exclusive = true, .lock = .exclusive });
+    errdefer lock.close(io);
+    try dir.rename(LOCK_NAME ++ ".new", dir, LOCK_NAME, io);
+    return lock;
+}
+
+/// Removes the profiles in `parent` that nobody uses any more, because the program that made
+/// them was killed. Leaves everything there that is not a profile of loupe.
+pub fn removeStaleProfiles(gpa: Allocator, io: Io, parent: []const u8) (Allocator.Error || Io.Cancelable)!void {
+    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch |err| return if (err == error.Canceled) error.Canceled else {};
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch |err| return if (err == error.Canceled) error.Canceled else {}) |entry| {
+        if (entry.kind != .directory or !isToken(entry.name)) continue;
+        var own = dir.openDir(io, entry.name, .{ .follow_symlinks = false }) catch |err| if (err == error.Canceled) return error.Canceled else continue;
+        defer own.close(io);
+        const lock = own.openFile(io, LOCK_NAME, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| if (err == error.Canceled) return error.Canceled else continue;
+        lock.close(io);
+        const path = try std.fs.path.join(gpa, &.{ parent, entry.name });
+        defer gpa.free(path);
+        dropSocket(io, path);
+        wipe(io, path);
+        try io.checkCancel();
+    }
+}
+
+fn isToken(name: []const u8) bool {
+    if (name.len != 2 * TOKEN_BYTES) return false;
+    return for (name) |byte| {
+        if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) break false;
+    } else true;
 }
 
 /// Some builds of Chromium keep the socket that finds a second start of the same
@@ -573,6 +637,41 @@ fn isExecutable(io: Io, path: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "only a profile that nobody uses any more is stale" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(parent);
+    var profiles: [2][]u8 = undefined;
+    for (&profiles) |*profile| profile.* = try makeProfile(testing.allocator, io, parent);
+    defer for (profiles) |profile| testing.allocator.free(profile);
+    // These are not known to be stale: one is about to be locked, and the others are of somebody else.
+    const others = [_][]const u8{ "0123456789abcdef", "0123456789abcdeg", "0123456789abcde", "notes" };
+    for (others) |name| try tmp.dir.createDir(io, name, .default_dir);
+    for (others[1..]) |name| {
+        var dir = try tmp.dir.openDir(io, name, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = LOCK_NAME, .data = "" });
+    }
+
+    const lock = try lockProfile(io, profiles[0]);
+    {
+        const stale = try lockProfile(io, profiles[1]);
+        defer stale.close(io);
+        try removeStaleProfiles(testing.allocator, io, parent);
+        for (profiles) |profile| try Io.Dir.cwd().access(io, profile, .{});
+    }
+    try removeStaleProfiles(testing.allocator, io, parent);
+    try Io.Dir.cwd().access(io, profiles[0], .{});
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, profiles[1], .{}));
+    lock.close(io);
+    try removeStaleProfiles(testing.allocator, io, parent);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, profiles[0], .{}));
+    for (others) |name| try tmp.dir.access(io, name, .{});
+    try removeStaleProfiles(testing.allocator, io, "no/such/directory");
+}
 
 test "the address is found in the last line" {
     const port, const path = parseAddress("[1:2] some warning\nDevTools listening on ws://127.0.0.1:4321/devtools/browser/ab-c\r").?;
@@ -758,6 +857,52 @@ const FakeBrowser = struct {
         }
     }
 };
+
+/// Gives a context after a while, and never a page in it.
+fn answerSlowly(fake: *FakeBrowser, pause_ms: i64) anyerror!void {
+    try testing.expect(std.mem.find(u8, try fake.loop.hear(), "Target.createBrowserContext") != null);
+    try testing.io.sleep(.fromMilliseconds(pause_ms), .awake);
+    try fake.loop.write("{\"id\":1,\"result\":{\"browserContextId\":\"C\"}}\x00");
+    try testing.expect(std.mem.find(u8, try fake.loop.hear(), "Target.createTarget") != null);
+    try testing.expect(std.mem.find(u8, try fake.loop.hear(), "Target.disposeBrowserContext") != null);
+    try fake.loop.write("{\"id\":3,\"result\":{}}\x00");
+}
+
+test "the context and the page have one limit together" {
+    for ([_]bool{ true, false }) |is_of_command| {
+        var fake: FakeBrowser = try .init();
+        defer fake.browser.deinit();
+        // First, so that nobody waits for the page that never comes.
+        defer fake.loop.peer.deinit();
+        if (is_of_command) fake.browser.timeout_ms = 1_500;
+        var task = try testing.io.concurrent(answerSlowly, .{ &fake, 1_000 });
+        defer _ = task.cancel(testing.io) catch {};
+        const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+        try testing.expectError(error.Timeout, if (is_of_command) fake.browser.openPage() else fake.browser.openPageUntil(milliseconds(testing.io, 1_500)));
+        const took = start.untilNow(testing.io).raw.toMilliseconds();
+        errdefer std.debug.print("{d} ms\n", .{took});
+        try testing.expect(took >= 1_490 and took < 2_300);
+        try task.await(testing.io);
+    }
+}
+
+test "a context that the browser refuses to remove is asked for again" {
+    const dispose = "\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"C\"}";
+    const refused = "\"error\":{\"message\":\"not now\"}";
+    for ([_]struct { []const [2][]const u8, bool }{
+        .{ &.{ .{ dispose, refused }, .{ dispose, "\"result\":{}" } }, true },
+        .{ &.{ .{ dispose, refused }, .{ dispose, "\"error\":{\"message\":\"Failed to find context with id C\"}" } }, true },
+        .{ &.{ .{ dispose, refused }, .{ dispose, refused }, .{ dispose, refused } }, false },
+    }) |case| {
+        var fake: FakeBrowser = try .init();
+        defer fake.loop.peer.deinit();
+        defer fake.browser.deinit();
+        var task = try testing.io.concurrent(FakeBrowser.answer, .{ &fake, case[0] });
+        defer _ = task.cancel(testing.io) catch {};
+        try testing.expectEqual(case[1], fake.browser.control.dispose("C", milliseconds(testing.io, 10_000)));
+        try task.await(testing.io);
+    }
+}
 
 test "a page that cannot be opened leaves neither a tab nor a context" {
     const context: [2][]const u8 = .{ "Target.createBrowserContext", "\"result\":{\"browserContextId\":\"C\"}" };

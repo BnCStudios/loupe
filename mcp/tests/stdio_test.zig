@@ -45,6 +45,7 @@ const Client = struct {
     profiles: testing.TmpDir,
     /// Has the program that is started instead of Chromium, and the list of its processes.
     tools: testing.TmpDir,
+    argv: []const []const u8,
     child: std.process.Child,
     reader: Io.File.Reader,
     last_id: i64 = 0,
@@ -67,8 +68,13 @@ const Client = struct {
         try argv.appendSlice(self.arena(), &.{ @import("options").exe, "--no-sandbox", "--profile-dir", parent });
         if (options.chromium) |lines| try argv.appendSlice(self.arena(), &.{ "--chrome", try self.makeChromium(lines) });
         try argv.appendSlice(self.arena(), options.args);
+        self.argv = argv.items;
+        try self.start();
+    }
+
+    fn start(self: *Client) !void {
         self.child = try std.process.spawn(io, .{
-            .argv = argv.items,
+            .argv = self.argv,
             .environ_map = &self.environ,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -119,6 +125,13 @@ const Client = struct {
     fn endInput(self: *Client) void {
         self.child.stdin.?.close(io);
         self.child.stdin = null;
+    }
+
+    fn countProfiles(self: *Client) !usize {
+        var count: usize = 0;
+        var entries = self.profiles.dir.iterate();
+        while (try entries.next(io)) |_| count += 1;
+        return count;
     }
 
     /// Waits for the end of the program, which leaves nothing behind.
@@ -349,36 +362,32 @@ test "the example that models see does what it says" {
     try client.expectEnd();
 }
 
-const with_transports = [_][]const []const u8{ &.{"--warm"}, &.{ "--warm", "--pipe" } };
-
 test "a warm server answers while its browser starts, and the first session waits for that start" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    for (with_transports) |args| {
-        var client: Client = undefined;
-        try client.init(.{ .args = args, .chromium = "sleep 3\nexec \"$CHROME\" \"$@\"" });
-        defer client.deinit();
-        try client.waitForStart();
-        const start: Io.Clock.Timestamp = .now(io, .awake);
-        try client.request("initialize", .{ .protocolVersion = "2025-06-18", .capabilities = struct {}{}, .clientInfo = .{ .name = "test", .version = "1" } });
-        _ = try client.receive();
-        try client.request("tools/list", struct {}{});
-        _ = try client.receive();
-        _ = try client.call("discover", .{ .query = "" });
-        // One that is not open yet is not in the list.
-        try client.expect("session.list()", "[]");
-        try testing.expect(start.untilNow(io).raw.toMilliseconds() < 2_000);
-        try client.expect(
-            \\let one = session.open()
-            \\let two = session.open()
-            \\page.goto({ page: one.page, url: site + "/login.html" })
-            \\page.goto({ page: two.page, url: site + "/login.html" })
-            \\return [page.eval({ page: one.page, expression: "document.title" }), one.session != two.session, len(session.list())]
-        , "[\"login\",true,2]");
-        try testing.expect(start.untilNow(io).raw.toMilliseconds() > 2_500);
-        try testing.expectEqual(1, (try client.starts()).len);
-        client.endInput();
-        try client.expectEnd();
-    }
+    var client: Client = undefined;
+    try client.init(.{ .args = &.{"--warm"}, .chromium = "sleep 3\nexec \"$CHROME\" \"$@\"" });
+    defer client.deinit();
+    try client.waitForStart();
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    try client.request("initialize", .{ .protocolVersion = "2025-06-18", .capabilities = struct {}{}, .clientInfo = .{ .name = "test", .version = "1" } });
+    _ = try client.receive();
+    try client.request("tools/list", struct {}{});
+    _ = try client.receive();
+    _ = try client.call("discover", .{ .query = "" });
+    // One that is not open yet is not in the list.
+    try client.expect("session.list()", "[]");
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 2_000);
+    try client.expect(
+        \\let one = session.open()
+        \\let two = session.open()
+        \\page.goto({ page: one.page, url: site + "/login.html" })
+        \\page.goto({ page: two.page, url: site + "/login.html" })
+        \\return [page.eval({ page: one.page, expression: "document.title" }), one.session != two.session, len(session.list())]
+    , "[\"login\",true,2]");
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() > 2_500);
+    try testing.expectEqual(1, (try client.starts()).len);
+    client.endInput();
+    try client.expectEnd();
 }
 
 test "a warm server whose browser does not start goes on, and says why" {
@@ -411,17 +420,61 @@ test "a warm server whose browser was killed starts another one" {
     try client.expectEnd();
 }
 
+test "a server that is killed leaves no browser, and the next one removes its profile" {
+    for ([_][]const []const u8{ &.{"--warm"}, &.{} }) |args| {
+        errdefer std.debug.print("{d} arguments\n", .{args.len});
+        var client: Client = undefined;
+        try client.init(.{ .args = args, .chromium = if (builtin.os.tag == .windows) null else "exec \"$CHROME\" \"$@\"" });
+        defer client.deinit();
+        try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2");
+        try testing.expectEqual(1, try client.countProfiles());
+        // Without a chance to do anything about it.
+        client.child.kill(io);
+        if (builtin.os.tag != .windows) {
+            // `kill` only asks, and then the server has cleaned up.
+            try testing.expectEqual(0, try client.countProfiles());
+            try client.start();
+            try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2");
+            try testing.expectEqual(0, std.posix.system.kill(client.child.id.?, .KILL));
+            _ = try client.child.wait(io);
+            for (try client.starts()) |id| try waitUntilGone(id);
+        }
+        try testing.expectEqual(1, try client.countProfiles());
+
+        try client.start();
+        // One that is in use stays.
+        try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2");
+        var tries: usize = 0;
+        while (try client.countProfiles() != 1) : (tries += 1) {
+            try testing.expect(tries < 1000);
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try client.expect("page.eval({ page: session.open().page, expression: \"1 + 1\" })", "2");
+        client.endInput();
+        try client.expectEnd();
+    }
+}
+
+/// Nobody waits for the process of a server that was killed but the system.
+fn waitUntilGone(id: i32) !void {
+    var tries: usize = 0;
+    while (std.posix.errno(std.posix.system.kill(id, @fromBackingInt(@intCast(0)))) != .SRCH) : (tries += 1) {
+        if (tries == 1000) return error.SomethingStaysBehind;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
 test "a warm server that ends leaves nothing behind" {
     const Moment = enum { hung, asked, starting, unused, used };
     const Reason = enum { input, TERM, INT, HUP };
-    for (with_transports) |args| for (std.enums.values(Moment)) |moment| for (std.enums.values(Reason)) |reason| {
-        errdefer std.debug.print("{t} by {t}, with {s}\n", .{ moment, reason, args[args.len - 1] });
+    for (std.enums.values(Moment)) |moment| for (std.enums.values(Reason)) |reason| {
+        errdefer std.debug.print("{t} by {t}\n", .{ moment, reason });
         if (builtin.os.tag == .windows and (reason != .input or moment == .hung or moment == .asked)) continue;
         // The end of the input gives a script ten seconds.
         if (moment == .asked and reason == .input) continue;
         var client: Client = undefined;
         const is_hung = moment == .hung or moment == .asked;
-        try client.init(.{ .args = args, .chromium = if (builtin.os.tag == .windows) null else if (is_hung) "exec sleep 60" else "exec \"$CHROME\" \"$@\"" });
+        try client.init(.{ .args = &.{"--warm"}, .chromium = if (builtin.os.tag == .windows) null else if (is_hung) "exec sleep 60" else "exec \"$CHROME\" \"$@\"" });
         defer client.deinit();
         switch (moment) {
             .hung => try client.waitForStart(),

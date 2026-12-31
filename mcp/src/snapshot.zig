@@ -14,8 +14,12 @@ pub const MAX_NODES: usize = 2_000;
 pub const MAX_VIEW_BYTES: usize = 256 * 1024;
 /// Longest text shown of a name, a value or an attribute.
 pub const MAX_TEXT_BYTES: usize = 300;
+/// Longest address shown of a page, in bytes of JSON.
+pub const MAX_URL_BYTES: usize = 2_000;
 /// Most revisions kept for a page.
 pub const MAX_REVISIONS: usize = 16;
+/// How often another budget is remembered for a page, also of revisions that are not kept.
+const MAX_BUDGETS: usize = 256;
 
 /// Names one node for as long as it lives, and never another one. Clients treat it as
 /// opaque.
@@ -52,13 +56,32 @@ pub const Ref = struct {
 
 /// A text of a page. Only its start is kept, but all of it is compared.
 pub const Text = struct {
-    shown: []const u8,
-    digest: [16]u8,
+    shown: []const u8 = "",
+    digest: [16]u8 = @splat(0),
 
     pub fn of(arena: Allocator, full: []const u8) Allocator.Error!Text {
+        return .{ .shown = try clip(arena, full, MAX_TEXT_BYTES), .digest = digestOf(full) };
+    }
+
+    /// Shows not more than `max` bytes of JSON, and a mark if that is not all.
+    pub fn within(arena: Allocator, full: []const u8, max: usize) Allocator.Error!Text {
+        var room = max;
+        const end = for (full, 0..) |byte, at| {
+            const cost: usize = switch (byte) {
+                '"', '\\' => 2,
+                0...0x1f => 6,
+                else => 1,
+            };
+            if (cost > room) break at;
+            room -= cost;
+        } else full.len;
+        return .{ .shown = try clip(arena, full, end), .digest = digestOf(full) };
+    }
+
+    fn digestOf(full: []const u8) [16]u8 {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
-        return .{ .shown = try clip(arena, full, MAX_TEXT_BYTES), .digest = digest[0..16].* };
+        return digest[0..16].*;
     }
 
     pub fn eql(a: Text, b: Text) bool {
@@ -186,8 +209,8 @@ pub fn difference(arena: Allocator, was: Node, is: Node, is_click: bool) Allocat
 
 pub const View = struct {
     document: u32,
-    url: []const u8,
-    title: []const u8,
+    url: Text,
+    title: Text,
     /// Parents come before their children, and siblings in order.
     nodes: []const Node,
     /// How many nodes did not fit. Those at the end, unless there is a budget.
@@ -199,7 +222,7 @@ pub const View = struct {
 
     fn eql(a: View, b: View) bool {
         if (a.document != b.document or a.cut != b.cut or a.cut_controls != b.cut_controls or a.max_bytes != b.max_bytes or a.nodes.len != b.nodes.len) return false;
-        if (!std.mem.eql(u8, a.url, b.url) or !std.mem.eql(u8, a.title, b.title)) return false;
+        if (!a.url.eql(b.url) or !a.title.eql(b.title)) return false;
         for (a.nodes, b.nodes) |one, other| if (!one.eql(other)) return false;
         return true;
     }
@@ -273,6 +296,11 @@ pub const History = struct {
     gpa: Allocator,
     revisions: std.ArrayList(Revision) = .empty,
     last: u32 = 0,
+    /// The budgets of all revisions, in order. One is listed only if it is another one than that
+    /// of the revision before it.
+    budgets: std.ArrayList(Budget) = .empty,
+
+    const Budget = struct { first: u32, max_bytes: ?usize };
 
     pub const Revision = struct {
         number: u32,
@@ -284,6 +312,7 @@ pub const History = struct {
     pub fn deinit(self: *History) void {
         for (self.revisions.items) |*own| own.arena.deinit();
         self.revisions.deinit(self.gpa);
+        self.budgets.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -297,13 +326,37 @@ pub const History = struct {
             return &items[items.len - 1];
         }
         try self.revisions.ensureUnusedCapacity(self.gpa, 1);
+        try self.budgets.ensureUnusedCapacity(self.gpa, 1);
         if (items.len == MAX_REVISIONS) {
             var oldest = self.revisions.orderedRemove(0);
             oldest.arena.deinit();
         }
         self.last += 1;
+        if (self.budgets.items.len == 0 or self.budgets.getLast().max_bytes != view.max_bytes) {
+            if (self.budgets.items.len == MAX_BUDGETS) _ = self.budgets.orderedRemove(0);
+            self.budgets.appendAssumeCapacity(.{ .first = self.last, .max_bytes = view.max_bytes });
+        }
         self.revisions.appendAssumeCapacity(.{ .number = self.last, .arena = arena, .view = view });
         return &self.revisions.items[self.revisions.items.len - 1];
+    }
+
+    /// The budget that revision `number` was made with, also when it is not kept any more. For a
+    /// number that nothing is known of it is the last budget that there was.
+    pub fn budgetOf(self: *const History, number: u32) ?usize {
+        const budgets = self.budgets.items;
+        if (number <= self.last) {
+            var index = budgets.len;
+            while (index > 0) {
+                index -= 1;
+                if (budgets[index].first <= number) return budgets[index].max_bytes;
+            }
+        }
+        var index = budgets.len;
+        while (index > 0) {
+            index -= 1;
+            if (budgets[index].max_bytes) |max| return max;
+        }
+        return null;
     }
 
     pub const Found = union(enum) {
@@ -470,7 +523,7 @@ const Toy = struct {
         var nodes: std.ArrayList(Node) = .empty;
         try self.list(arena, &nodes, 0);
         const kept = @min(nodes.items.len, max);
-        return .{ .document = 1, .url = "", .title = "", .nodes = nodes.items[0..kept], .cut = nodes.items.len - kept };
+        return .{ .document = 1, .url = .{}, .title = .{}, .nodes = nodes.items[0..kept], .cut = nodes.items.len - kept };
     }
 
     fn placeOf(id: i64) Node.Place {
@@ -482,7 +535,7 @@ const Toy = struct {
         const own = try arena.alloc(usize, whole.nodes.len);
         for (own, whole.nodes) |*cost, node| cost.* = 20 + @as(usize, @intCast(@mod(node.id, 9)));
         const nodes = try budget.choose(arena, arena, whole.nodes, .{ .own = own, .link = 5 }, room);
-        return .{ .document = 1, .url = "", .title = "", .nodes = nodes, .cut = whole.nodes.len - nodes.len, .max_bytes = room };
+        return .{ .document = 1, .url = .{}, .title = .{}, .nodes = nodes, .cut = whole.nodes.len - nodes.len, .max_bytes = room };
     }
 
     fn lengthOf(nodes: []const Node) usize {
@@ -584,6 +637,42 @@ test "a delta leads from any budget to any other" {
     }
 }
 
+test "a text within some bytes of JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, usize, []const u8 }{
+        .{ "abc", 3, "abc" },
+        .{ "abcd", 3, "abc\u{2026}" },
+        .{ "a\"b", 3, "a\"\u{2026}" },
+        .{ "a\"b", 4, "a\"b" },
+        .{ "a\nb", 6, "a\u{2026}" },
+        .{ "a\u{e9}", 2, "a\u{2026}" },
+        .{ "a", 0, "\u{2026}" },
+        .{ "", 0, "" },
+    }) |case| {
+        const text: Text = try .within(arena, case[0], case[1]);
+        try testing.expectEqualStrings(case[2], text.shown);
+        try testing.expect(text.eql(try .of(arena, case[0])));
+    }
+}
+
+test "the budget of a revision is known for longer than the revision" {
+    var history: History = .{ .gpa = testing.allocator };
+    defer history.deinit();
+    try testing.expectEqual(null, history.budgetOf(1));
+    _ = try addWithin(&history, 100);
+    for (0..2 * MAX_REVISIONS) |number| _ = try addNamed(&history, null, number);
+    try testing.expectEqual(MAX_REVISIONS, history.revisions.items.len);
+    try testing.expectEqual(100, history.budgetOf(1));
+    for (2..history.last + 1) |number| try testing.expectEqual(null, history.budgetOf(@intCast(number)));
+    // Of these nothing is known.
+    for ([_]u32{ 0, history.last + 1 }) |number| try testing.expectEqual(100, history.budgetOf(number));
+    for (0..MAX_BUDGETS) |number| _ = try addNamed(&history, if (number % 2 == 0) 200 else null, number);
+    try testing.expectEqual(MAX_BUDGETS, history.budgets.items.len);
+    try testing.expectEqual(200, history.budgetOf(1));
+}
+
 test "a view with another budget is another revision" {
     var history: History = .{ .gpa = testing.allocator };
     defer history.deinit();
@@ -595,17 +684,21 @@ test "a view with another budget is another revision" {
 }
 
 fn addWithin(history: *History, max_bytes: ?usize) !*const History.Revision {
+    return addNamed(history, max_bytes, 0);
+}
+
+fn addNamed(history: *History, max_bytes: ?usize, number: usize) !*const History.Revision {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     errdefer arena.deinit();
-    const nodes = try arena.allocator().dupe(Node, &.{.{ .id = 5, .role = "button", .name = try .of(arena.allocator(), "Go") }});
-    return history.add(arena, .{ .document = 1, .url = "", .title = "", .nodes = nodes, .max_bytes = max_bytes });
+    const nodes = try arena.allocator().dupe(Node, &.{.{ .id = 5, .role = "button", .name = try .of(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "Go {d}", .{number})) }});
+    return history.add(arena, .{ .document = 1, .url = .{}, .title = .{}, .nodes = nodes, .max_bytes = max_bytes });
 }
 
 fn testAdd(history: *History, name: []const u8, document: u32) !u32 {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     errdefer arena.deinit();
     const nodes = try arena.allocator().dupe(Node, &.{.{ .id = 5, .role = "button", .name = try .of(arena.allocator(), name) }});
-    return (try history.add(arena, .{ .document = document, .url = "", .title = "", .nodes = nodes })).number;
+    return (try history.add(arena, .{ .document = document, .url = .{}, .title = .{}, .nodes = nodes })).number;
 }
 
 test "a ref is judged by the revision that the caller saw" {

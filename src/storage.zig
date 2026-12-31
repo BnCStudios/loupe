@@ -464,7 +464,7 @@ test "a tab that comes too late is closed again, also in a context without a nam
     {
         const connection: *Connection = try .create(testing.allocator, testing.io, .{ .pipe = fake.loop.client });
         defer connection.destroy();
-        var page: Page = try .open(connection, "", 10_000);
+        var page: Page = try .open(connection, "", 10_000, milliseconds(testing.io, 10_000));
         defer page.deinit();
         page.timeout_ms = 100;
         try testing.expectError(error.Timeout, Tab.open(&page));

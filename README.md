@@ -63,6 +63,10 @@ that already runs, given as `http://127.0.0.1:9222` or as its `ws://` address, a
 removes its profile, which is below `.zig-cache/loupe`. Pass `.has_no_sandbox = true` as root or in a container without
 user namespaces, and only for pages that you trust.
 
+A program that is killed cannot do that. On Windows, Chromium ends with it all the same. On Linux it does with
+`.is_tied = true`, for programs whose threads last as long as they do, and elsewhere with `.transport = .pipe`. The profile
+stays behind then, and `loupe.removeStaleProfiles` removes those that nobody uses any more.
+
 ## Page
 
 | `Page` | Does |
@@ -133,7 +137,11 @@ for (report.results) |result| if (result.err) |err| std.debug.print("{s}: {t}: {
 
 With `share_browser` all workers use one Chromium, over one pair of pipes, which takes less than half of the memory of four.
 Otherwise each worker has its own. When a browser dies, the tests that ran in it fail, and the others get a new one, up
-to three times. `gpa` has to be an allocator for several threads.
+to three times. One that opens no page in time and answers nothing else either is killed, and replaced in the same way.
+`gpa` has to be an allocator for several threads.
+
+`timeout_ms` is for all of a test, with its context and its page, and one that passes later than that has failed.
+`contexts_left` counts what the browsers did not remove although they were asked to, several times.
 
 `loupe.SharedBrowser` is what is below it: `open` gives each task a `Browser` of its own in the same Chromium.
 
@@ -167,8 +175,9 @@ its params but for the page:
     $ loupe test --workers 4 --share-browser board.json
     1 passed, 0 failed (1 worker, shared browser) in 412 ms
 
-All files are checked before anything runs. The exit code is 0 only if all tests passed, 1 if not, and 2 if the arguments
-or a file are wrong. `--json FILE` writes a report. See `loupe test --help`.
+All files are checked before anything runs. The exit code is 0 only if all tests passed and the browser removed all of their
+contexts, 1 if not, and 2 if the arguments or a file are wrong. `--json FILE` writes a report, also when no browser starts. It
+takes the place of an older one only when it is complete, and cannot be one of the files with tests. See `loupe test --help`.
 
 ## Other languages
 
@@ -227,7 +236,7 @@ defer server.deinit();
 ## Platform support
 
 All tests run on Linux, macOS and Windows, those with a real browser too. That nothing of Chromium stays behind is only
-tested on Linux. On Windows, Ctrl+C ends `loupe` at once, and then the profiles stay behind.
+tested on Linux. On Windows, Ctrl+C ends `loupe` at once, with its browsers, but the profiles stay behind.
 
 ## Roadmap
 
