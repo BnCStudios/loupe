@@ -457,6 +457,22 @@ test "a test that passes after its time has failed" {
     try testing.expectEqualStrings("the test took longer than 5000 ms", report.results[1].problem);
 }
 
+test "a test whose page does not open in time says so" {
+    var stand: Stand = try .init("/");
+    defer stand.deinit();
+    home = stand.url;
+    const tests: [3]loupe.runner.Test = @splat(.of("visit", visit));
+    var options = stand.options(1, true);
+    options.timeout_ms = 1;
+    var report = try stand.run(&tests, options);
+    defer report.deinit();
+    for (report.results) |result| {
+        try testing.expectEqual(error.Timeout, result.err.?);
+        try testing.expectEqualStrings("the test took longer than 1 ms: its page did not open", result.problem);
+    }
+    try testing.expectEqual(1, report.browsers_started);
+}
+
 // The program.
 
 fn boardSpec(arena: Allocator, url: []const u8, count: usize, expected: []const u8) ![]const u8 {

@@ -421,7 +421,15 @@ const Worker = struct {
                     self.enter() catch |other| return self.finish(result, start_at, other, "the browser died, and there is no other one");
                     continue;
                 }
-                return self.finish(result, start_at, err, browser.problem());
+                if (err != error.Timeout) return self.finish(result, start_at, err, browser.problem());
+                // The browser has no words for that.
+                const gpa = self.state.gpa;
+                const text = (if (isPast(io, limit))
+                    std.fmt.allocPrint(gpa, "the test took longer than {d} ms: its page did not open", .{timeout_ms})
+                else
+                    std.fmt.allocPrint(gpa, "its page did not open in {d} ms", .{browser.timeout_ms})) catch &.{};
+                defer gpa.free(text);
+                return self.finish(result, start_at, err, text);
             };
         };
         defer {
